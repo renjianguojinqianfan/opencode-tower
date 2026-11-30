@@ -1,0 +1,131 @@
+import { afterEach, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import plugin from "../src/index";
+import { TowerStore } from "../src/store";
+
+const dirs: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+async function repository(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "tower zero skills "));
+  dirs.push(dir);
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "tower@example.invalid"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "Tower Test"], { cwd: dir });
+  await writeFile(join(dir, "README.md"), "fixture\n");
+  execFileSync("git", ["add", "README.md"], { cwd: dir });
+  execFileSync("git", ["commit", "-m", "fixture"], { cwd: dir, stdio: "ignore" });
+  return dir;
+}
+
+async function load(options: Record<string, unknown> = {}) {
+  const dir = await repository();
+  const tools = new Map<string, { execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }> }>();
+  const commands = new Map<string, { execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void> }>();
+  const context = {
+    app: { version: "2.4.2" },
+    location: { directory: dir, project: { canonical: dir, id: "project" } },
+    options,
+    tool: {
+      transform: async (apply: (editor: { add: (tool: never) => void }) => void) => apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+      hook: async () => undefined,
+    },
+    command: { transform: async (apply: (editor: { add: (command: never) => void }) => void) => apply({ add: (command) => commands.set((command as { name: string }).name, command as never) }) },
+    session: {
+      get: async () => ({ model: undefined }),
+      synthetic: async () => undefined,
+      hook: async () => undefined,
+    },
+    event: { subscribe: async function* () {} },
+    worktree: {},
+  };
+  expect("skill" in context).toBe(false);
+  const cleanup = await plugin.setup(context as never);
+  await commands.get("tower")!.execute({ sessionID: "ses_tower", prompt: { text: "on" } });
+  return { dir, tools, cleanup: typeof cleanup === "function" ? cleanup : () => undefined };
+}
+
+test("server plugin loads with zero skills and keeps manual TowerPlan available", async () => {
+  const loaded = await load();
+  try {
+    const result = await loaded.tools.get("TowerPlan")!.execute(
+      { missions: [{ id: "manual", title: "Manual mission", scope: ["src/manual.ts"], tasks: ["implement"] }] },
+      { sessionID: "ses_tower" },
+    );
+    expect(result.content).toContain("Planned 1 mission");
+    const store = new TowerStore(loaded.dir);
+    expect((await store.readMission("manual"))?.title).toBe("Manual mission");
+    await expect(
+      loaded.tools.get("TowerPlanItems")!.execute(
+        { items: [{ id: "item", title: "Item", acceptance: ["done"], scope: ["src/item.ts"] }], apply: true },
+        { sessionID: "ses_tower" },
+      ),
+    ).rejects.toThrow("ticket-graph-off");
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("neutral WorkItems preview and apply through the server plugin without skills", async () => {
+  const loaded = await load({ ticketGraph: true });
+  try {
+    const items = [
+      { id: "alpha", title: "Alpha", deps: [], acceptance: ["alpha works"], scope: ["src/alpha.ts"], context: "neutral" },
+      { id: "beta", title: "Beta", deps: ["alpha"], acceptance: ["beta works"], scope: ["src/beta.ts"] },
+    ];
+    const preview = await loaded.tools.get("TowerPlanItems")!.execute({ items }, { sessionID: "ses_tower" });
+    expect(preview.content).toContain("no state was written");
+    expect((await new TowerStore(loaded.dir).listMissions())).toHaveLength(0);
+    const applied = await loaded.tools.get("TowerPlanItems")!.execute({ items, apply: true }, { sessionID: "ses_tower" });
+    expect(applied.content).toContain("Applied 2 work item(s) as missions");
+    const store = new TowerStore(loaded.dir);
+    expect((await store.readMission("beta"))?.deps).toEqual(["alpha"]);
+    expect((await store.readMission("alpha"))?.context).toBe("neutral");
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("core source has no skill API, skill package, tracker convention, or scratch coupling", async () => {
+  const sourceDir = join(import.meta.dir, "..", "src");
+  const files = (await readdir(sourceDir)).filter((file) => /\.tsx?$/.test(file));
+  for (const file of files) {
+    const source = await readFile(join(sourceDir, file), "utf8");
+    expect(source).not.toMatch(/from\s+["'][^"']*skill|require\(["'][^"']*skill/);
+    expect(source).not.toMatch(/ctx\.skill|context\.skill|\.skills\b/);
+    expect(source).not.toContain("docs/agents/issue-tracker.md");
+    expect(source).not.toContain(".scratch");
+  }
+});
+
+test("ticket-template vocabulary stays confined to the optional importer adapter", async () => {
+  const sourceDir = join(import.meta.dir, "..", "src");
+  const adapter = await readFile(join(sourceDir, "importer.ts"), "utf8");
+  expect(adapter).toContain("Blocked by");
+  expect(adapter).toContain("What to build");
+  const core = [
+    "work-item.ts",
+    "graph.ts",
+    "mission.ts",
+    "tools.ts",
+    "index.ts",
+    "store.ts",
+    "mode.ts",
+    "command.ts",
+    "roles.ts",
+    "git.ts",
+    "lease.ts",
+    "guards.ts",
+    "liveness.ts",
+  ];
+  for (const file of core) {
+    const source = await readFile(join(sourceDir, file), "utf8");
+    expect(source).not.toMatch(/Blocked by|What to build|ready-for-agent|tracer bullet|\.scratch/);
+  }
+});

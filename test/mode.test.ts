@@ -1,0 +1,248 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createTowerMode, type GitPort, type ModeResult } from "../src/mode";
+import { TowerStore } from "../src/store";
+
+const dirs: string[] = [];
+
+async function tempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "tower-mode-"));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+function fakeGit(current: string | null, local: string[] = []): GitPort {
+  const branches = new Set(local.length > 0 ? local : current ? [current] : []);
+  return {
+    currentBranch: async () => current,
+    branchExists: async (name) => branches.has(name),
+    branchTip: async (name) => `tip:${name}`,
+    head: async () => "tip",
+    isClean: async () => true,
+    isAncestor: async () => true,
+    hasCommitsSince: async () => true,
+    changedFiles: async () => [],
+    dirtyFiles: async () => [],
+    switchNewBranch: async () => undefined,
+    isRegisteredWorktree: async () => true,
+    mergeNoFf: async () => undefined,
+    abortMerge: async () => undefined,
+    rebase: async () => undefined,
+    abortRebase: async () => undefined,
+  };
+}
+
+async function harness(options?: {
+  current?: string | null;
+  local?: string[];
+  teardown?: () => Promise<ModeResult> | ModeResult;
+}) {
+  const dir = await tempDir();
+  const store = new TowerStore(dir);
+  const active = new Set<string>();
+  const teardownCalls: string[] = [];
+  const mode = createTowerMode({
+    store,
+    git: fakeGit(options?.current === undefined ? "main" : options.current, options?.local),
+    isSessionActive: async (sessionID) => active.has(sessionID),
+    teardown: async () => {
+      teardownCalls.push("teardown");
+      return options?.teardown ? await options.teardown() : { ok: true, message: "removed 1 worktree" };
+    },
+  });
+  return { dir, store, mode, active, teardownCalls };
+}
+
+async function writeMission(store: TowerStore, id: string, status: string): Promise<void> {
+  await mkdir(store.paths.missions, { recursive: true });
+  await writeFile(join(store.paths.missions, `${id}.json`), JSON.stringify({ id, status }), "utf8");
+}
+
+describe("Tower mode", () => {
+  test("enable records mode, base, and owner", async () => {
+    const { store, mode } = await harness();
+    const result = await mode.enable({ sessionID: "ses_owner" });
+
+    expect(result.ok).toBe(true);
+    const state = await store.readState();
+    expect(state?.mode).toBe("on");
+    expect(state?.base).toBe("main");
+    expect(state?.ownerSessionID).toBe("ses_owner");
+    expect(state?.recoveredAt).toBeUndefined();
+    expect(state?.roster["ses_owner"]).toMatchObject({ role: "tower", status: "active" });
+
+    const log = await readFile(store.paths.log, "utf8");
+    expect(log).toContain("mode-on");
+  });
+
+  test("enable refuses a detached checkout", async () => {
+    const { store, mode } = await harness({ current: null });
+    const result = await mode.enable({ sessionID: "ses_owner" });
+
+    expect(result).toMatchObject({ ok: false, reason: "base-not-local" });
+    expect((await store.readState())?.mode ?? "off").toBe("off");
+  });
+
+  test("enable refuses a base that is not a local branch", async () => {
+    const { mode } = await harness();
+    const result = await mode.enable({ sessionID: "ses_owner", base: "origin/main" });
+
+    expect(result).toMatchObject({ ok: false, reason: "base-not-local" });
+  });
+
+  test("a named base is refused while Tower is on", async () => {
+    const { mode } = await harness();
+    await mode.enable({ sessionID: "ses_owner" });
+
+    const result = await mode.enable({ sessionID: "ses_owner", base: "main" });
+
+    expect(result).toMatchObject({ ok: false, reason: "mode-on" });
+  });
+
+  test("on while Tower is already on keeps the recorded base", async () => {
+    const { store, mode } = await harness({ current: "other", local: ["main", "other"] });
+    await store.updateState((state) => {
+      state.mode = "on";
+      state.base = "main";
+      state.ownerSessionID = "ses_a";
+      state.roster["ses_a"] = { role: "tower", mission: null, status: "active" };
+    });
+
+    const result = await mode.enable({ sessionID: "ses_b" });
+
+    expect(result.ok).toBe(true);
+    const state = await store.readState();
+    expect(state?.base).toBe("main");
+    expect(state?.ownerSessionID).toBe("ses_b");
+  });
+
+  test("an active owner refuses takeover", async () => {    const { store, mode, active } = await harness();
+    await mode.enable({ sessionID: "ses_a" });
+    active.add("ses_a");
+
+    const result = await mode.enable({ sessionID: "ses_b" });
+
+    expect(result).toMatchObject({ ok: false, reason: "owner-busy" });
+    expect((await store.readState())?.ownerSessionID).toBe("ses_a");
+  });
+
+  test("an idle or dead owner allows takeover and transfers the roster", async () => {
+    const { store, mode } = await harness();
+    await mode.enable({ sessionID: "ses_a" });
+
+    const result = await mode.enable({ sessionID: "ses_b" });
+
+    expect(result.ok).toBe(true);
+    const state = await store.readState();
+    expect(state?.ownerSessionID).toBe("ses_b");
+    expect(state?.roster["ses_a"]).toMatchObject({ role: "tower", status: "released" });
+    expect(state?.roster["ses_b"]).toMatchObject({ role: "tower", status: "active" });
+  });
+
+  test("off refuses while a worker is live", async () => {
+    const { store, mode, active } = await harness();
+    await mode.enable({ sessionID: "ses_owner" });
+    await store.updateState((state) => {
+      state.roster["ses_worker"] = { role: "worker", mission: "m1", status: "active" };
+    });
+    active.add("ses_worker");
+
+    const result = await mode.disable({ sessionID: "ses_owner" });
+
+    expect(result).toMatchObject({ ok: false, reason: "worker-live" });
+    expect((await store.readState())?.mode).toBe("on");
+  });
+
+  test("off allows a dead worker whose roster entry is still active", async () => {
+    const { store, mode } = await harness();
+    await mode.enable({ sessionID: "ses_owner" });
+    await store.updateState((state) => {
+      state.roster["ses_worker"] = { role: "worker", mission: "m1", status: "active" };
+    });
+    await writeMission(store, "m1", "merged");
+
+    const result = await mode.disable({ sessionID: "ses_owner" });
+
+    expect(result.ok).toBe(true);
+    expect((await store.readState())?.mode).toBe("off");
+  });
+
+  test("off refuses while a non-terminal mission exists", async () => {
+    const { store, mode } = await harness();
+    await mode.enable({ sessionID: "ses_owner" });
+    await writeMission(store, "m1", "active");
+
+    const result = await mode.disable({ sessionID: "ses_owner" });
+
+    expect(result).toMatchObject({ ok: false, reason: "mission-open" });
+    expect((await store.readState())?.mode).toBe("on");
+  });
+
+  test("off succeeds when workers are released and missions are terminal", async () => {
+    const { store, mode } = await harness();
+    await mode.enable({ sessionID: "ses_owner" });
+    await store.updateState((state) => {
+      state.roster["ses_worker"] = { role: "worker", mission: "m1", status: "released" };
+    });
+    await writeMission(store, "m1", "merged");
+
+    const result = await mode.disable({ sessionID: "ses_owner" });
+
+    expect(result.ok).toBe(true);
+    const state = await store.readState();
+    expect(state?.mode).toBe("off");
+    expect(state?.ownerSessionID).toBeNull();
+    expect(state?.missions).toContain("m1");
+    expect(await readFile(join(store.paths.missions, "m1.json"), "utf8")).toContain("merged");
+  });
+
+  test("teardown delegates cleanup and keeps Tower mode on", async () => {
+    const { store, mode, teardownCalls } = await harness();
+    await mode.enable({ sessionID: "ses_owner" });
+
+    const result = await mode.teardown({ sessionID: "ses_owner" });
+
+    expect(result).toEqual({ ok: true, message: "removed 1 worktree" });
+    expect(teardownCalls).toEqual(["teardown"]);
+    expect((await store.readState())?.mode).toBe("on");
+    expect(await readFile(store.paths.log, "utf8")).toContain("teardown");
+  });
+
+  test("teardown keeps a structured cleanup failure", async () => {
+    const { mode } = await harness({
+      teardown: async () => ({ ok: false, reason: "worktree-dirty", message: "dirty worktree" }),
+    });
+    await mode.enable({ sessionID: "ses_owner" });
+
+    const result = await mode.teardown({ sessionID: "ses_owner" });
+
+    expect(result).toMatchObject({ ok: false, reason: "worktree-dirty" });
+  });
+
+  test("teardown refuses a non-owner", async () => {
+    const { mode, teardownCalls } = await harness();
+    await mode.enable({ sessionID: "ses_owner" });
+
+    const result = await mode.teardown({ sessionID: "ses_other" });
+
+    expect(result).toMatchObject({ ok: false, reason: "not-owner" });
+    expect(teardownCalls).toEqual([]);
+  });
+
+  test("status reports recovery when state.json is missing", async () => {
+    const { store, mode } = await harness();
+    await writeMission(store, "m1", "active");
+
+    const status = await mode.status();
+
+    expect(status.recoveredAt).toBeTruthy();
+    expect(status.mode).toBe("off");
+    expect(status.missions.map((mission) => mission.id)).toEqual(["m1"]);
+  });
+});

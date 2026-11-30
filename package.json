@@ -1,0 +1,61 @@
+{
+  "name": "opencode-tower",
+  "version": "0.1.0",
+  "description": "OpenCode V2 multi-agent Tower mode: isolated worktrees, independent review, merge gates, and an optional ticket-graph runtime.",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "tower",
+    "multi-agent",
+    "worktree",
+    "code-review"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.tsx"
+  },
+  "files": [
+    "src",
+    "docs",
+    "NOTICE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "test:local-load": "node scripts/local-load.mjs",
+    "test:tui-smoke": "bun scripts/tui-smoke.mjs",
+    "test:ticket-graph-smoke": "bun --conditions=browser scripts/ticket-graph-tui-smoke.mjs",
+    "test:ticket-graph-e2e": "node scripts/e2e/ticket-graph.mjs"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.4.1",
+    "picomatch": "^4.0.7"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.9.4",
+    "@opentui/solid": ">=0.9.4",
+    "solid-js": ">=1.9.0"
+  },
+  "peerDependenciesMeta": {
+    "@opentui/core": {
+      "optional": true
+    },
+    "@opentui/solid": {
+      "optional": true
+    },
+    "solid-js": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@opencode/theme": "2.4.1",
+    "@opentui/core": "^0.9.4",
+    "@opentui/solid": "^0.9.4",
+    "@types/bun": "^1.4.5",
+    "@types/picomatch": "^4.0.3",
+    "solid-js": "^1.9.17",
+    "typescript": "^7.0.2"
+  }
+}

@@ -1,0 +1,272 @@
+/** @jsxImportSource @opentui/solid */
+import { Plugin, usePlugin } from "@opencode/plugin/tui";
+import type { Context, PanelInput } from "@opencode/plugin/tui/context";
+import { For, Show, createSignal } from "solid-js";
+import { readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
+import { missionFrontier, missionGraphState, nextFrontierWave, towerGraphCounts, type GraphMission } from "./graph";
+
+type RosterEntry = {
+  role?: string;
+  mission?: string;
+  status?: string;
+};
+
+type ModeState = {
+  mode?: "on" | "off";
+  base?: string;
+  ownerSessionID?: string;
+  roster?: Record<string, RosterEntry>;
+};
+
+type Mission = {
+  id: string;
+  ticketID?: string;
+  title?: string;
+  status: string;
+  deps?: string[];
+  scope?: string[];
+  reviewRound?: number;
+  blockers?: string[];
+};
+
+type Review = {
+  missionID?: string;
+  status: string;
+};
+
+type Snapshot = {
+  directory: string;
+  state: ModeState;
+  missions: Mission[];
+  reviews: Review[];
+};
+
+const REFRESH_INTERVAL_MS = 1500;
+
+function candidateDirectories(context: Context): string[] {
+  // .tower lives in the project canonical checkout, never in a worktree.
+  return [...new Set(context.data.project.list().map((project) => project.canonical))];
+}
+
+async function readJSON<T>(path: string): Promise<T | null> {
+  try {
+    return JSON.parse(await readFile(path, "utf8")) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function readJSONDirectory<T>(directory: string): Promise<T[]> {
+  const files = await readdir(directory).catch(() => [] as string[]);
+  const values: Array<T | null> = await Promise.all(
+    files
+      .filter((file) => file.endsWith(".json"))
+      .map((file) => readJSON<T>(join(directory, file))),
+  );
+  return values.filter((value): value is T => value !== null);
+}
+
+async function snapshotFrom(directory: string): Promise<Snapshot | null> {
+  const comms = join(directory, ".tower", "comms");
+  const state = await readJSON<ModeState>(join(comms, "state.json"));
+  if (!state) return null;
+
+  const [missions, reviews] = await Promise.all([
+    readJSONDirectory<Mission>(join(comms, "missions")),
+    readJSONDirectory<Review>(join(comms, "reviews")),
+  ]);
+
+  missions.sort((a, b) => a.id.localeCompare(b.id));
+  reviews.sort((a, b) => (a.missionID ?? "").localeCompare(b.missionID ?? ""));
+  return { directory, state, missions, reviews };
+}
+
+function statusColor(context: Context, status: string) {
+  const feedback = context.theme.text.feedback;
+  if (status === "merged") return feedback.success.base;
+  if (status === "blocked") return feedback.error.base;
+  if (status === "active" || status === "completed") return feedback.warning.base;
+  if (status === "planned") return context.theme.text.muted;
+  return context.theme.text.base;
+}
+
+function missionLine(mission: Mission): string {
+  const review = mission.reviewRound && mission.reviewRound > 0 ? ` r${mission.reviewRound}` : "";
+  return `${mission.id.padEnd(4)} ${mission.status.padEnd(10)}${review.padEnd(4)} ${mission.title ?? ""}`;
+}
+
+function stateLine(state: ModeState): string {
+  return `mode ${state.mode ?? "?"} · base ${state.base ?? "?"} · owner ${state.ownerSessionID ?? "-"}`;
+}
+
+function rosterLine(roster: Record<string, RosterEntry> | undefined): string {
+  const entries = Object.values(roster ?? {});
+  if (entries.length === 0) return "roster empty";
+  const active = entries.filter((entry) => entry.status === "active").length;
+  const workers = entries.filter((entry) => entry.role === "worker").length;
+  const reviewers = entries.filter((entry) => entry.role === "reviewer").length;
+  return `roster ${entries.length} · ${workers} worker · ${reviewers} reviewer · ${active} active`;
+}
+
+function reviewLine(reviews: Review[]): string {
+  return `reviews ${reviews
+    .map((review) => `${review.missionID ?? "?"}:${review.status}`)
+    .join(" · ")}`;
+}
+
+function graphInputs(missions: Mission[], reviews: Review[]): GraphMission[] {
+  const reviewByID = new Map(reviews.map((review) => [review.missionID, review.status]));
+  return missions.map((mission) => ({
+    id: mission.id,
+    status: mission.status,
+    deps: mission.deps ?? [],
+    scope: mission.scope ?? [],
+    review: reviewByID.get(mission.id) ?? "none",
+  }));
+}
+
+function missionGraphLine(mission: Mission, graph: ReturnType<typeof missionGraphState>, review: string): string {
+  const state = graph.ready ? "ready" : graph.reason ? `blocked:${graph.reason}` : mission.status;
+  return `      ticket ${mission.ticketID ?? mission.id} · deps ${(mission.deps ?? []).join(",") || "-"} · ${state} · wave ${graph.wave} · review ${review}`;
+}
+
+function TowerPanel(props: { snapshot: () => Snapshot | null }) {
+  const context = usePlugin();
+  const snapshot = props.snapshot;
+  return (
+    <box
+      flexDirection="column"
+      border
+      borderStyle="rounded"
+      borderColor={context.theme.border.base}
+      title="Tower"
+      paddingLeft={1}
+      paddingRight={1}
+      gap={1}
+    >
+      <Show
+        when={snapshot()}
+        fallback={
+          <text fg={context.theme.text.muted}>
+            No .tower/comms state. Run /tower on in this project.
+          </text>
+        }
+      >
+        {(current: () => Snapshot) => {
+          const inputs = graphInputs(current().missions, current().reviews);
+          const frontier = missionFrontier(inputs);
+          const reviewByID = new Map(current().reviews.map((review) => [review.missionID, review.status]));
+          return (
+            <box flexDirection="column" gap={1}>
+              <text fg={context.theme.text.base}>{stateLine(current().state)}</text>
+              <text fg={context.theme.text.muted}>{rosterLine(current().state.roster)}</text>
+              <text fg={context.theme.text.feedback.info.base}>
+                {"frontier " + (frontier.join(",") || "-")}
+              </text>
+              <text fg={context.theme.text.muted}>{current().directory}</text>
+              <For
+                each={current().missions}
+                fallback={<text fg={context.theme.text.muted}>No missions.</text>}
+              >
+                {(mission) => {
+                  const graph = missionGraphState(inputs.find((entry) => entry.id === mission.id)!, inputs);
+                  return (
+                    <box flexDirection="column">
+                      <text fg={statusColor(context, graph.reason ? "blocked" : mission.status)}>{missionLine(mission)}</text>
+                      <text fg={context.theme.text.muted}>
+                        {missionGraphLine(mission, graph, reviewByID.get(mission.id) ?? "none")}
+                      </text>
+                      <Show when={(mission.blockers ?? []).length > 0}>
+                        <text fg={context.theme.text.feedback.error.base}>
+                          {"      " + (mission.blockers?.join("; ") ?? "")}
+                        </text>
+                      </Show>
+                    </box>
+                  );
+                }}
+              </For>
+              <Show when={current().reviews.length > 0}>
+                <text fg={context.theme.text.muted}>{reviewLine(current().reviews)}</text>
+              </Show>
+            </box>
+          );
+        }}
+      </Show>
+    </box>
+  );
+}
+
+export default Plugin.define({
+  id: "tower.tui",
+  async setup(context) {
+    const [snapshot, setSnapshot] = createSignal<Snapshot | null>(null);
+    let alive = true;
+
+    async function refresh() {
+      for (const directory of candidateDirectories(context)) {
+        const found = await snapshotFrom(directory);
+        if (found) {
+          if (alive) setSnapshot(found);
+          return;
+        }
+      }
+      if (alive) setSnapshot(null);
+    }
+
+    await context.data.project.sync().catch(() => undefined);
+    await refresh();
+    const timer = setInterval(() => void refresh(), REFRESH_INTERVAL_MS);
+
+    context.ui.slot({
+      append: "session.panel",
+      render: (input: PanelInput) =>
+        input.name === "tower" ? <TowerPanel snapshot={snapshot} /> : <box />,
+    });
+
+    context.ui.slot({
+      append: "prompt.footer.status",
+      render: () => {
+        const current = snapshot();
+        if (current?.state.mode !== "on") return <text />;
+        const inputs = graphInputs(current.missions, current.reviews);
+        const counts = towerGraphCounts(inputs);
+        const nextWave = nextFrontierWave(inputs);
+        const parts = [
+          `Tower ${counts.merged}/${current.missions.length} merged`,
+          `${counts.ready} ready`,
+          `${counts.active} active`,
+          `${counts.blocked} blocked`,
+          `next wave ${nextWave ?? "-"}`,
+        ];
+        return <text fg={context.theme.text.feedback.info.base}>{parts.join(" · ")}</text>;
+      },
+    });
+
+    context.keymap.layer(() => ({
+      mode: "global",
+      priority: 10,
+      commands: [
+        {
+          id: "tower.panel",
+          title: "Toggle Tower status",
+          description: "Show missions, reviews, and blockers from .tower/comms",
+          group: "Tower",
+          bind: "ctrl+shift+t",
+          palette: true,
+          run: () => {
+            const current = context.ui.panel.current();
+            if (current?.name === "tower") context.ui.panel.close();
+            else context.ui.panel.open("tower");
+          },
+        },
+      ],
+      bindings: ["tower.panel"],
+    }));
+
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  },
+});

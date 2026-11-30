@@ -1,0 +1,965 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { GitPort } from "../src/git";
+import {
+  createMissionService,
+  REVIEWER_PERMISSIONS,
+  WORKER_PERMISSIONS,
+  workerBrief,
+  type Mission,
+  type MissionService,
+  type PermissionRule,
+  type SessionPort,
+  type WorktreePort,
+} from "../src/mission";
+import { TowerStore } from "../src/store";
+
+const dirs: string[] = [];
+
+class FakeGit implements GitPort {
+  readonly branches = new Set(["main"]);
+  readonly current = new Map<string, string>();
+  readonly heads = new Map<string, string>([["main", "base-tip"]]);
+  readonly branchTips = new Map<string, string>([["main", "base-tip"]]);
+  readonly clean = new Map<string, boolean>();
+  readonly commits = new Set<string>();
+  changed: string[] = [];
+  dirty: string[] = [];
+  missing = new Set<string>();
+  ancestor = true;
+  mergeConflict = false;
+  rebaseConflict = false;
+  merged = false;
+  abortedMerges = 0;
+  abortedRebases = 0;
+
+  async currentBranch(cwd = "canonical"): Promise<string | null> {
+    return this.current.get(cwd) ?? "main";
+  }
+
+  async branchExists(name: string): Promise<boolean> {
+    return this.branches.has(name);
+  }
+
+  async branchTip(name: string): Promise<string> {
+    return this.branchTips.get(name) ?? `tip:${name}`;
+  }
+
+  async head(cwd: string): Promise<string> {
+    return this.heads.get(cwd) ?? `tip:${cwd}`;
+  }
+
+  async isClean(cwd: string): Promise<boolean> {
+    return this.clean.get(cwd) ?? true;
+  }
+
+  async isAncestor(): Promise<boolean> {
+    return this.ancestor;
+  }
+
+  async hasCommitsSince(_base: string, cwd: string): Promise<boolean> {
+    return this.commits.has(cwd);
+  }
+
+  async changedFiles(): Promise<string[]> {
+    return this.changed;
+  }
+
+  async dirtyFiles(): Promise<string[]> {
+    return this.dirty;
+  }
+
+  async switchNewBranch(cwd: string, branch: string): Promise<void> {
+    this.branches.add(branch);
+    this.current.set(cwd, branch);
+    this.heads.set(cwd, `tip:${branch}`);
+  }
+
+  async isRegisteredWorktree(cwd?: string): Promise<boolean> {
+    return cwd ? !this.missing.has(cwd) : true;
+  }
+
+  async mergeNoFf(cwd: string, _branch: string, _message: string): Promise<void> {
+    if (this.mergeConflict) throw new Error("conflict");
+    this.merged = true;
+    this.heads.set(cwd, "merge-tip");
+  }
+
+  async abortMerge(): Promise<void> {
+    this.abortedMerges += 1;
+  }
+
+  async rebase(cwd: string, _onto: string): Promise<void> {
+    if (this.rebaseConflict) throw new Error("conflict");
+    this.heads.set(cwd, "rebase-tip");
+  }
+
+  async abortRebase(): Promise<void> {
+    this.abortedRebases += 1;
+  }
+}
+
+class FakeWorktrees implements WorktreePort {
+  readonly created: Array<{ name: string; ref: string; directory: string }> = [];
+  readonly removed: string[] = [];
+
+  constructor(
+    private readonly root: string,
+    private readonly git: FakeGit,
+  ) {}
+
+  async create(input: { name: string; ref: string }): Promise<{ directory: string }> {
+    const directory = join(this.root, ".worktrees", input.name);
+    this.created.push({ ...input, directory });
+    this.git.heads.set(directory, input.ref);
+    return { directory };
+  }
+
+  async refresh(): Promise<void> {}
+
+  async list(): Promise<Array<{ directory: string }>> {
+    return this.created
+      .filter((entry) => !this.removed.includes(entry.directory))
+      .map((entry) => ({ directory: entry.directory }));
+  }
+
+  async remove(input: { directory: string; force: boolean }): Promise<void> {
+    this.removed.push(input.directory);
+  }
+}
+
+class FakeSessions implements SessionPort {
+  readonly created: Array<{ id: string; title: string; directory: string; permissions: PermissionRule[] }> = [];
+  readonly prompts: Array<{ sessionID: string; text: string }> = [];
+  readonly interrupted: string[] = [];
+  readonly live = new Map<string, boolean>();
+  private count = 0;
+
+  async create(input: {
+    agent: string;
+    directory: string;
+    title: string;
+    permissions: PermissionRule[];
+  }): Promise<string> {
+    this.count += 1;
+    const id = `ses_${this.count}`;
+    this.created.push({ id, title: input.title, directory: input.directory, permissions: input.permissions });
+    return id;
+  }
+
+  async prompt(input: { sessionID: string; text: string }): Promise<void> {
+    this.prompts.push(input);
+  }
+
+  async interrupt(sessionID: string): Promise<void> {
+    this.interrupted.push(sessionID);
+  }
+
+  async inspect(sessionID: string): Promise<{ running: boolean }> {
+    return { running: this.live.get(sessionID) ?? true };
+  }
+}
+
+async function harness(options?: { reviewLimit?: number }) {
+  const dir = await mkdtemp(join(tmpdir(), "tower-mission-"));
+  dirs.push(dir);
+  const store = new TowerStore(dir);
+  await store.updateState((state) => {
+    state.mode = "on";
+    state.base = "main";
+    state.ownerSessionID = "ses_tower";
+    state.roster["ses_tower"] = { role: "tower", mission: null, status: "active" };
+  });
+
+  const git = new FakeGit();
+  const worktree = new FakeWorktrees(dir, git);
+  const sessions = new FakeSessions();
+  const notifications: string[] = [];
+  let tick = 0;
+  const service = createMissionService({
+    store,
+    git,
+    worktree,
+    sessions,
+    notifyTower: async (text) => {
+      notifications.push(text);
+    },
+    now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, tick++)),
+    reviewLimit: options?.reviewLimit,
+  });
+
+  return { dir, store, git, worktree, sessions, notifications, service };
+}
+
+const PLAN = [
+  {
+    id: "t1",
+    title: "alpha feature",
+    scope: ["src/alpha.ts", "src/registry.ts"],
+    tasks: ["implement alpha", "run tests"],
+    context: "alpha must return the string alpha",
+  },
+  {
+    id: "t2",
+    title: "beta feature",
+    scope: ["src/beta.ts", "src/registry.ts"],
+    tasks: ["implement beta"],
+    context: "beta must return the string beta",
+  },
+  {
+    id: "t3",
+    title: "gamma feature",
+    scope: ["src/gamma.ts"],
+    deps: ["t1"],
+    tasks: ["implement gamma"],
+    context: "gamma reads alpha",
+  },
+  {
+    id: "t4",
+    title: "docs update",
+    scope: ["README.md", "test/docs.test.ts"],
+    deps: ["t1", "t2", "t3"],
+    tasks: ["update docs"],
+    context: "docs list all features",
+  },
+];
+
+async function plan(service: MissionService) {
+  const result = await service.plan({ missions: PLAN });
+  if (!result.ok) throw new Error(`${result.reason}: ${result.message}`);
+  return result.data!.missions;
+}
+
+async function completeMission(
+  service: MissionService,
+  store: TowerStore,
+  git: FakeGit,
+  missionID: string,
+) {
+  const mission = (await store.readMission(missionID)) as Mission;
+  const spawned = await service.spawn({ missionID });
+  if (!spawned.ok) throw new Error(`${spawned.reason}: ${spawned.message}`);
+  git.commits.add(spawned.data!.worktree);
+  git.heads.set(spawned.data!.worktree, `tip:${missionID}`);
+  git.branchTips.set(mission.branch, `tip:${missionID}`);
+  const completed = await service.complete({
+    sessionID: spawned.data!.sessionID,
+    missionID,
+    summary: `${missionID} done`,
+    tasksDone: mission.tasks.map((task) => task.id),
+  });
+  if (!completed.ok) throw new Error(`${completed.reason}: ${completed.message}`);
+  return { mission, spawned: spawned.data!, completed: completed.data! };
+}
+
+async function reviewedMission(
+  service: MissionService,
+  store: TowerStore,
+  git: FakeGit,
+  missionID = "t1",
+) {
+  const result = await completeMission(service, store, git, missionID);
+  const request = await service.requestReview({ missionID });
+  if (!request.ok) throw new Error(`${request.reason}: ${request.message}`);
+  const verdict = await service.review({
+    sessionID: request.data!.sessionID,
+    missionID,
+    status: "clean",
+    summary: "clean",
+  });
+  if (!verdict.ok) throw new Error(`${verdict.reason}: ${verdict.message}`);
+  return result;
+}
+
+describe("mission service", () => {
+  test("worker and reviewer permissions deny the other role's tools", () => {
+    const workerActions = new Set(WORKER_PERMISSIONS.map((rule) => rule.action));
+    const reviewerActions = new Set(REVIEWER_PERMISSIONS.map((rule) => rule.action));
+
+    expect(workerActions.has("TowerPlan")).toBe(true);
+    expect(workerActions.has("TowerReview")).toBe(true);
+    expect(workerActions.has("TowerComplete")).toBe(false);
+    expect(reviewerActions.has("TowerMission")).toBe(true);
+    expect(reviewerActions.has("TowerComplete")).toBe(true);
+    expect(reviewerActions.has("TowerReview")).toBe(false);
+    expect(reviewerActions.has("edit")).toBe(true);
+  });
+
+  test("worker briefing stays project-generic", async () => {
+    const { service, store } = await harness();
+    await plan(service);
+    const mission = (await store.readMission("t1")) as Mission;
+    const text = workerBrief(mission);
+
+    expect(text).toContain("TowerComplete");
+    expect(text).not.toContain("sample tests");
+    expect(text).not.toContain("bun install");
+  });
+
+  test("plans T1-T4, auto-adds the shared-registry merge dep, and persists branches", async () => {
+    const { store, service } = await harness();
+    const missions = await plan(service);
+    const byId = new Map(missions.map((mission) => [mission.id, mission]));
+
+    expect(byId.get("t1")?.deps).toEqual([]);
+    expect(byId.get("t2")?.deps).toEqual(["t1"]);
+    expect(byId.get("t2")?.notes).toContain("auto-merge-dep:t1");
+    expect(byId.get("t3")?.deps).toEqual(["t1"]);
+    expect(byId.get("t4")?.deps).toEqual(["t1", "t2", "t3"]);
+    expect(byId.get("t1")?.branch).toBe("feat/alpha-feature");
+
+    const state = await store.readState();
+    expect(state?.missions.sort()).toEqual(["t1", "t2", "t3", "t4"]);
+    expect(await store.readMission("t1")).toMatchObject({ status: "planned", kind: "build" });
+  });
+
+  test("auto-adds a merge dep when a directory scope overlaps a file scope", async () => {
+    const { service } = await harness();
+    const result = await service.plan({
+      missions: [
+        { id: "d1", title: "directory scope", scope: ["src/"], tasks: ["touch alpha"] },
+        { id: "d2", title: "file scope", scope: ["src/alpha.ts"], tasks: ["touch alpha too"] },
+      ],
+    });
+    if (!result.ok) throw new Error(result.message);
+    const byId = new Map(result.data!.missions.map((mission) => [mission.id, mission]));
+
+    expect(byId.get("d2")?.deps).toEqual(["d1"]);
+    expect(byId.get("d2")?.notes).toContain("auto-merge-dep:d1");
+  });
+
+  test("refuses duplicate mission ids and existing branches", async () => {
+    const { service, git } = await harness();
+    await plan(service);
+
+    const duplicate = await service.plan({ missions: [{ id: "t1", title: "again", scope: ["src/x.ts"] }] });
+    expect(duplicate).toMatchObject({ ok: false, reason: "duplicate-id" });
+
+    git.branches.add("feat/new-thing");
+    const branch = await service.plan({ missions: [{ id: "t9", title: "new thing", scope: ["src/y.ts"] }] });
+    expect(branch).toMatchObject({ ok: false, reason: "branch-exists" });
+  });
+
+  test("refuses a second mission that would reuse an existing branch", async () => {
+    const { service } = await harness();
+    await plan(service);
+
+    const result = await service.plan({
+      missions: [{ id: "t5", title: "alpha feature", scope: ["src/other.ts"] }],
+    });
+    expect(result).toMatchObject({ ok: false, reason: "branch-exists" });
+  });
+
+  test("spawns T1 and T2 in parallel, with branch, worktree, roster, and worker briefing", async () => {
+    const { store, service, git, sessions } = await harness();
+    await plan(service);
+
+    const [t1, t2] = await Promise.all([
+      service.spawn({ missionID: "t1" }),
+      service.spawn({ missionID: "t2" }),
+    ]);
+    expect(t1.ok).toBe(true);
+    expect(t2.ok).toBe(true);
+    if (!t1.ok || !t2.ok) return;
+    const a = t1.data;
+    const b = t2.data;
+    if (!a || !b) return;
+
+    const state = await store.readState();
+    expect(state?.roster[a.sessionID]).toMatchObject({ role: "worker", mission: "t1", status: "active" });
+    expect(state?.roster[b.sessionID]).toMatchObject({ role: "worker", mission: "t2", status: "active" });
+    expect(git.branches.has("feat/alpha-feature")).toBe(true);
+    expect(git.branches.has("feat/beta-feature")).toBe(true);
+    expect(await git.currentBranch(a.worktree)).toBe("feat/alpha-feature");
+    expect(sessions.prompts.find((prompt) => prompt.sessionID === a.sessionID)?.text).toContain("TowerComplete");
+    expect(sessions.prompts.find((prompt) => prompt.sessionID === a.sessionID)?.text).toContain("src/alpha.ts");
+  });
+
+  test("spawn requires the base checkout when the main tree is dirty", async () => {
+    const { service, git } = await harness();
+    await plan(service);
+
+    git.dirty = ["src/registry.ts"];
+    git.current.set("canonical", "other");
+    expect(await service.spawn({ missionID: "t1" })).toMatchObject({ ok: false, reason: "base-mismatch" });
+
+    git.current.set("canonical", "main");
+    const result = await service.spawn({ missionID: "t1" });
+    expect(result.ok).toBe(true);
+  });
+
+  test("refuses to spawn merged, abandoned, or completed missions", async () => {
+    const { store, service } = await harness();
+    await plan(service);
+    const mission = (await store.readMission("t1")) as Mission;
+
+    for (const status of ["merged", "abandoned", "completed"] as const) {
+      await store.transaction(async (tx) => {
+        await tx.writeMission({ ...mission, status });
+      });
+      const result = await service.spawn({ missionID: "t1" });
+      expect(result).toMatchObject({ ok: false, reason: status === "completed" ? "already-completed" : "terminal-mission" });
+    }
+  });
+
+  test("complete refuses dirty worktrees and open tasks, then completes and wakes Tower", async () => {
+    const { store, service, git, notifications } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const { sessionID, worktree } = spawned.data;
+    const mission = (await store.readMission("t1")) as Mission;
+
+    git.clean.set(worktree, false);
+    expect(await service.complete({ sessionID, missionID: "t1", summary: "done", tasksDone: ["t1", "t2"] })).toMatchObject({
+      ok: false,
+      reason: "worktree-dirty",
+    });
+    git.clean.set(worktree, true);
+
+    expect(await service.complete({ sessionID, missionID: "t1", summary: "done", tasksDone: [] })).toMatchObject({
+      ok: false,
+      reason: "open-tasks",
+    });
+    expect(await service.complete({ sessionID, missionID: "t1", summary: "done", tasksDone: ["t1", "t2"] })).toMatchObject({
+      ok: false,
+      reason: "no-commits",
+    });
+
+    git.commits.add(worktree);
+    git.heads.set(worktree, "tip:t1");
+    const result = await service.complete({
+      sessionID,
+      missionID: "t1",
+      summary: "alpha works",
+      tasksDone: mission.tasks.map((task) => task.id),
+    });
+    expect(result.ok).toBe(true);
+    const updated = (await store.readMission("t1")) as Mission;
+    expect(updated.status).toBe("completed");
+    expect(updated.completionTip).toBe("tip:t1");
+    expect(updated.completionReport).toBe("alpha works");
+    expect(notifications.at(-1)).toContain("Mission t1 completed");
+  });
+
+  test("requests a detached review worktree at the completion tip and binds the reviewer session", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    const { completed } = await completeMission(service, store, git, "t1");
+
+    const request = await service.requestReview({ missionID: "t1" });
+    expect(request.ok).toBe(true);
+    if (!request.ok || !request.data) return;
+    const { review, sessionID } = request.data;
+    expect(review.tip).toBe(completed.tip);
+    expect(review.round).toBe(1);
+    expect(review.worktree).toContain("review-alpha-feature-r1");
+    expect(sessions.created.find((session) => session.id === sessionID)?.permissions).toEqual(
+      expect.arrayContaining([{ action: "edit", resource: "*", effect: "deny" }]),
+    );
+    expect(sessions.prompts.find((prompt) => prompt.sessionID === sessionID)?.text).toContain(completed.tip);
+
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.reviewRound).toBe(1);
+    expect(await store.readReview("t1")).toMatchObject({ status: "pending", round: 1, tip: completed.tip });
+  });
+
+  test("refuses a second review request while a review is pending", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+
+    const first = await service.requestReview({ missionID: "t1" });
+    expect(first.ok).toBe(true);
+    const second = await service.requestReview({ missionID: "t1" });
+    expect(second).toMatchObject({ ok: false, reason: "review-pending" });
+  });
+
+  test("review binds the exact tip and refuses a moved review worktree", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    const { completed } = await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const { review, sessionID } = request.data;
+
+    git.heads.set(review.worktree!, "moved");
+    expect(await service.review({ sessionID, missionID: "t1", status: "clean" })).toMatchObject({ ok: false, reason: "tip-moved" });
+
+    git.heads.set(review.worktree!, completed.tip);
+    const verdict = await service.review({ sessionID, missionID: "t1", status: "clean", summary: "looks good" });
+    expect(verdict.ok).toBe(true);
+    expect(await store.readReview("t1")).toMatchObject({ status: "clean", merge: "merge", tip: completed.tip });
+    expect((await store.readState())?.roster[sessionID]).toMatchObject({ status: "released" });
+  });
+
+  test("a hold verdict sends the mission back to the worker without losing the review", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    const { spawned } = await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+
+    const verdict = await service.review({
+      sessionID: request.data.sessionID,
+      missionID: "t1",
+      status: "hold",
+      findings: ["missing test"],
+    });
+    expect(verdict.ok).toBe(true);
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.status).toBe("active");
+    expect(mission.blockers).toEqual([]);
+    expect((await store.readReview("t1"))?.findings).toContain("missing test");
+    expect((await store.readState())?.roster[spawned.sessionID]).toMatchObject({ status: "active" });
+    expect(sessions.prompts.at(-1)?.text).toContain("missing test");
+    expect(await store.readReview("t1")).toMatchObject({ status: "hold", merge: "hold" });
+  });
+
+  test("a hold can be reworked, re-reviewed clean, and merged", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    const { spawned } = await completeMission(service, store, git, "t1");
+    const first = await service.requestReview({ missionID: "t1" });
+    if (!first.ok || !first.data) throw new Error(first.message);
+    await service.review({
+      sessionID: first.data.sessionID,
+      missionID: "t1",
+      status: "hold",
+      findings: ["missing test"],
+    });
+
+    const worktree = spawned.worktree;
+    git.commits.add(worktree);
+    git.heads.set(worktree, "tip:t1-rework");
+    git.branchTips.set("feat/alpha-feature", "tip:t1-rework");
+    const mission = (await store.readMission("t1")) as Mission;
+    const rework = await service.complete({
+      sessionID: spawned.sessionID,
+      missionID: "t1",
+      summary: "added test",
+      tasksDone: mission.tasks.map((task) => task.id),
+    });
+    expect(rework.ok).toBe(true);
+
+    const second = await service.requestReview({ missionID: "t1" });
+    if (!second.ok || !second.data) throw new Error(second.message);
+    const clean = await service.review({
+      sessionID: second.data.sessionID,
+      missionID: "t1",
+      status: "clean",
+      summary: "fixed",
+    });
+    expect(clean.ok).toBe(true);
+
+    git.changed = ["src/alpha.ts", "src/registry.ts"];
+    expect((await service.merge({ missionID: "t1" })).ok).toBe(true);
+  });
+
+  test("caps review rounds at five", async () => {
+    const { service, store, git } = await harness({ reviewLimit: 1 });
+    await plan(service);
+    const { completed } = await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    expect(request.ok).toBe(true);
+    if (!request.ok) return;
+    const verdict = await service.review({
+      sessionID: request.data!.sessionID,
+      missionID: "t1",
+      status: "clean",
+    });
+    expect(verdict.ok).toBe(true);
+    const second = await service.requestReview({ missionID: "t1" });
+    expect(second).toMatchObject({ ok: false, reason: "rework-limit" });
+    expect(completed.tip).toBeTruthy();
+  });
+
+  test("mission status lists deps and steering reaches the worker", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    const { spawned } = await completeMission(service, store, git, "t1");
+    await service.requestReview({ missionID: "t1" });
+
+    const summary = await service.mission({});
+    expect(summary.ok).toBe(true);
+    if (!summary.ok) return;
+    const list = summary.data as Array<{ id: string; deps: string[] }>;
+    expect(list.find((mission) => mission.id === "t1")).toBeTruthy();
+
+    const steer = await service.mission({ missionID: "t1", text: "please add a test" });
+    expect(steer.ok).toBe(true);
+    expect(sessions.prompts.at(-1)).toMatchObject({ sessionID: spawned.sessionID, text: "please add a test" });
+  });
+
+  test("mission resume interrupts and prompts a stopped worker", async () => {
+    const { service, sessions } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok) throw new Error(`${spawned.reason}: ${spawned.message}`);
+    sessions.live.set(spawned.data!.sessionID, false);
+
+    const result = await service.mission({ missionID: "t1", action: "resume" });
+
+    expect(result.ok).toBe(true);
+    expect(sessions.interrupted).toContain(spawned.data!.sessionID);
+    expect(sessions.prompts.at(-1)).toMatchObject({ sessionID: spawned.data!.sessionID });
+    expect(sessions.prompts.at(-1)?.text).toContain("Resume mission t1");
+  });
+
+  test("mission resume refuses a running worker", async () => {
+    const { service, sessions } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok) throw new Error(`${spawned.reason}: ${spawned.message}`);
+
+    expect(await service.mission({ missionID: "t1", action: "resume" })).toMatchObject({
+      ok: false,
+      reason: "worker-running",
+    });
+    expect(sessions.interrupted).not.toContain(spawned.data!.sessionID);
+  });
+
+  test("mission resume refuses a completed mission", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+
+    expect(await service.mission({ missionID: "t1", action: "resume" })).toMatchObject({
+      ok: false,
+      reason: "not-resumable",
+    });
+  });
+
+  test("merge refuses no review, hold, and fix-then-merge", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "no-review" });
+
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok) throw new Error(request.message);
+    const review = (await store.readReview("t1"))!;
+    await store.transaction(async (tx) => {
+      await tx.writeReview({ ...review, status: "hold", merge: "hold" });
+    });
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "review-hold" });
+
+    await store.transaction(async (tx) => {
+      await tx.writeReview({ ...review, status: "fix-then-merge", merge: "fix-then-merge" });
+    });
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "review-hold" });
+  });
+
+  test("merge checks stale base before asking for a review", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    git.ancestor = false;
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "stale-base" });
+  });
+
+  test("merge refuses a mission planned on another base", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    await store.transaction(async (tx) => {
+      const mission = (await tx.readMission("t1")) as Mission;
+      await tx.writeMission({ ...mission, base: "old-base" });
+    });
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "base-mismatch" });
+  });
+
+  test("merge passes a clean review and records the --no-ff merge", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    git.changed = ["src/alpha.ts", "src/registry.ts"];
+
+    const result = await service.merge({ missionID: "t1" });
+    expect(result.ok).toBe(true);
+    expect(git.merged).toBe(true);
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.status).toBe("merged");
+    expect(mission.mergedTip).toBe("merge-tip");
+  });
+
+  test("merge refuses a tip moved after review", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    git.branchTips.set("feat/alpha-feature", "moved");
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "tip-moved" });
+    expect(git.merged).toBe(false);
+  });
+
+  test("merge refuses out-of-scope files without mutating the mission", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+    const before = (await store.readMission("t1")) as Mission;
+    const promptsBefore = sessions.prompts.length;
+    git.changed = ["src/alpha.ts", "src/scratch.ts"];
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "out-of-scope" });
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.status).toBe("completed");
+    expect(mission.notes).toEqual(before.notes);
+    expect((await store.readState())?.roster[spawned.sessionID]).toMatchObject({ status: "released" });
+    expect(sessions.prompts.length).toBe(promptsBefore);
+  });
+
+  test("merge accepts directory and glob scopes", async () => {
+    const { service, store, git } = await harness();
+    const planned = await service.plan({
+      missions: [{ id: "g1", title: "glob scope", scope: ["src/"], tasks: ["touch alpha"] }],
+    });
+    if (!planned.ok) throw new Error(planned.message);
+    await reviewedMission(service, store, git, "g1");
+    git.changed = ["src/alpha.ts"];
+
+    expect((await service.merge({ missionID: "g1" })).ok).toBe(true);
+  });
+
+  test("merge refuses dirty base files it would overwrite, but allows unrelated dirt", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    git.changed = ["src/alpha.ts", "src/registry.ts"];
+    git.dirty = ["src/registry.ts"];
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "base-dirty" });
+
+    git.dirty = ["README.md"];
+    expect((await service.merge({ missionID: "t1" })).ok).toBe(true);
+  });
+
+  test("merge refuses unmerged deps", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git, "t1");
+    await reviewedMission(service, store, git, "t3");
+
+    const result = await service.merge({ missionID: "t3" });
+    expect(result).toMatchObject({ ok: false, reason: "deps-unmerged" });
+  });
+
+  test("merge refuses a busy worker and an unknown worker", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+    const workerID = spawned.sessionID;
+
+    await store.updateState((state) => {
+      state.roster[workerID] = { ...state.roster[workerID]!, status: "active" };
+    });
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "worker-busy" });
+
+    await store.updateState((state) => {
+      delete state.roster[workerID];
+    });
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "worker-unknown" });
+  });
+
+  test("merge refuses a missing branch, base mismatch, and stale base", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+
+    git.branches.delete("feat/alpha-feature");
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "branch-missing" });
+    git.branches.add("feat/alpha-feature");
+
+    git.current.set("canonical", "other");
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "base-mismatch" });
+    git.current.set("canonical", "main");
+
+    git.ancestor = false;
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "stale-base" });
+  });
+
+  test("merge refuses a branch owned by another mission record", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    const mission = (await store.readMission("t1")) as Mission;
+    await store.transaction(async (tx) => {
+      await tx.writeMission({ ...mission, id: "other", status: "abandoned" });
+    });
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "branch-owned" });
+  });
+
+  test("merge conflict aborts, hands off to the worker, and can be completed again", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+    git.changed = ["src/alpha.ts", "src/registry.ts"];
+    git.mergeConflict = true;
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "merge-conflict" });
+    expect(git.abortedMerges).toBe(1);
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.status).toBe("blocked");
+    expect(mission.blockers.join(" ")).toContain("merge-conflict");
+    expect((await store.readState())?.roster[spawned.sessionID]).toMatchObject({ status: "active" });
+    expect(sessions.prompts.at(-1)?.text).toContain("Merge conflict");
+
+    git.commits.add(spawned.worktree);
+    git.heads.set(spawned.worktree, "tip:t1-resolved");
+    const resolved = await service.complete({
+      sessionID: spawned.sessionID,
+      missionID: "t1",
+      summary: "resolved conflict",
+      tasksDone: mission.tasks.map((task) => task.id),
+    });
+    expect(resolved.ok).toBe(true);
+    const updated = (await store.readMission("t1")) as Mission;
+    expect(updated.status).toBe("completed");
+    expect(updated.blockers.join(" ")).not.toContain("merge-conflict");
+  });
+
+  test("rebase invalidates the old review and records the new tip", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+    git.ancestor = false;
+
+    const result = await service.rebase({ missionID: "t1" });
+    expect(result.ok).toBe(true);
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.completionTip).toBe("rebase-tip");
+    expect(mission.lastRebaseAt).toBeTruthy();
+    expect(await store.readReview("t1")).toMatchObject({ status: "hold", merge: "hold" });
+    expect(spawned.worktree).toBeTruthy();
+  });
+
+  test("rebase refuses dirty worktrees and blocks on conflict", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+
+    git.clean.set(spawned.worktree, false);
+    expect(await service.rebase({ missionID: "t1" })).toMatchObject({ ok: false, reason: "worktree-dirty" });
+    git.clean.set(spawned.worktree, true);
+
+    git.ancestor = false;
+    git.rebaseConflict = true;
+    expect(await service.rebase({ missionID: "t1" })).toMatchObject({ ok: false, reason: "rebase-conflict" });
+    expect(git.abortedRebases).toBe(1);
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.status).toBe("blocked");
+  });
+
+  test("teardown keeps dirty worktrees unless force and never removes a live agent", async () => {
+    const { service, store, git, worktree } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+    const worktreePath = spawned.worktree;
+
+    git.clean.set(worktreePath, false);
+    expect(await service.teardown({ missionID: "t1" })).toMatchObject({ ok: false, reason: "worktree-dirty" });
+    expect(worktree.removed).toEqual([]);
+
+    await store.updateState((state) => {
+      state.roster[spawned.sessionID] = { ...state.roster[spawned.sessionID]!, status: "active" };
+    });
+    expect(await service.teardown({ missionID: "t1", force: true })).toMatchObject({ ok: false, reason: "live-agent" });
+
+    await store.updateState((state) => {
+      state.roster[spawned.sessionID] = { ...state.roster[spawned.sessionID]!, status: "released" };
+    });
+    const result = await service.teardown({ missionID: "t1", force: true });
+    expect(result.ok).toBe(true);
+    expect(worktree.removed).toContain(worktreePath);
+    expect((await store.readMission("t1"))?.worktree).toBeNull();
+    expect((await store.readReview("t1"))?.worktree).toBeNull();
+    expect(git.branches.has("feat/alpha-feature")).toBe(true);
+  });
+
+  test("teardown allows removal when the worker session is dead", async () => {
+    const { service, store, git, worktree, sessions } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+
+    await store.updateState((state) => {
+      state.roster[spawned.sessionID] = { ...state.roster[spawned.sessionID]!, status: "active" };
+    });
+    sessions.live.set(spawned.sessionID, false);
+
+    const result = await service.teardown({ missionID: "t1", force: true });
+    expect(result.ok).toBe(true);
+    expect(worktree.removed).toContain(spawned.worktree);
+  });
+
+  test("teardown dry-run reports without removing", async () => {
+    const { service, store, git, worktree } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+
+    const result = await service.teardown({ missionID: "t1", dryRun: true });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.data?.removed).toEqual([]);
+    expect(result.data?.skipped).toContain(spawned.worktree);
+    expect(worktree.removed).toEqual([]);
+  });
+
+  test("teardown dry-run does not promise to remove dirty orphan worktrees", async () => {
+    const { dir, service, store, git, worktree } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    const orphan = join(dir, ".worktrees", "review-alpha-feature-r0");
+    worktree.created.push({ name: "review-alpha-feature-r0", ref: "tip:t1", directory: orphan });
+    git.clean.set(orphan, false);
+
+    const dry = await service.teardown({ missionID: "t1", dryRun: true });
+    expect(dry.ok).toBe(true);
+    if (!dry.ok || !dry.data) return;
+    expect(dry.data.skipped).toContain(orphan);
+    expect(dry.message).toContain("require force");
+
+    const real = await service.teardown({ missionID: "t1" });
+    expect(real).toMatchObject({ ok: false, reason: "worktree-dirty" });
+    expect(worktree.removed).toEqual([]);
+  });
+
+  test("teardown treats an already-missing worktree as removed", async () => {
+    const { service, store, git, worktree } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+    git.missing.add(spawned.worktree);
+
+    const result = await service.teardown({ missionID: "t1" });
+    expect(result.ok).toBe(true);
+    expect(worktree.removed).not.toContain(spawned.worktree);
+    expect((await store.readMission("t1"))?.worktree).toBeNull();
+  });
+
+  test("teardown removes orphan review worktrees from older rounds", async () => {
+    const { dir, service, store, git, worktree } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    const orphan = join(dir, ".worktrees", "review-alpha-feature-r0");
+    worktree.created.push({ name: "review-alpha-feature-r0", ref: "tip:t1", directory: orphan });
+
+    const result = await service.teardown({ missionID: "t1" });
+    expect(result.ok).toBe(true);
+    expect(worktree.removed).toContain(orphan);
+  });
+
+  test("status returns missions, roster, and gate data", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    const status = await service.status();
+    expect(status.ok).toBe(true);
+    if (!status.ok) return;
+    const data = status.data as { gates: Array<{ missionID: string; review: string; merge: string }> };
+    const gate = data.gates.find((entry) => entry.missionID === "t1");
+    expect(gate).toMatchObject({ review: "clean", merge: "merge" });
+  });
+});

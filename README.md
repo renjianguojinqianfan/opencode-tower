@@ -1,0 +1,203 @@
+# opencode-tower
+
+Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 session 把目标拆成多个 mission，worker 在独立 git worktree 中执行，独立 reviewer 审查后，Tower 通过门禁把分支合并回本地 base。
+
+本仓库是 Tower 的独立插件实现。当前只做 **build mission**，不包含 artifact / survey。
+
+## 现在能做什么
+
+- `/tower on` 把当前 session 设为该 workspace 的 Tower 主控。
+- `TowerPlan` 把目标拆成 build mission：`id`/`title`/`scope` 必填，`deps`/`tasks`/`context` 可选；scope 支持文件、目录和 glob，重叠 scope 自动加 merge dep。
+- 可选的 ticket-graph 模式直接接收中性 `WorkItem` 图（`id/title/deps/acceptance/scope/context`），先全量预览，再原子落成 mission；默认关闭。
+- `TowerSpawnFrontier` 只启动依赖已满足且没有 active scope 冲突的任务；`TowerStatus` 与 TUI 显示 frontier、blocked reason 和 wave。
+- `TowerSpawn` 为每个 mission 创建 worktree + branch，并在其中启动 worker session；ticket-graph 模式下，scope 与 active mission 重叠时拒绝为 `scope-busy`。
+- worker 完成后调用 `TowerComplete`；Tower 再启动一个只读 reviewer session，审查指定 tip。
+- `TowerMerge` 按顺序检查：mission 状态、tasks/blockers、worker 是否仍在跑、依赖、branch 归属、base 是否落后、review（必须 clean 且 merge 已批准、tip 匹配）、scope，以及主 checkout 中会被覆盖的未提交改动；最后执行 `git merge --no-ff`。
+- `TowerRebase` 处理 stale base；冲突时 abort，把 mission 标为 `blocked`，交还 worker 解决。
+- `/tower teardown`（对应 `TowerTeardown`）删除可移除的 worktree；branch 和 `.tower/comms` 保留。
+- `TowerMission action:"resume"` 可在 worker 卡住或 server 重启后恢复原 session，不重复派发。
+
+所有操作都在本地完成：不 push 远程，不依赖托管服务。
+
+## 适合什么任务
+
+适合：
+
+- 能拆成多个相对独立、验证方式明确的代码任务，例如多个 feature、多个独立 bug fix、多个模块重构。
+- 每个任务可以写清 scope，并且有对应测试。
+- 希望每个分支都经过独立 review 再合并。
+- 任务需要并行推进，或需求还会变、需要频繁调整方向。
+
+不适合：
+
+- 一个小文件的小改动；Tower 的规划、review、merge 开销不划算。
+- 多个任务必须改同一批文件；scope 重叠会自动加 merge dep，最终接近串行。
+- 需要频繁人工审批、密钥、生产操作或安全敏感变更。
+- 需要 worker 反复提问；worker/reviewer 被禁止使用 `question`。
+- 生成 artifact 或只读调研；这两类当前未实现。
+
+## 环境要求与兼容性
+
+- 当前验证基线：OpenCode 2.4.x；E2E 实测 host 2.4.3，`@opencode/plugin` 类型按 2.4.1。
+- `package.json` 的 `@opencode/plugin` 依赖是 `^2.4.1`：最低支持 2.4.1，允许后续 2.x。低于 2.4.1 的旧版不在支持范围；3.x 是 breaking major，升级后需重跑 typecheck / tests / E2E 再声明兼容。
+- `bun.lock` 只固定本仓库 `bun install` 的精确解析（当前 2.4.1），用于本地/CI 复现；它不是使用方的版本限制，也不代表插件只能跑 2.4.1。
+- 这里的“兼容”指 2.x 内向前兼容，不是回退支持所有旧版，也不是跨 3.x 兼容。
+- 需要 Git 在 `PATH` 上。
+- 目标目录必须是 git 仓库，且当前 checkout 在本地 base branch 上。`/tower <base>` 要求 base 已是本地 branch；当前不会自动 `git init` 或创建缺失 branch。
+- Windows 路径含空格、反斜杠、CRLF 已覆盖。
+
+## 安装与加载
+
+本包的 npm 包名是 `opencode-tower`。在 OpenCode 的 `opencode.json(c)` 中加入：
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["opencode-tower"]
+}
+```
+
+需要固定版本时写成 `"opencode-tower@0.1.0"`。一个 `plugins` 条目会同时加载 server part 和 TUI part：server part 注册 `/tower` 命令和 `Tower*` 工具；TUI part 由终端 UI 从同一个包的 `./tui` 加载。
+
+把配置放在**全局** `opencode.json(c)`，或者把项目级配置提交到仓库：worker 在 worktree 中是独立 location，只在主 checkout 的项目配置里声明插件，worker 可能看不到 `Tower*` 工具。桌面端只会加载 server part；`/tower` 命令和工具可用，但不会显示下面的终端 TUI 面板。
+
+### 本地开发
+
+从源码开发时，可以直接指向本地目录：
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["E:/path/to/opencode-tower"]
+}
+```
+
+本地路径方式不会安装 npm 包，适合修改源码后立即 `/reload`。
+
+## 使用方式
+
+```text
+/tower              查看当前状态（等价于 /tower status）
+/tower on           开启 Tower 模式
+/tower status       查看 mode、owner、base、missions
+/tower <branch>     指定本地 base branch 开启
+/tower teardown     清理可移除的 worktree（branch 和状态保留）
+/tower off          退出 Tower 模式
+```
+
+`/tower on` 只开启模式，不会发送任务。开启后像平常一样对主控说要做什么，例如：
+
+```text
+把这个目标拆成 2-3 个 build mission 并跑完：
+目标：...
+验收：...
+范围：只允许改 src/ 和对应的 test/。
+
+每个 mission 完成后请求独立 review；
+review clean 才 merge；遇到 stale-base 先 rebase。
+```
+
+主控会调用 `TowerPlan` 和 `TowerSpawn`。worker 只负责在 scope 内实现、测试、提交并调用 `TowerComplete`；reviewer 只读，通过 `TowerReview` 返回 `clean`、`hold` 或 `fix-then-merge`；只有 clean、`merge` 已批准且 tip 匹配时才允许合并。
+
+### 可选 ticket-graph 模式
+
+ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/review/merge 门禁，只增加 WorkItem 图入口：
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "opencode-tower",
+      "options": { "ticketGraph": true }
+    }
+  ]
+}
+```
+
+```jsonc
+{
+  "items": [
+    {
+      "id": "alpha",
+      "title": "Alpha feature",
+      "deps": [],
+      "acceptance": ["alpha works"],
+      "scope": ["src/alpha.ts"],
+      "context": "optional context"
+    }
+  ]
+}
+```
+
+先用 `TowerPlanItems { items }` 做全量校验和纯预览（不写状态，也不枚举 mission 或检查 git branch），再用 `{ items, apply: true }` 原子落成 mission，随后调用 `TowerSpawnFrontier`。缺 scope、未知依赖、重复 ID 或环都会整体拒绝；Tower 不推断 scope。可选本地 JSON/markdown importer 支持目录加 `pattern` 导入、跨文件 deps 和逐项来源映射；`to-tickets` 的 `#`/`##`、`**Blocked by:**`、`**Status:**` 与 `- [ ]` 格式可直接读取，但票文件没有 scope，必须在 `TowerPlanItems` 输入中显式传 `scopeMap`。它不依赖 skill 或 tracker 配置，配置与格式见 [docs/work-item-importer.md](docs/work-item-importer.md)。
+
+兼容性上，原有 build 模式的 deps 默认只 gate `TowerMerge`；`spawnRequiresDeps: true` 才让 deps gate `TowerSpawn`，ticket-graph 模式默认打开它，并让 deps gate `TowerSpawnFrontier`，因此下游必须等上游 merged 或 abandoned 才能启动。`autoSpawn` 默认 false；merge 后是否自动开启新 frontier 由该选项控制。`workItemPattern` 可作为目录导入的默认 pattern；`reviewerTimeoutMs` 控制 review retry 超时，默认 `300000`ms。
+
+所有 mission 进入 `merged` / `abandoned` 终态后，调用 `TowerFinalize { target: "目标分支" }`。这里的 base 是集成分支；Tower 会要求集成 checkout 干净、在记录的 base 上且 HEAD 与 base tip 一致，target 分支存在且其 tip 是 base tip 的祖先。fresh 只读 reviewer 通过专用 `TowerFinalReview` 工具提交 `clean` / `hold`，`TowerStatus` 持久化并显示 `finalReview`、findings 与关票状态。
+
+`clean` 会关闭已 merge 的本地 ticket，abandoned 票保留为 `retained`，并返回含 merged/abandoned、各 ticket 结果和最终审查结果的报告。默认在 mission 文件写 `ticketStatus:"closed"`；若票来自项目内 markdown 文件，还会按 id 原子写回 `#`/`##` 票 section 的 `Status:` 或 `**Status:**`，保留原标题级别、字段格式和 CRLF/LF。JSON 来源在 V1 只关闭 mission 元数据。需要接本地 ticket 系统时，向 `createMissionService` 注入 `TicketCloseAdapter`，并遵守确定性 `idempotencyKey`。重复 finalize 不重复 reviewer，并容忍上一次关票写入的 ticket 文件改动；`hold` 不关票；adapter 中途失败时保留 clean verdict，重试只补关未关闭的 ticket。完整语义见 [docs/ticket-graph.md](docs/ticket-graph.md)。
+
+worker 卡住时：
+
+```text
+TowerMission { missionID: "t1", action: "resume" }
+```
+
+`resume` 接受 `active` / `blocked` / `paused` mission，worker 仍在运行时会被拒绝。
+
+## TUI 面板
+
+TUI part 提供状态面板：
+
+- 打开方式：`Ctrl+P` 打开命令面板，搜索 **Toggle Tower status**。面板命令也在 keymap 里绑定了 `Ctrl+Shift+T`，但 Windows Terminal 默认用这个快捷键新建标签，按键可能到不了 OpenCode；优先用 `Ctrl+P`。
+- 面板显示 mode、base、owner、roster 统计、mission 状态、frontier、ticket deps、ready/blocked reason、wave、review 轮次和 blockers。
+- prompt footer 显示 `merged / ready / active / blocked / next wave` 摘要。
+- 面板只读，不会停止或接管 agent；数据从项目 canonical 目录的 `.tower/comms` 读取，每 1.5 秒刷新。
+
+这个面板只属于终端 UI。桌面端没有对应的 GUI part；桌面端仍可通过 `/tower` 命令和工具使用 Tower。
+
+## 状态与安全边界
+
+Tower 的协议状态在项目根目录的 `.tower/comms/`：
+
+- `state.json`：mode、base、owner、roster。
+- `missions/*.json`：mission 状态机。
+- `reviews/*.json`：review 状态和 findings。
+
+把 `.tower/` 加入 `.gitignore`。不要手改这些文件：写入有锁和原子 rename，merge 门禁把 mission、review tip、branch tip 绑定在一起。
+
+额外边界：
+
+- 一个 workspace 只能有一个 Tower owner；只能由用户通过 `/tower on` 开启，agent 不能自行进入。
+- worker/reviewer session 通过 session 级 `deny` 限制 controller 工具；工具内部还会再次校验 owner。
+- worktree 只隔离写入，不是安全沙箱。
+- `TowerMerge` 要求主 checkout 在记录的 base 上，并拒绝覆盖未提交的 base 文件。
+- reviewer 不能编辑；worker 不能 merge/rebase，除非正在处理 Tower 交还的冲突。
+- 只做本地合并，不 push 远程，不提供远端 PR 流程。
+
+## 开发与验证（源码仓库）
+
+```bash
+bun install
+bun run typecheck
+bun test
+bun run test:tui-smoke
+bun run test:ticket-graph-smoke
+```
+
+当前单测/集成测试是 **174 pass / 0 fail / 21 files / 808 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
+
+## 已知边界
+
+- 只有 build mission；artifact / survey 未实现。
+- worker/reviewer 继承 Tower 当前模型；没有按角色选模型或 model pool。
+- 没有 inbox / findings 工具；`TowerMission action:"steer"` 通过 `delivery:"steer"` 注入当前 worker/reviewer 的下一步执行。
+- TUI 面板只读；没有 GUI part。
+- 没有全局并发上限。
+- 重启后不自动恢复，需要显式 `resume`。
+- `/tower <base>` 不会自动创建 base branch。
+- legacy `TowerPlan` 的 title 仍要求 ASCII；`WorkItem` / `TowerPlanItems` 支持非 ASCII。
+
+## License
+
+本项目使用 MIT。Tower 的设计参考 Kimi Code 的 Tower 模式；Kimi Code 的 MIT 版权与许可全文见 `NOTICE`。Kimi Code 是 Moonshot AI 的产品，OpenCode 是其各自权利人的产品；本项目与 Moonshot AI、OpenCode 项目均无隶属或背书关系。

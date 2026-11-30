@@ -1,0 +1,61 @@
+# Ticket-graph 模式
+
+Ticket-graph 模式是 Tower 现有 build runtime 的可选扩展。它直接接收中性的依赖图；不需要 skill、issue tracker 配置、GitHub 或 Linear 集成。默认关闭，因此手动 `TowerPlan` / `TowerSpawn` 行为不变。
+
+## WorkItem 契约
+
+```ts
+interface WorkItem {
+  id: string;
+  title: string;
+  deps?: string[];
+  acceptance: string[];
+  scope: string[];
+  context?: string;
+}
+```
+
+`id`、`title`、`acceptance` 和非空 `scope` 必填。Tower 在预览或应用前校验整张图：ID 必须唯一，依赖必须存在，拒绝自依赖和环，acceptance 不能为空，scope 不能缺失或为空。Tower 从不推断 scope。
+
+控制端先不带 `apply` 调用 `TowerPlanItems`，得到完整 mission 预览且不写状态。预览只做中性的 WorkItem 图校验：不枚举现有 mission，也不检查 git branch。Mission-ID 和 branch 归属检查只在 `apply: true` 时进行。`apply: true` 在一个加锁事务里把每个 WorkItem 写成 mission。Acceptance 条目变成 mission tasks；deps、scope、context 和原始 `ticketID` 保留。任何校验或持久化失败都不会留下部分 plan。
+
+## 本地输入
+
+V1 支持内联 items，以及可选的本地 JSON/markdown 导入。Importer 默认关闭，插件 setup 期间不读取文件系统。配置与格式见 [work-item-importer.md](work-item-importer.md)。`to-tickets` 只是中性契约的一个示例 producer，不是必需工具或目录约定。
+
+## Frontier 与兼容性
+
+`TowerSpawnFrontier` 只启动依赖为 `merged` 或 `abandoned`、且 scope 与 active mission 不冲突的 planned mission。它返回 `ready`、`spawned`、`skipped`、`blocked` 列表。ticket-graph 模式下直接调用 `TowerSpawn` 时，scope 与 active mission 重叠也会返回 `scope-busy`。Scope 冲突和未满足依赖会在 `TowerStatus` 和 TUI 中显示为 blocked reason；依赖深度显示为 `wave`。
+
+`TowerMerge` 的依赖门禁是原有 Tower 兼容行为。`TowerSpawn` 只在打开 `spawnRequiresDeps` 时检查依赖；ticket-graph 模式默认打开。`TowerSpawnFrontier` 要求 ticket-graph 模式，并且总是检查依赖。默认 build 模式仍可提前 spawn 依赖未满足的 mission，但不能在依赖满足前 merge。
+
+每个 worker 仍在自己的 git worktree 和 branch 中运行。完成绑定到精确 tip，独立只读 reviewer 必须返回 `clean`，`TowerMerge` 在执行 `git merge --no-ff` 前应用现有 review、scope、dependency、stale-base 和 dirty-base 门禁。
+
+## 事件驱动生命周期
+
+Tower 注册 `session.hook("experimental.idle")` 接收 idle 通知，也监听 `session.idle`、`session.execution.failed` 和 `session.execution.interrupted` 事件。这些信号更新现有 roster 和 mission 状态；Tower 不新增轮询循环。Steering、resume 和 review retry 使用 `delivery:"steer"`，让运行中的会话在下一个 step 边界收到指令。
+
+如果无法注册 experimental idle hook，Tower 会记录 warning 并回退到 execution events。如果 event streaming 也不可用，现有 liveness inspection 仍是回退：查询失败和未知状态视为 alive，绝不判死；控制端可以检查或显式 resume 会话。
+
+## 最终集成审查
+
+每个 mission 都进入 `merged` 或 `abandoned` 后，调用 `TowerFinalize { target: "<branch>" }`。Tower 检查 canonical integration checkout 干净、在记录的 base 上且正好处于其 tip；还要求 target 分支存在，且其 tip 是 integration base 的祖先。存在 open mission、checkout 脏或分支不对、target 不是祖先时，都会拒绝且不创建 reviewer。
+
+最终 reviewer 是 canonical integration checkout 上的全新只读会话。它用 `git diff <target>..<base>` 对照所有 mission acceptance criteria 审查，并通过仅限 pending reviewer 的 `TowerFinalReview` 工具提交 `clean` 或 `hold`。Tower 不从 prompt 文本推断成功。`TowerStatus` 暴露持久化的 `finalReview`，包括 target/tips、verdict、findings、reviewer 和关票状态。
+
+`clean` verdict 会关闭已 merge mission 的本地票，并返回包含 merged/abandoned mission 和 ticket 结果的报告。Abandoned mission 的票保留，不记为 closed。默认 Tower 在每个 merged mission 上记录 `ticketStatus:"closed"`；如果 mission 来自 canonical 项目 checkout 内的 markdown 文件，还会原子地把该文件匹配的 `# id:` 或 `## id:` section 改为 `Status: closed`，并保留标题级别、字段格式和换行风格。JSON 导入和非 markdown 来源在 V1 只关闭 mission 元数据。本地集成可以向 `createMissionService` 注入 `TicketCloseAdapter`；它接收 `ticketID`、`missionID`、`target`、`integrationTip`、`source` 和确定性的 `idempotencyKey`，并且必须遵守该 key。每个票在自己的事务中关闭。如果 adapter 失败，clean verdict 仍持久化，重试 finalize 只补关未关闭的票。
+
+重复 finalize 是幂等的：pending review 复用其 reviewer，已完成的 clean review 只补关未关闭的票，hold review 保持 hold 且不关票。Clean review 容忍它自己的 closeout 写出的 ticket 文件改动；无关的 dirty 文件仍会拒绝 finalize。target 或 integration tip 改变会开始新的 final review，同时保留已关闭的 mission ID。
+
+## Standalone 回归守卫
+
+`test/ticket-graph-standalone.test.ts` 用没有 `skill` API 的 context 加载真实 server 插件，执行 `/tower on`，并同时跑手动 `TowerPlan` 和 `TowerPlanItems`。它还拒绝 skill import、skill 目录读取、`ctx.skill` 查询、必需的 tracker 文档，以及 `src` 中硬编码的 scratch 路径；另一个 guard 把 `Blocked by`、`What to build` 等票模板词汇限制在可选 importer adapter 内。
+
+运行机械检查：
+
+```bash
+bun run typecheck
+bun test
+bun run test:tui-smoke
+bun run test:ticket-graph-smoke
+```

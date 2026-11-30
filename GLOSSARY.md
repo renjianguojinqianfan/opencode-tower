@@ -1,0 +1,98 @@
+# Tower
+
+Tower 是 OpenCode V2 插件：主会话作控制塔，把目标拆成 mission；worker 在独立 git worktree 执行，reviewer 审查，Tower 通过门禁后合并回本地 base。
+
+## 术语
+
+### 角色与会话
+
+**Tower 模式（Tower mode）**：
+仅由用户通过 `/tower` 开启的 per-workspace 状态；它给主会话增加 Tower 指令和工具，但不改变主会话的 agent。
+_避免_：Tower agent、全局模式
+
+**Tower 会话（Tower session）**：
+拥有 Tower 模式、充当控制塔的用户主会话。
+_避免_：orchestrator、main agent
+
+**Worker 会话（Worker session）**：
+mission worktree 中的 top-level 会话，只执行一个 mission。
+_避免_：subagent、child session
+
+**Reviewer 会话（Reviewer session）**：
+detached review worktree 中的 top-level 会话，针对一个 review round 审查一个 mission tip。
+_避免_：review agent、worker
+
+**Top-level 会话**：
+没有 parent 的会话；它的 location 可以是任意 workspace 目录。
+_避免_：primary session
+
+**Child 会话**：
+用 `parentID` 创建的会话；它的 location 强制等于 parent 的 location。
+_避免_：subagent session
+
+**Primary agent**：
+用于运行主会话、可被选为默认 agent 的 agent 模式。
+_避免_：main agent
+
+**Subagent 模式的 agent**：
+文档中用于通过 `subagent` 工具启动 child 会话的 agent 模式。该模式本身不决定会话拓扑。
+_避免_：worker
+
+### Mission 与门禁
+
+**Mission**：
+一个工作单元，包含 kind、scope、deps、tasks、status、branch、worktree、owner 和 context。
+_避免_：task、job
+
+**Mission kind**：
+`build`（代码 diff + 独立 review）、`survey`（只读）或 `artifact`（人工验收）。当前只实现 build。
+_避免_：type
+
+**Base**：
+Tower 把 mission 合并回去的本地分支。
+_避免_：main、target branch
+
+**Tip**：
+mission 分支末端的 commit SHA。
+_避免_：head
+
+**Review**：
+绑定到具体 tip 的结论；只有 `clean` 且 `merge` 才批准。
+_避免_：approval
+
+**Merge gate**：
+合并 mission 分支前按顺序检查的前置条件集合。
+_避免_：review gate
+
+**Deps**：
+mission 依赖，始终阻止 merge。只有打开 `spawnRequiresDeps` 时才阻止直接 spawn；ticket-graph 模式默认打开。
+_避免_：blockers
+
+**Blocker**：
+阻止 merge 的未解决 mission note；它不是依赖。
+_避免_：deps
+
+**Spawn**：
+创建 mission worktree/branch 及其 worker 会话。
+_避免_：launch
+
+**Worktree**：
+专属于一个 mission 的 Git worktree，或一个 detached review worktree。
+_避免_：sandbox
+
+**Workspace**：
+拥有一个 `.tower` 状态、最多一个 Tower owner 的 canonical 项目根目录。
+_避免_：project
+
+**Owner**：
+记录为某个 workspace 唯一控制者的 Tower 会话 ID。
+_避免_：lock
+
+**Roster**：
+从会话 ID 到 role、mission、status 的持久化映射。
+_避免_：session list
+
+**State**：
+作为协议事实源的 `.tower/comms` 文件。
+_避免_：storage
+

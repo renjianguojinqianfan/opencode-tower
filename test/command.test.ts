@@ -1,0 +1,86 @@
+import { describe, expect, test } from "bun:test";
+import { runTowerCommand } from "../src/command";
+import type { ModeResult, TowerMode, TowerStatus } from "../src/mode";
+
+function status(): TowerStatus {
+  return {
+    mode: "off",
+    base: null,
+    ownerSessionID: null,
+    ownerActive: false,
+    currentBranch: "main",
+    missions: [],
+    roster: {},
+    commsDir: "/tmp/.tower/comms",
+  };
+}
+
+function fakeMode(calls: Array<[string, unknown]>, result: ModeResult = { ok: true, message: "ok" }): TowerMode {
+  return {
+    async enable(input) {
+      calls.push(["enable", input]);
+      return result;
+    },
+    async disable(input) {
+      calls.push(["disable", input]);
+      return result;
+    },
+    async teardown(input) {
+      calls.push(["teardown", input]);
+      return result;
+    },
+    async status() {
+      calls.push(["status", undefined]);
+      return status();
+    },
+  };
+}
+
+describe("/tower command", () => {
+  test("on enables on the current branch", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const text = await runTowerCommand(fakeMode(calls), "ses_owner", "on");
+
+    expect(calls).toEqual([["enable", { sessionID: "ses_owner" }]]);
+    expect(text).toContain("Tower: ok");
+  });
+
+  test("a bare argument enables on that base", async () => {
+    const calls: Array<[string, unknown]> = [];
+    await runTowerCommand(fakeMode(calls), "ses_owner", "release/1.0");
+
+    expect(calls).toEqual([["enable", { sessionID: "ses_owner", base: "release/1.0" }]]);
+  });
+
+  test("off and teardown dispatch to the mode", async () => {
+    const calls: Array<[string, unknown]> = [];
+    await runTowerCommand(fakeMode(calls), "ses_owner", "off");
+    await runTowerCommand(fakeMode(calls), "ses_owner", "teardown");
+
+    expect(calls).toEqual([
+      ["disable", { sessionID: "ses_owner" }],
+      ["teardown", { sessionID: "ses_owner" }],
+    ]);
+  });
+
+  test("status prints a human summary and a stable JSON block", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const text = await runTowerCommand(fakeMode(calls), "ses_owner", "status");
+
+    expect(text).toContain("Tower: off");
+    expect(text).toContain("```json");
+    expect(text).toContain('"currentBranch": "main"');
+  });
+
+  test("refusals keep the structured reason", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const text = await runTowerCommand(
+      fakeMode(calls, { ok: false, reason: "owner-busy", message: "owned by ses_a" }),
+      "ses_b",
+      "on",
+    );
+
+    expect(text).toContain("owner-busy");
+    expect(text).toContain("owned by ses_a");
+  });
+});

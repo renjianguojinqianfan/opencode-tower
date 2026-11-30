@@ -1,0 +1,377 @@
+import type { Plugin } from "@opencode/plugin";
+import type { MissionService, ServiceResult, SessionModel } from "./mission";
+import type { WorkItem } from "./work-item";
+import type { WorkItemScopeMap } from "./importer";
+import { withGitLease } from "./lease";
+import type { TowerStore } from "./store";
+
+type Context = Plugin.Context;
+
+function toResult(result: ServiceResult): { content: string } {
+  if (!result.ok) {
+    throw new Error(`Tower refused (${result.reason}): ${result.message}`);
+  }
+  const data =
+    result.data === undefined
+      ? ""
+      : `\n\n\`\`\`json\n${JSON.stringify(result.data, null, 2)}\n\`\`\``;
+  return { content: `${result.message}${data}` };
+}
+
+export async function requireTowerOwner(store: TowerStore, sessionID: string): Promise<void> {
+  const state = await store.readState();
+  if (!state || state.mode !== "on") {
+    throw new Error("Tower refused (mode-off): Tower is off.");
+  }
+  if (state.ownerSessionID !== sessionID) {
+    throw new Error(
+      `Tower refused (not-owner): Tower is owned by ${state.ownerSessionID ?? "another session"}.`,
+    );
+  }
+}
+
+async function ownerModel(ctx: Context, sessionID: string): Promise<SessionModel | undefined> {
+  const session = await ctx.session.get({ sessionID });
+  return session.model ? { providerID: session.model.providerID, id: session.model.id } : undefined;
+}
+
+const MISSION_INPUT = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    title: { type: "string" },
+    scope: { type: "array", items: { type: "string" } },
+    deps: { type: "array", items: { type: "string" } },
+    tasks: {
+      type: "array",
+      items: {
+        anyOf: [
+          { type: "string" },
+          {
+            type: "object",
+            properties: { id: { type: "string" }, text: { type: "string" } },
+            required: ["id", "text"],
+            additionalProperties: false,
+          },
+        ],
+      },
+    },
+    context: { type: "string" },
+  },
+  required: ["id", "title", "scope"],
+  additionalProperties: false,
+} as const;
+
+const WORK_ITEM_INPUT = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    title: { type: "string" },
+    deps: { type: "array", items: { type: "string" } },
+    acceptance: { type: "array", items: { type: "string" } },
+    scope: { type: "array", items: { type: "string" } },
+    context: { type: "string" },
+  },
+  required: ["id", "title", "acceptance", "scope"],
+  additionalProperties: false,
+} as const;
+
+export async function registerTowerTools(
+  ctx: Context,
+  deps: { mission: MissionService; store: TowerStore },
+): Promise<void> {
+  const { mission, store } = deps;
+
+  await ctx.tool.transform((editor) => {
+    editor.add({
+      name: "TowerPlan",
+      description:
+        "Tower controller only. Create build missions with scope, tasks, and deps. Overlapping scopes get an automatic merge dep.",
+      input: {
+        type: "object",
+        properties: {
+          missions: { type: "array", items: MISSION_INPUT },
+        },
+        required: ["missions"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        await requireTowerOwner(store, context.sessionID);
+        return toResult(await mission.plan(input as { missions: never[] }));
+      },
+    });
+
+    editor.add({
+      name: "TowerPlanItems",
+      description:
+        "Tower controller only. Validate neutral WorkItem values and preview missions, or explicitly apply them in ticket-graph mode. No skill is required.",
+      input: {
+        type: "object",
+        properties: {
+          items: { type: "array", items: WORK_ITEM_INPUT },
+          source: { type: "string" },
+          format: { type: "string", enum: ["json", "markdown"] },
+          pattern: { type: "string" },
+          scopeMap: {
+            type: "object",
+            additionalProperties: { type: "array", items: { type: "string" } },
+          },
+          apply: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        await requireTowerOwner(store, context.sessionID);
+        const planInput = input as {
+          items?: WorkItem[];
+          source?: string;
+          format?: "json" | "markdown";
+          pattern?: string;
+          scopeMap?: WorkItemScopeMap;
+          apply?: boolean;
+        };
+        if (planInput.items && planInput.source) {
+          throw new Error("Tower refused (ambiguous-input): provide either items or source, not both.");
+        }
+        return toResult(
+          planInput.source || !planInput.items
+            ? await mission.importItems(planInput)
+            : await mission.planItems({ items: planInput.items!, ...(planInput.apply ? { apply: true } : {}) }),
+        );
+      },
+    });
+
+    editor.add({
+      name: "TowerSpawn",
+      description:
+        "Tower controller only. Create a mission branch and worktree and start a worker session in it.",
+      input: {
+        type: "object",
+        properties: { missionID: { type: "string" } },
+        required: ["missionID"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        await requireTowerOwner(store, context.sessionID);
+        return toResult(
+          await mission.spawn({
+            ...(input as { missionID: string }),
+            model: await ownerModel(ctx, context.sessionID),
+          }),
+        );
+      },
+    });
+
+    editor.add({
+      name: "TowerSpawnFrontier",
+      description:
+        "Tower controller only. In ticket-graph mode, start every planned mission with satisfied deps and no active scope conflict; report ready, spawned, skipped, and blocked missions.",
+      input: { type: "object", properties: {}, additionalProperties: false },
+      execute: async (_input, context) => {
+        await requireTowerOwner(store, context.sessionID);
+        return toResult(
+          await mission.spawnFrontier({ model: await ownerModel(ctx, context.sessionID) }),
+        );
+      },
+    });
+
+    editor.add({
+      name: "TowerMission",
+      description:
+        "Tower controller only. Inspect, review, steer, pause, resume, abandon, or retry a timed-out review for a mission.",
+      input: {
+        type: "object",
+        properties: {
+          missionID: { type: "string" },
+          action: {
+            type: "string",
+            enum: ["status", "review", "steer", "resume", "abandon", "pause", "retry-review"],
+          },
+          text: { type: "string" },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        await requireTowerOwner(store, context.sessionID);
+        return toResult(
+          await mission.mission({
+            ...(input as {
+              missionID?: string;
+              action?: "status" | "review" | "steer" | "resume" | "abandon" | "pause" | "retry-review";
+              text?: string;
+            }),
+            model: await ownerModel(ctx, context.sessionID),
+          }),
+        );
+      },
+    });
+
+    editor.add({
+      name: "TowerMerge",
+      description:
+        "Tower controller only. Merge a completed, clean-reviewed mission into the base with --no-ff after all gates pass.",
+      input: {
+        type: "object",
+        properties: { missionID: { type: "string" } },
+        required: ["missionID"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        await requireTowerOwner(store, context.sessionID);
+        return toResult(
+          await withGitLease(async () =>
+            mission.merge({ ...(input as { missionID: string }), model: await ownerModel(ctx, context.sessionID) }),
+          ),
+        );
+      },
+    });
+
+    editor.add({
+      name: "TowerRebase",
+      description:
+        "Tower controller only. Rebase a completed mission branch onto the base when it is stale. A conflict aborts the rebase and blocks the mission; a successful rebase requires a new review.",
+      input: {
+        type: "object",
+        properties: { missionID: { type: "string" } },
+        required: ["missionID"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        await requireTowerOwner(store, context.sessionID);
+        return toResult(await withGitLease(() => mission.rebase(input as { missionID: string })));
+      },
+    });
+
+    editor.add({
+      name: "TowerFinalize",
+      description:
+        "Tower controller only. Start or resume an idempotent read-only review of the integrated target, close local tickets after a clean verdict, and report the result.",
+      input: {
+        type: "object",
+        properties: { target: { type: "string" } },
+        required: ["target"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        await requireTowerOwner(store, context.sessionID);
+        const model = await ownerModel(ctx, context.sessionID);
+        return toResult(
+          await withGitLease(() => mission.finalize({ ...(input as { target: string }), model })),
+        );
+      },
+    });
+
+    editor.add({
+      name: "TowerStatus",
+      description: "Tower controller only. Show mode, missions, branches, worktrees, deps, final review, and roster. No model call.",
+      input: { type: "object", properties: {}, additionalProperties: false },
+      execute: async (_input, context) => {
+        await requireTowerOwner(store, context.sessionID);
+        return toResult(await mission.status());
+      },
+    });
+
+    editor.add({
+      name: "TowerTeardown",
+      description:
+        "Tower controller only. Remove mission/review worktrees. Dirty worktrees need force; live workers/reviewers are never force-removed; branches and .tower/comms stay, and Tower mode stays on.",
+      input: {
+        type: "object",
+        properties: {
+          missionID: { type: "string" },
+          force: { type: "boolean" },
+          dryRun: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        await requireTowerOwner(store, context.sessionID);
+        return toResult(
+          await mission.teardown(
+            input as { missionID?: string; force?: boolean; dryRun?: boolean },
+          ),
+        );
+      },
+    });
+
+    editor.add({
+      name: "TowerComplete",
+      description:
+        "Worker only. Report a clean, committed worktree and mark every task done. Tower is woken automatically.",
+      input: {
+        type: "object",
+        properties: {
+          missionID: { type: "string" },
+          summary: { type: "string" },
+          tasksDone: { type: "array", items: { type: "string" } },
+        },
+        required: ["missionID", "summary", "tasksDone"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        return toResult(
+          await mission.complete({
+            sessionID: context.sessionID,
+            ...(input as { missionID: string; summary: string; tasksDone: string[] }),
+          }),
+        );
+      },
+    });
+
+    editor.add({
+      name: "TowerReview",
+      description:
+        "Reviewer only. Bind a verdict to the exact mission tip. Only clean + merge approves; hold and fix-then-merge send the mission back.",
+      input: {
+        type: "object",
+        properties: {
+          missionID: { type: "string" },
+          status: { type: "string", enum: ["clean", "hold", "fix-then-merge"] },
+          summary: { type: "string" },
+          findings: { type: "array", items: { type: "string" } },
+        },
+        required: ["missionID", "status"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        return toResult(
+          await mission.review({
+            sessionID: context.sessionID,
+            ...(input as {
+              missionID: string;
+              status: "clean" | "hold" | "fix-then-merge";
+              summary?: string;
+              findings?: string[];
+            }),
+          }),
+        );
+      },
+    });
+
+    editor.add({
+      name: "TowerFinalReview",
+      description:
+        "Pending final reviewer only. Bind a clean or hold verdict to the exact integrated target and record findings. Tower closes local tickets only after clean.",
+      input: {
+        type: "object",
+        properties: {
+          status: { type: "string", enum: ["clean", "hold"] },
+          summary: { type: "string" },
+          findings: { type: "array", items: { type: "string" } },
+        },
+        required: ["status"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        return toResult(
+          await withGitLease(() =>
+            mission.submitFinalReview({
+              sessionID: context.sessionID,
+              ...(input as { status: "clean" | "hold"; summary?: string; findings?: string[] }),
+            }),
+          ),
+        );
+      },
+    });
+  });
+}

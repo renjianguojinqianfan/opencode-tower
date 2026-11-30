@@ -1,0 +1,139 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { PluginContextProvider } from "@opencode/plugin/tui";
+import { testRender } from "@opentui/solid";
+
+const root = await mkdtemp(join(tmpdir(), "tower graph tui "));
+const canonical = join(root, "canonical checkout");
+const worktree = join(root, "worktree checkout");
+const comms = join(canonical, ".tower", "comms");
+const writeJSON = (path, value) => writeFile(path, JSON.stringify(value));
+
+await mkdir(join(comms, "missions"), { recursive: true });
+await mkdir(join(comms, "reviews"), { recursive: true });
+await mkdir(join(worktree, ".tower", "comms", "missions"), { recursive: true });
+await writeJSON(join(comms, "state.json"), {
+  version: 1,
+  mode: "on",
+  base: "main",
+  ownerSessionID: "ses_tower",
+  roster: { ses_tower: { role: "tower", mission: null, status: "active" } },
+});
+await writeJSON(join(comms, "missions", "alpha.json"), {
+  id: "alpha", ticketID: "ticket-alpha", title: "Alpha", status: "active", deps: [], scope: ["src/shared/"],
+});
+await writeJSON(join(comms, "missions", "beta.json"), {
+  id: "beta", ticketID: "ticket-beta", title: "Beta", status: "planned", deps: ["alpha"], scope: ["src/beta.ts"],
+});
+await writeJSON(join(comms, "missions", "delta.json"), {
+  id: "delta", ticketID: "ticket-delta", title: "Delta", status: "planned", deps: [], scope: ["src/shared/delta.ts"],
+});
+await writeJSON(join(comms, "missions", "gamma.json"), {
+  id: "gamma", ticketID: "ticket-gamma", title: "Gamma", status: "completed", deps: [], scope: ["src/gamma.ts"],
+});
+await writeJSON(join(comms, "reviews", "gamma.json"), {
+  missionID: "gamma", status: "pending", round: 1,
+});
+await writeJSON(join(worktree, ".tower", "comms", "missions", "wrong.json"), {
+  id: "wrong", title: "Wrong worktree", status: "active", deps: [], scope: ["wrong.ts"],
+});
+
+const tuiModule = await import(pathToFileURL(join(import.meta.dir, "..", "src", "tui.tsx")).href);
+const plugin = tuiModule.default;
+
+function contextFor(directory) {
+  const slots = [];
+  const layers = [];
+  return {
+    slots,
+    layers,
+    context: {
+      location: { directory: worktree },
+      data: {
+        project: {
+          sync: async () => undefined,
+          list: () => [{ canonical: directory }],
+        },
+      },
+      theme: {
+        border: { base: "#888888" },
+        text: {
+          base: "#ffffff",
+          muted: "#888888",
+          feedback: {
+            success: { base: "#00ff00" },
+            error: { base: "#ff0000" },
+            warning: { base: "#ffff00" },
+            info: { base: "#0000ff" },
+          },
+        },
+      },
+      ui: {
+        slot: (claim) => { slots.push(claim); return () => undefined; },
+        panel: { current: () => undefined, open: () => true, close: () => undefined },
+      },
+      keymap: { layer: (factory) => { layers.push(factory()); return () => undefined; } },
+    },
+  };
+}
+
+async function renderText(context, makeNode, width, height) {
+  const setup = await testRender(
+    () => PluginContextProvider({ value: context, get children() { return makeNode(); } }),
+    { width, height, exitOnCtrlC: false },
+  );
+  try {
+    await setup.renderOnce();
+    return setup.captureCharFrame();
+  } finally {
+    await setup.dispose();
+  }
+}
+
+const loaded = contextFor(canonical);
+const cleanup = await plugin.setup(loaded.context);
+const panel = loaded.slots.find((slot) => slot.append === "session.panel");
+const footer = loaded.slots.find((slot) => slot.append === "prompt.footer.status");
+assert(panel && footer, "Tower panel and footer slots must register");
+const panelText = await renderText(loaded.context, () => panel.render({ name: "tower" }), 120, 32);
+const footerText = await renderText(loaded.context, () => footer.render(), 120, 4);
+assert.match(panelText, /frontier -/);
+assert.match(panelText, /ticket ticket-alpha · deps - · active · wave 1 · review none/);
+assert.match(panelText, /ticket ticket-beta · deps alpha · blocked:deps-unmerged · wave 2 · review none/);
+assert.match(panelText, /ticket ticket-delta · deps - · blocked:scope-busy · wave 1 · review none/);
+assert.match(panelText, /ticket ticket-gamma · deps - · blocked:review-pending · wave 1 · review pending/);
+assert.doesNotMatch(panelText, /Wrong worktree/);
+assert.equal(footerText.replace(/\s+/g, " ").trim(), "Tower 0/4 merged · 0 ready · 1 active · 3 blocked · next wave -");
+
+await writeJSON(join(comms, "missions", "alpha.json"), {
+  id: "alpha", ticketID: "ticket-alpha", title: "Alpha", status: "merged", deps: [], scope: ["src/shared/"],
+});
+await writeJSON(join(comms, "missions", "delta.json"), {
+  id: "delta", ticketID: "ticket-delta", title: "Delta", status: "abandoned", deps: [], scope: ["src/shared/delta.ts"],
+});
+await writeJSON(join(comms, "missions", "beta.json"), {
+  id: "beta", ticketID: "ticket-beta", title: "Beta", status: "planned", deps: ["alpha"], scope: ["src/beta.ts"],
+});
+const advanced = contextFor(canonical);
+const cleanupAdvanced = await plugin.setup(advanced.context);
+const advancedFooter = advanced.slots.find((slot) => slot.append === "prompt.footer.status");
+const nextWaveFooter = await renderText(advanced.context, () => advancedFooter.render(), 120, 4);
+assert.equal(nextWaveFooter.replace(/\s+/g, " ").trim(), "Tower 1/4 merged · 1 ready · 0 active · 1 blocked · next wave 2");
+cleanup();
+cleanupAdvanced();
+
+const missingDir = join(root, "missing state");
+await mkdir(missingDir, { recursive: true });
+const missing = contextFor(missingDir);
+const cleanupMissing = await plugin.setup(missing.context);
+const missingPanel = missing.slots.find((slot) => slot.append === "session.panel");
+const missingFooter = missing.slots.find((slot) => slot.append === "prompt.footer.status");
+assert.match(await renderText(missing.context, () => missingPanel.render({ name: "tower" }), 120, 8), /No \.tower\/comms state/);
+assert.equal((await renderText(missing.context, () => missingFooter.render(), 120, 4)).trim(), "");
+cleanupMissing();
+
+await rm(root, { recursive: true, force: true });
+console.log("Ticket-graph TUI smoke passed: frontier/reason/wave/review/footer/canonical/missing-state");

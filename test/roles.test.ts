@@ -1,0 +1,37 @@
+import { describe, expect, test } from "bun:test";
+import { ALL_TOWER_TOOLS, allowedTools } from "../src/roles";
+
+describe("Tower role matrix", () => {
+  test("Tower sees control tools but not Complete or Review", () => {
+    const tools = allowedTools("tower");
+    expect(tools.has("TowerPlan")).toBe(true);
+    expect(tools.has("TowerSpawn")).toBe(true);
+    expect(tools.has("TowerMission")).toBe(true);
+    expect(tools.has("TowerMerge")).toBe(true);
+    expect(tools.has("TowerRebase")).toBe(true);
+    expect(tools.has("TowerStatus")).toBe(true);
+    expect(tools.has("TowerComplete")).toBe(false);
+    expect(tools.has("TowerReview")).toBe(false);
+  });
+
+  test("worker sees only Complete", () => {
+    expect([...allowedTools("worker")]).toEqual(["TowerComplete"]);
+  });
+
+  test("reviewer sees only Review", () => {
+    expect([...allowedTools("reviewer")]).toEqual(["TowerReview"]);
+  });
+
+  test("no role sees no Tower tools", () => {
+    expect([...allowedTools(null)]).toEqual([]);
+  });
+
+  test("the full registry is covered by a role", () => {
+    const union = new Set([
+      ...allowedTools("tower"),
+      ...allowedTools("worker"),
+      ...allowedTools("reviewer"),
+    ]);
+    expect([...union].sort()).toEqual([...ALL_TOWER_TOOLS].sort());
+  });
+});
