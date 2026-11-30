@@ -10,6 +10,14 @@
     "worktree",
     "code-review"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/renjianguojinqianfan/opencode-tower.git"
+  },
+  "homepage": "https://github.com/renjianguojinqianfan/opencode-tower#readme",
+  "bugs": {
+    "url": "https://github.com/renjianguojinqianfan/opencode-tower/issues"
+  },
   "license": "MIT",
   "type": "module",
   "exports": {
