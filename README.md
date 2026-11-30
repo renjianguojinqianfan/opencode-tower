@@ -187,6 +187,17 @@ bun run test:ticket-graph-smoke
 
 当前单测/集成测试是 **174 pass / 0 fail / 21 files / 808 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
 
+## 发布（维护者）
+
+发布由 GitHub Release 触发 `.github/workflows/publish.yml`：
+
+1. 更新 `package.json` 的 `version`，提交并推送 `main`。
+2. 创建并推送 tag：`git tag v0.1.1 && git push origin v0.1.1`。
+3. 在 GitHub 用该 tag 创建并发布 Release。
+4. Actions 会安装依赖、跑 `typecheck` / `bun test`、校验 tag 与 `package.json` 版本一致，然后执行 `npm publish --provenance`。
+
+npm 侧使用 GitHub Actions Trusted Publishing（OIDC），不需要在仓库保存 `NPM_TOKEN`。工作流文件名是 `publish.yml`；一次性配置在 npm 包的 Settings → Trusted publishing，填入仓库 `renjianguojinqianfan/opencode-tower`。
+
 ## 已知边界
 
 - 只有 build mission；artifact / survey 未实现。
