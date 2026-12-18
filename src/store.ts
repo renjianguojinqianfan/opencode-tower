@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, open, readFile, readdir, rename, stat, truncate, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { TowerRole } from "./roles";
 
 export type TowerModeState = "on" | "off";
@@ -127,12 +127,44 @@ async function writeJsonAtomic(target: string, value: unknown): Promise<void> {
   }
 }
 
-async function readJson<T>(target: string): Promise<T | undefined> {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidStateShape(value: unknown): value is TowerState {
+  if (!isPlainObject(value)) return false;
+  if (value.mode !== "on" && value.mode !== "off") return false;
+  if (value.missions !== undefined && !Array.isArray(value.missions)) return false;
+  if (value.roster !== undefined && !isPlainObject(value.roster)) return false;
+  if (value.reviews !== undefined && !isPlainObject(value.reviews)) return false;
+  return true;
+}
+
+function isValidMissionShape(value: unknown): value is MissionFile {
+  return isPlainObject(value) && typeof value.id === "string" && typeof value.status === "string";
+}
+
+function isValidReviewShape(value: unknown): value is ReviewFile {
+  return isPlainObject(value);
+}
+
+type JsonFileRead =
+  | { kind: "ok"; value: unknown }
+  | { kind: "missing" }
+  | { kind: "corrupt" };
+
+async function readJsonFile(target: string): Promise<JsonFileRead> {
+  let text: string;
   try {
-    return JSON.parse(await readFile(target, "utf8")) as T;
+    text = await readFile(target, "utf8");
   } catch (error) {
-    if (isErrno(error, "ENOENT")) return undefined;
+    if (isErrno(error, "ENOENT")) return { kind: "missing" };
     throw error;
+  }
+  try {
+    return { kind: "ok", value: JSON.parse(text) as unknown };
+  } catch {
+    return { kind: "corrupt" };
   }
 }
 
@@ -146,6 +178,7 @@ export class TowerStore {
   private readonly now: () => number;
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
+  private lockDepth = 0;
 
   constructor(
     readonly canonical: string,
@@ -169,21 +202,35 @@ export class TowerStore {
   }
 
   async readState(): Promise<TowerState | undefined> {
-    const state = await readJson<TowerState>(this.paths.state);
-    if (state) {
+    const result = await readJsonFile(this.paths.state);
+    if (result.kind === "ok" && isValidStateShape(result.value)) {
+      const state = result.value;
       state.missions ??= [];
       state.roster ??= {};
       state.reviews ??= {};
       return state;
     }
 
-    if (!(await this.commsDirExists())) return undefined;
+    if (result.kind === "missing") {
+      if (!(await this.commsDirExists())) return undefined;
+      const missions = await this.listMissions();
+      return {
+        ...emptyState(),
+        missions: missions.map((mission) => mission.id),
+        recoveredAt: new Date(this.now()).toISOString(),
+      };
+    }
 
+    const backupPath = await this.backupCorruptFile(this.paths.state);
+    const backup = backupPath ? basename(backupPath) : undefined;
+    await this.appendLogBestEffort({ type: "state-corrupt", backup });
     const missions = await this.listMissions();
     return {
       ...emptyState(),
       missions: missions.map((mission) => mission.id),
       recoveredAt: new Date(this.now()).toISOString(),
+      recoveredFrom: "corrupt",
+      ...(backup ? { recoveredBackup: backup } : {}),
     };
   }
 
@@ -236,33 +283,21 @@ export class TowerStore {
       const logSize = logExisted ? (await stat(this.paths.log)).size : 0;
       const tx: TowerTransaction = {
         state,
-        readMission: (id) => {
-          if (!MISSION_ID_PATTERN.test(id)) throw new Error(`invalid mission id: ${id}`);
-          return readJson<MissionFile>(join(this.paths.missions, `${id}.json`));
-        },
+        readMission: (id) => this.readMission(id),
         writeMission: async (mission) => {
           if (!MISSION_ID_PATTERN.test(mission.id)) throw new Error(`invalid mission id: ${mission.id}`);
           if (!previousMissions.has(mission.id)) {
-            previousMissions.set(
-              mission.id,
-              await readJson<MissionFile>(join(this.paths.missions, `${mission.id}.json`)),
-            );
+            previousMissions.set(mission.id, await this.readMission(mission.id));
           }
           await mkdir(this.paths.missions, { recursive: true });
           await writeJsonAtomic(join(this.paths.missions, `${mission.id}.json`), mission);
           state.missions = Array.from(new Set([...state.missions, mission.id])).sort();
         },
-        readReview: (id) => {
-          if (!MISSION_ID_PATTERN.test(id)) throw new Error(`invalid mission id: ${id}`);
-          return readJson<ReviewFile>(join(this.paths.reviews, `${id}.json`));
-        },
+        readReview: (id) => this.readReview(id),
         writeReview: async (review) => {
           if (!MISSION_ID_PATTERN.test(review.missionID)) throw new Error(`invalid mission id: ${review.missionID}`);
           if (!previousReviews.has(review.missionID)) {
-            previousReviews.set(
-              review.missionID,
-              await readJson<ReviewFile>(join(this.paths.reviews, `${review.missionID}.json`)),
-            );
+            previousReviews.set(review.missionID, await this.readReview(review.missionID));
           }
           await mkdir(this.paths.reviews, { recursive: true });
           await writeJsonAtomic(join(this.paths.reviews, `${review.missionID}.json`), review);
@@ -304,7 +339,7 @@ export class TowerStore {
 
   async readReview(id: string): Promise<ReviewFile | undefined> {
     if (!MISSION_ID_PATTERN.test(id)) throw new Error(`invalid mission id: ${id}`);
-    return readJson<ReviewFile>(join(this.paths.reviews, `${id}.json`));
+    return this.readValidatedFile(join(this.paths.reviews, `${id}.json`), isValidReviewShape);
   }
 
   async listMissions(): Promise<MissionFile[]> {
@@ -319,16 +354,58 @@ export class TowerStore {
     const missions: MissionFile[] = [];
     for (const name of names) {
       if (!name.endsWith(".json")) continue;
-      const mission = await readJson<MissionFile>(join(this.paths.missions, name));
-      if (!mission || typeof mission.id !== "string" || typeof mission.status !== "string") continue;
-      missions.push(mission);
+      const target = join(this.paths.missions, name);
+      const result = await readJsonFile(target);
+      if (result.kind === "missing") continue;
+      if (result.kind === "ok" && isValidMissionShape(result.value)) {
+        missions.push(result.value);
+        continue;
+      }
+      await this.backupCorruptFile(target);
     }
     return missions.sort((a, b) => a.id.localeCompare(b.id));
   }
 
   async readMission(id: string): Promise<MissionFile | undefined> {
     if (!MISSION_ID_PATTERN.test(id)) throw new Error(`invalid mission id: ${id}`);
-    return readJson<MissionFile>(join(this.paths.missions, `${id}.json`));
+    return this.readValidatedFile(join(this.paths.missions, `${id}.json`), isValidMissionShape);
+  }
+
+  private async readValidatedFile<T>(target: string, isValid: (value: unknown) => value is T): Promise<T | undefined> {
+    const result = await readJsonFile(target);
+    if (result.kind === "missing") return undefined;
+    if (result.kind === "ok" && isValid(result.value)) return result.value;
+    await this.backupCorruptFile(target);
+    return undefined;
+  }
+
+  private async backupCorruptFile(target: string): Promise<string | undefined> {
+    const stamp = new Date(this.now()).toISOString().replaceAll(":", "-").replaceAll(".", "-");
+    for (let suffix = 0; suffix < 1_000; suffix += 1) {
+      const backup = suffix === 0 ? `${target}.corrupt-${stamp}` : `${target}.corrupt-${stamp}-${suffix}`;
+      try {
+        await stat(backup);
+        continue;
+      } catch (error) {
+        if (!isErrno(error, "ENOENT")) return undefined;
+      }
+      try {
+        await rename(target, backup);
+        return backup;
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  private async appendLogBestEffort(event: Record<string, unknown>): Promise<void> {
+    try {
+      if (this.lockDepth > 0) await this.appendLogUnlocked(event);
+      else await this.appendLog(event);
+    } catch {
+      // Best-effort diagnostics; recovery still succeeds.
+    }
   }
 
   isTerminalMission(status: string): boolean {
@@ -357,10 +434,12 @@ export class TowerStore {
         await handle.writeFile(JSON.stringify({ pid: process.pid, at: this.now() }));
         await handle.close();
 
+        this.lockDepth += 1;
         let released = false;
         return async () => {
           if (released) return;
           released = true;
+          this.lockDepth = Math.max(0, this.lockDepth - 1);
           await unlink(this.paths.lock).catch(() => undefined);
         };
       } catch (error) {

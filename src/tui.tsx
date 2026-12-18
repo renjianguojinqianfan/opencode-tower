@@ -14,8 +14,8 @@ type RosterEntry = {
 
 type ModeState = {
   mode?: "on" | "off";
-  base?: string;
-  ownerSessionID?: string;
+  base?: string | null;
+  ownerSessionID?: string | null;
   roster?: Record<string, RosterEntry>;
 };
 
@@ -40,6 +40,7 @@ type Snapshot = {
   state: ModeState;
   missions: Mission[];
   reviews: Review[];
+  recovered?: "missing" | "corrupt";
 };
 
 const REFRESH_INTERVAL_MS = 1500;
@@ -49,37 +50,84 @@ function candidateDirectories(context: Context): string[] {
   return [...new Set(context.data.project.list().map((project) => project.canonical))];
 }
 
-async function readJSON<T>(path: string): Promise<T | null> {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isModeState(value: unknown): value is ModeState {
+  if (!isPlainObject(value)) return false;
+  if (value.mode !== "on" && value.mode !== "off") return false;
+  if (value.roster !== undefined && !isPlainObject(value.roster)) return false;
+  return true;
+}
+
+function isMission(value: unknown): value is Mission {
+  return isPlainObject(value) && typeof value.id === "string" && typeof value.status === "string";
+}
+
+function isReview(value: unknown): value is Review {
+  return isPlainObject(value) && typeof value.status === "string";
+}
+
+type JsonRead<T> =
+  | { status: "ok"; value: T }
+  | { status: "missing" }
+  | { status: "corrupt" };
+
+async function readJSON<T>(path: string, validate: (value: unknown) => value is T): Promise<JsonRead<T>> {
+  let text: string;
   try {
-    return JSON.parse(await readFile(path, "utf8")) as T;
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if (typeof error === "object" && error !== null && (error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { status: "missing" };
+    }
+    return { status: "corrupt" };
+  }
+  try {
+    const value = JSON.parse(text) as unknown;
+    return validate(value) ? { status: "ok", value } : { status: "corrupt" };
   } catch {
-    return null;
+    return { status: "corrupt" };
   }
 }
 
-async function readJSONDirectory<T>(directory: string): Promise<T[]> {
+async function readJSONDirectory<T>(directory: string, validate: (value: unknown) => value is T): Promise<T[]> {
   const files = await readdir(directory).catch(() => [] as string[]);
-  const values: Array<T | null> = await Promise.all(
+  const values = await Promise.all(
     files
       .filter((file) => file.endsWith(".json"))
-      .map((file) => readJSON<T>(join(directory, file))),
+      .map((file) => readJSON<T>(join(directory, file), validate)),
   );
-  return values.filter((value): value is T => value !== null);
+  return values.flatMap((value) => (value.status === "ok" ? [value.value] : []));
+}
+
+function sortSnapshotData(missions: Mission[], reviews: Review[]): void {
+  missions.sort((a, b) => a.id.localeCompare(b.id));
+  reviews.sort((a, b) => (a.missionID ?? "").localeCompare(b.missionID ?? ""));
 }
 
 async function snapshotFrom(directory: string): Promise<Snapshot | null> {
   const comms = join(directory, ".tower", "comms");
-  const state = await readJSON<ModeState>(join(comms, "state.json"));
-  if (!state) return null;
-
+  const stateResult = await readJSON<ModeState>(join(comms, "state.json"), isModeState);
   const [missions, reviews] = await Promise.all([
-    readJSONDirectory<Mission>(join(comms, "missions")),
-    readJSONDirectory<Review>(join(comms, "reviews")),
+    readJSONDirectory<Mission>(join(comms, "missions"), isMission),
+    readJSONDirectory<Review>(join(comms, "reviews"), isReview),
   ]);
+  sortSnapshotData(missions, reviews);
 
-  missions.sort((a, b) => a.id.localeCompare(b.id));
-  reviews.sort((a, b) => (a.missionID ?? "").localeCompare(b.missionID ?? ""));
-  return { directory, state, missions, reviews };
+  if (stateResult.status === "ok") {
+    return { directory, state: stateResult.value, missions, reviews };
+  }
+  if (missions.length === 0) return null;
+
+  return {
+    directory,
+    state: { mode: "off", base: null, ownerSessionID: null, roster: {} },
+    missions,
+    reviews,
+    recovered: stateResult.status,
+  };
 }
 
 function statusColor(context: Context, status: string) {
@@ -160,6 +208,13 @@ function TowerPanel(props: { snapshot: () => Snapshot | null }) {
           return (
             <box flexDirection="column" gap={1}>
               <text fg={context.theme.text.base}>{stateLine(current().state)}</text>
+              <Show when={current().recovered}>
+                {(recovered: () => "missing" | "corrupt") => (
+                  <text fg={context.theme.text.feedback.warning.base}>
+                    {"state recovered (" + recovered() + ")"}
+                  </text>
+                )}
+              </Show>
               <text fg={context.theme.text.muted}>{rosterLine(current().state.roster)}</text>
               <text fg={context.theme.text.feedback.info.base}>
                 {"frontier " + (frontier.join(",") || "-")}

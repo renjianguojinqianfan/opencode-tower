@@ -84,7 +84,7 @@ OPENCODE_SERVER=http://127.0.0.1:4099 OPENCODE_PASSWORD=<password> \
 ## 6. 已知缺口 / 陷阱（别当成已支持）
 
 - 只实现 build；survey / artifact 无类型、无门禁（README 已声明）。
-- `state.json` 非法 JSON 不触发恢复（`readJson` 直接抛错）；state 丢失恢复只回退 `mode:"off"` + mission 索引，base/owner/roster 丢失；锁仅按 mtime 30s 过期，不查 pid。
+- 损坏的 `state.json` / mission / review 文件会改名备份为 `*.corrupt-<timestamp>` 并跳过；state 丢失/损坏恢复只回退 `mode:"off"` + mission 索引，base/owner/roster 仍丢失；锁仅按 mtime 30s 过期，不查 pid。
 - 插件 options 实际只读：`ticketGraph`、`autoSpawn`、`spawnRequiresDeps`、`reviewerTimeoutMs`、`workItemImporter`、`workItemSource`、`workItemPattern`（`src/index.ts:97-108`）；`agent`/`model` 未暴露（固定 `general` + owner 当前 model）。
 - `guards.ts` 只拦 `shell` 工具里的 `git merge|rebase` 字符串（Tower 开启且角色/租约不符时），不防 `git reset --hard` / `rm` 等；worktree 不是安全边界。
 - 与 Kimi Tower 的差距（survey/artifact、inbox/findings、自动唤醒、并发/限流、bashGuard 等）尚无落盘文档；对齐前先读 `E:\code\kimi-code\packages\agent-core-v2\src\features\tower\`。

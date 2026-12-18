@@ -135,5 +135,34 @@ assert.match(await renderText(missing.context, () => missingPanel.render({ name:
 assert.equal((await renderText(missing.context, () => missingFooter.render(), 120, 4)).trim(), "");
 cleanupMissing();
 
+const recoveredMissing = join(root, "recovered missing");
+await mkdir(join(recoveredMissing, ".tower", "comms", "missions"), { recursive: true });
+await mkdir(join(recoveredMissing, ".tower", "comms", "reviews"), { recursive: true });
+await writeJSON(join(recoveredMissing, ".tower", "comms", "missions", "m1.json"), {
+  id: "m1", ticketID: "ticket-m1", title: "Recovered mission", status: "active", deps: [], scope: [],
+});
+const missingSnapshot = contextFor(recoveredMissing);
+const cleanupMissingSnapshot = await plugin.setup(missingSnapshot.context);
+const missingSnapshotPanel = missingSnapshot.slots.find((slot) => slot.append === "session.panel");
+const missingSnapshotText = await renderText(missingSnapshot.context, () => missingSnapshotPanel.render({ name: "tower" }), 120, 24);
+assert.match(missingSnapshotText, /state recovered \(missing\)/);
+assert.match(missingSnapshotText, /Recovered mission/);
+cleanupMissingSnapshot();
+
+const recoveredCorrupt = join(root, "recovered corrupt");
+await mkdir(join(recoveredCorrupt, ".tower", "comms", "missions"), { recursive: true });
+await mkdir(join(recoveredCorrupt, ".tower", "comms", "reviews"), { recursive: true });
+await writeFile(join(recoveredCorrupt, ".tower", "comms", "state.json"), "{broken", "utf8");
+await writeJSON(join(recoveredCorrupt, ".tower", "comms", "missions", "m2.json"), {
+  id: "m2", ticketID: "ticket-m2", title: "Corrupt state mission", status: "completed", deps: [], scope: [],
+});
+const corruptSnapshot = contextFor(recoveredCorrupt);
+const cleanupCorruptSnapshot = await plugin.setup(corruptSnapshot.context);
+const corruptSnapshotPanel = corruptSnapshot.slots.find((slot) => slot.append === "session.panel");
+const corruptSnapshotText = await renderText(corruptSnapshot.context, () => corruptSnapshotPanel.render({ name: "tower" }), 120, 24);
+assert.match(corruptSnapshotText, /state recovered \(corrupt\)/);
+assert.match(corruptSnapshotText, /Corrupt state mission/);
+cleanupCorruptSnapshot();
+
 await rm(root, { recursive: true, force: true });
-console.log("Ticket-graph TUI smoke passed: frontier/reason/wave/review/footer/canonical/missing-state");
+console.log("Ticket-graph TUI smoke passed: frontier/reason/wave/review/footer/canonical/missing-state/recovered-state");
