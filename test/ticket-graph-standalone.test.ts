@@ -4,7 +4,14 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import plugin from "../src/index";
+import { ALL_TOWER_TOOLS } from "../src/roles";
 import { TowerStore } from "../src/store";
+
+type ContextEvent = {
+  sessionID: string;
+  tools: Record<string, unknown>;
+  system: Array<{ type: string; text: string }>;
+};
 
 const dirs: string[] = [];
 
@@ -28,6 +35,7 @@ async function load(options: Record<string, unknown> = {}) {
   const dir = await repository();
   const tools = new Map<string, { execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }> }>();
   const commands = new Map<string, { execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void> }>();
+  const contextHooks: Array<(event: ContextEvent) => Promise<void>> = [];
   const context = {
     app: { version: "2.6.3" },
     location: { directory: dir, project: { canonical: dir, id: "project" } },
@@ -40,7 +48,9 @@ async function load(options: Record<string, unknown> = {}) {
     session: {
       get: async () => ({ model: undefined }),
       synthetic: async () => undefined,
-      hook: async () => undefined,
+      hook: async (name: string, handler: (event: ContextEvent) => Promise<void>) => {
+        if (name === "context") contextHooks.push(handler);
+      },
     },
     event: { subscribe: async function* () {} },
     worktree: {},
@@ -48,7 +58,21 @@ async function load(options: Record<string, unknown> = {}) {
   expect("skill" in context).toBe(false);
   const cleanup = await plugin.setup(context as never);
   await commands.get("tower")!.execute({ sessionID: "ses_tower", prompt: { text: "on" } });
-  return { dir, tools, cleanup: typeof cleanup === "function" ? cleanup : () => undefined };
+  const runContext = async (sessionID: string, toolNames: string[]): Promise<ContextEvent> => {
+    const event: ContextEvent = {
+      sessionID,
+      tools: Object.fromEntries(toolNames.map((name) => [name, {}])),
+      system: [],
+    };
+    for (const hook of contextHooks) await hook(event);
+    return event;
+  };
+  return {
+    dir,
+    tools,
+    context: runContext,
+    cleanup: typeof cleanup === "function" ? cleanup : () => undefined,
+  };
 }
 
 test("server plugin loads with zero skills and keeps manual TowerPlan available", async () => {
@@ -87,6 +111,40 @@ test("neutral WorkItems preview and apply through the server plugin without skil
     const store = new TowerStore(loaded.dir);
     expect((await store.readMission("beta"))?.deps).toEqual(["alpha"]);
     expect((await store.readMission("alpha"))?.context).toBe("neutral");
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("context hook exposes only the role-appropriate Tower tool", async () => {
+  const loaded = await load();
+  try {
+    const store = new TowerStore(loaded.dir);
+    await store.updateState((state) => {
+      state.roster["ses_final"] = { role: "reviewer", mission: null, status: "active" };
+      state.roster["ses_review"] = { role: "reviewer", mission: "m1", status: "active" };
+      state.finalReview = {
+        target: "target",
+        targetTip: "target-tip",
+        integrationTip: "integration-tip",
+        status: "pending",
+        findings: [],
+        reviewerSessionID: "ses_final",
+        requestedAt: "2026-01-01T00:00:00.000Z",
+        closedTickets: [],
+        ticketsClosed: false,
+      };
+    });
+    const allTools = [...ALL_TOWER_TOOLS, "subagent", "question"];
+
+    const finalReviewer = await loaded.context("ses_final", allTools);
+    expect(Object.keys(finalReviewer.tools).sort()).toEqual(["TowerFinalReview"]);
+
+    const reviewer = await loaded.context("ses_review", allTools);
+    expect(Object.keys(reviewer.tools).sort()).toEqual(["TowerReview"]);
+
+    const outsider = await loaded.context("ses_outsider", allTools);
+    expect(Object.keys(outsider.tools).sort()).toEqual(["question", "subagent"]);
   } finally {
     await loaded.cleanup();
   }

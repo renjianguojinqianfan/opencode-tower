@@ -49,8 +49,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 const SLUG_MAX_LENGTH = 40;
 
-function slugHash(normalizedTitle: string): string {
-  return createHash("sha256").update(normalizedTitle).digest("hex").slice(0, 6);
+function slugHash(title: string): string {
+  return createHash("sha256").update(title).digest("hex").slice(0, 6);
 }
 
 export function slugify(title: string): string {
@@ -59,11 +59,11 @@ export function slugify(title: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
-  const needsSuffix = /[^\x00-\x7F]/.test(title) || ascii.length === 0;
+  const needsSuffix = /[^\x00-\x7F]/.test(title);
   if (!needsSuffix) {
     return ascii.slice(0, SLUG_MAX_LENGTH).replace(/-+$/g, "") || "mission";
   }
-  const suffix = `-${slugHash(normalized)}`;
+  const suffix = `-${slugHash(title)}`;
   const base = ascii || "mission";
   const truncated = base.slice(0, SLUG_MAX_LENGTH - suffix.length).replace(/-+$/g, "");
   return `${truncated || "mission"}${suffix}`;

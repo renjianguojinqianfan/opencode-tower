@@ -189,6 +189,7 @@ async function harness(options?: { reviewLimit?: number; ticketGraph?: boolean }
   const worktree = new FakeWorktrees(dir, git);
   const sessions = new FakeSessions();
   const notifications: string[] = [];
+  let notifyError: string | null = null;
   let tick = 0;
   const service = createMissionService({
     store,
@@ -196,6 +197,7 @@ async function harness(options?: { reviewLimit?: number; ticketGraph?: boolean }
     worktree,
     sessions,
     notifyTower: async (text) => {
+      if (notifyError) throw new Error(notifyError);
       notifications.push(text);
     },
     now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, tick++)),
@@ -203,7 +205,18 @@ async function harness(options?: { reviewLimit?: number; ticketGraph?: boolean }
     ...(options?.ticketGraph ? { ticketGraph: true } : {}),
   });
 
-  return { dir, store, git, worktree, sessions, notifications, service };
+  return {
+    dir,
+    store,
+    git,
+    worktree,
+    sessions,
+    notifications,
+    failNotify: (message: string | null) => {
+      notifyError = message;
+    },
+    service,
+  };
 }
 
 const PLAN = [
@@ -653,6 +666,14 @@ describe("mission service", () => {
       ok: false,
       reason: "invalid-input",
     });
+    expect(await service.mission({ missionID: "t1", text: "nope" })).toMatchObject({
+      ok: false,
+      reason: "invalid-input",
+    });
+    expect(await service.mission({ missionID: "t1", action: "review", text: "nope" })).toMatchObject({
+      ok: false,
+      reason: "invalid-input",
+    });
     expect(await service.mission({ missionID: "t1", action: "steer" })).toMatchObject({
       ok: false,
       reason: "missing-text",
@@ -691,17 +712,54 @@ describe("mission service", () => {
     }
   });
 
-  test("mission steer returns worker-prompt-failed after marking the worker active", async () => {
+  test("mission steer preserves roster and lifecycle when prompting fails", async () => {
     const { service, store, sessions } = await harness();
     await plan(service);
     const spawned = await service.spawn({ missionID: "t1" });
     if (!spawned.ok) throw new Error(`${spawned.reason}: ${spawned.message}`);
+    const workerID = spawned.data!.sessionID;
+    await store.updateState((state) => {
+      state.roster[workerID] = {
+        role: "worker",
+        mission: "t1",
+        status: "released",
+        lifecycle: "idle-without-complete",
+        lifecycleAt: "2026-01-01T00:00:00.000Z",
+      };
+    });
+    const before = (await store.readState())?.roster[workerID];
     sessions.promptError = "worker session is dead";
 
     const result = await service.mission({ missionID: "t1", action: "steer", text: "nudge" });
 
     expect(result).toMatchObject({ ok: false, reason: "worker-prompt-failed" });
-    expect((await store.readState())?.roster[spawned.data!.sessionID]).toMatchObject({ status: "active" });
+    expect((await store.readState())?.roster[workerID]).toEqual(before);
+  });
+
+  test("mission steer succeeds for a blocked mission and clears lifecycle", async () => {
+    const { service, store, sessions } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok) throw new Error(`${spawned.reason}: ${spawned.message}`);
+    const workerID = spawned.data!.sessionID;
+    await store.transaction(async (tx) => {
+      const mission = (await tx.readMission("t1")) as Mission;
+      await tx.writeMission({ ...mission, status: "blocked" });
+    });
+    await store.updateState((state) => {
+      state.roster[workerID] = {
+        ...state.roster[workerID]!,
+        status: "released",
+        lifecycle: "idle-without-complete",
+      };
+    });
+
+    const result = await service.mission({ missionID: "t1", action: "steer", text: "unblock" });
+
+    expect(result.ok).toBe(true);
+    expect(sessions.prompts.at(-1)).toMatchObject({ sessionID: workerID, text: "unblock" });
+    expect((await store.readState())?.roster[workerID]).toMatchObject({ status: "active" });
+    expect((await store.readState())?.roster[workerID]?.lifecycle).toBeUndefined();
   });
 
   test("review rejects an invalid verdict and a non-completed mission", async () => {
@@ -731,6 +789,47 @@ describe("mission service", () => {
       }),
     ).toMatchObject({ ok: false, reason: "not-completed" });
     expect(await store.readReview("t1")).toMatchObject({ status: "pending" });
+  });
+
+  test("review still steers the worker when notifyTower fails", async () => {
+    const { service, store, git, sessions, failNotify } = await harness();
+    await plan(service);
+    const { spawned } = await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    failNotify("tower notification offline");
+
+    const result = await service.review({
+      sessionID: request.data.sessionID,
+      missionID: "t1",
+      status: "hold",
+      findings: ["missing test"],
+    });
+
+    expect(result.ok).toBe(true);
+    expect(sessions.prompts.at(-1)).toMatchObject({ sessionID: spawned.sessionID });
+    expect(sessions.prompts.at(-1)?.text).toContain("missing test");
+  });
+
+  test("review reports worker-prompt-failed when notifyTower and the worker prompt both fail", async () => {
+    const { service, store, git, sessions, failNotify } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    failNotify("tower notification offline");
+    sessions.promptError = "worker session is dead";
+
+    const result = await service.review({
+      sessionID: request.data.sessionID,
+      missionID: "t1",
+      status: "hold",
+      findings: ["missing test"],
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: "worker-prompt-failed" });
+    expect(await store.readReview("t1")).toMatchObject({ status: "hold", merge: "hold" });
+    expect((await store.readMission("t1"))?.status).toBe("active");
   });
 
   test("review returns worker-prompt-failed but keeps the committed verdict", async () => {

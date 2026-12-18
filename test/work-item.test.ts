@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { isValidBranchName } from "../src/git";
 import { slugify, TicketGraphPlanner, type WorkItem } from "../src/work-item";
 
@@ -100,8 +101,26 @@ describe("TicketGraphPlanner", () => {
     expect(isValidBranchName(`feat/${mixed}`)).toBe(true);
 
     const empty = slugify("!!!");
-    expect(empty).toMatch(/^mission-[0-9a-f]{6}$/);
+    expect(empty).toBe("mission");
     expect(isValidBranchName(`feat/${empty}`)).toBe(true);
+  });
+
+  test("slugify hashes the original title instead of its NFKC projection", () => {
+    const hash = createHash("sha256").update("功能甲").digest("hex").slice(0, 6);
+    expect(slugify("功能甲")).toBe(`mission-${hash}`);
+
+    const fullwidth = slugify("Ａ");
+    const circled = slugify("Ⓐ");
+    expect(fullwidth).not.toBe(circled);
+    expect(fullwidth).not.toBe(slugify("A"));
+    expect(isValidBranchName(`feat/${fullwidth}`)).toBe(true);
+    expect(isValidBranchName(`feat/${circled}`)).toBe(true);
+
+    const composed = slugify("é");
+    const decomposed = slugify("e\u0301");
+    expect(composed).not.toBe(decomposed);
+    expect(isValidBranchName(`feat/${composed}`)).toBe(true);
+    expect(isValidBranchName(`feat/${decomposed}`)).toBe(true);
   });
 
   test("slugify bounds slugs to 40 characters without dropping the suffix", () => {

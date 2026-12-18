@@ -1070,16 +1070,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         { type: "review-completed", missionID: mission.id, status: input.status, round: review.round, tip: review.tip },
       );
 
-      try {
-        await notifyTower(
-          `Review ${input.status} for ${mission.id} at ${review.tip}. ${input.summary ?? ""}`.trim(),
-        );
-      } catch (error) {
-        return fail(
-          "notify-failed",
-          `Review ${input.status} was recorded for ${mission.id}, but notifying Tower failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
+      await notifyTower(
+        `Review ${input.status} for ${mission.id} at ${review.tip}. ${input.summary ?? ""}`.trim(),
+      ).catch(() => undefined);
       if (input.status !== "clean" && mission.owner) {
         try {
           await sessions.prompt({
@@ -1743,7 +1736,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (action !== undefined && !validActions.includes(action)) {
         return fail("invalid-action", `Unknown mission action: ${String(action)}.`);
       }
-      if (action === "status" && typeof input.text === "string" && input.text.trim() !== "") {
+      if (action !== "steer" && typeof input.text === "string" && input.text.trim() !== "") {
         return fail("invalid-input", 'text is only supported with action "steer".');
       }
       if (action === "review" || action === "resume" || action === "pause" || action === "abandon" || action === "retry-review") {
@@ -1773,6 +1766,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (!roster || roster.role !== "worker") {
           return fail("no-worker", `Mission ${mission.id} has no worker roster entry.`);
         }
+        try {
+          await sessions.prompt({ sessionID: mission.owner, text: input.text, delivery: "steer" });
+        } catch (error) {
+          return fail(
+            "worker-prompt-failed",
+            `Worker session ${mission.owner} for ${mission.id} could not be prompted: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
         await store.updateState((state) => {
           const entry = state.roster[mission.owner!];
           if (entry) {
@@ -1782,14 +1783,6 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             delete entry.lifecycleDetail;
           }
         });
-        try {
-          await sessions.prompt({ sessionID: mission.owner, text: input.text, delivery: "steer" });
-        } catch (error) {
-          return fail(
-            "worker-prompt-failed",
-            `Worker session ${mission.owner} for ${mission.id} could not be prompted: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
         return { ok: true, message: `Sent steering message to the worker for ${mission.id}.` };
       }
       if (input.missionID) {
