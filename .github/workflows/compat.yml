@@ -1,0 +1,102 @@
+name: compat
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: compat
+  cancel-in-progress: false
+
+jobs:
+  compat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Check latest OpenCode packages
+        id: versions
+        run: node scripts/check-compat-latest.mjs
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Use latest OpenCode packages in CI
+        if: steps.versions.outputs.outdated == 'true'
+        run: bun add @opencode/plugin@latest @opencode/theme@latest
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Test
+        run: bun test
+
+      - name: TUI smoke
+        run: bun run test:tui-smoke
+
+      - name: Ticket-graph smoke
+        run: bun run test:ticket-graph-smoke
+
+      - name: Report compat issue
+        if: failure() || steps.versions.outputs.outdated == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          JOB_STATUS: ${{ job.status }}
+          LATEST_PLUGIN: ${{ steps.versions.outputs.latest_plugin }}
+          LATEST_THEME: ${{ steps.versions.outputs.latest_theme }}
+        run: |
+          set -euo pipefail
+
+          if [ "$JOB_STATUS" = "failure" ]; then
+            TITLE="[compat] OpenCode latest breaks Tower"
+            SUMMARY="Testing against the latest @opencode/plugin/@opencode/theme failed."
+          else
+            TITLE="[compat] OpenCode dependency baseline is outdated"
+            SUMMARY="A newer @opencode/plugin or @opencode/theme version is available than the declared baseline."
+          fi
+
+          BASELINE_PLUGIN=$(node -p "require('./package.json').dependencies['@opencode/plugin']")
+          BASELINE_THEME=$(node -p "require('./package.json').devDependencies['@opencode/theme']")
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          BODY=$(cat <<EOF
+          Tower scheduled compatibility check needs attention.
+
+          - Result: ${SUMMARY}
+          - Workflow run: ${RUN_URL}
+          - Latest @opencode/plugin: ${LATEST_PLUGIN:-unknown}
+          - Latest @opencode/theme: ${LATEST_THEME:-unknown}
+          - Baseline @opencode/plugin: ${BASELINE_PLUGIN}
+          - Baseline @opencode/theme: ${BASELINE_THEME}
+
+          Next steps:
+          1. Bump @opencode/plugin and @opencode/theme in package.json to the latest versions and run bun install.
+          2. Run bun run typecheck, bun test, bun run test:tui-smoke, and bun run test:ticket-graph-smoke locally.
+          3. Fix any incompatibilities, commit, and publish a release.
+          EOF
+          )
+
+          gh label create compat --description "OpenCode dependency compatibility" --color "d93f0b" 2>/dev/null || true
+
+          EXISTING=$(gh issue list --label compat --state open --limit 100 --json number,title \
+            | node -e 'const fs=require("fs");const title=process.argv[1];const list=JSON.parse(fs.readFileSync(0,"utf8"));const hit=list.find((issue)=>issue.title===title);if(hit)console.log(hit.number);' "$TITLE")
+
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --label compat --body "$BODY"
+          fi

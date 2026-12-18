@@ -45,7 +45,7 @@ bun run test:local-load            # 需先起隔离 server，见下
 bun run test:ticket-graph-e2e      # 需隔离 server/model；用 opencode-go/deepseek-v4.1-flash
 ```
 
-- 验证顺序：`bun run typecheck` → `bun test`（改 TUI 时加跑两个 smoke）。CI `publish.yml` 只在 GitHub Release 触发：校验 tag == `v<package.json version>` → `typecheck` → `bun test` → `npm publish --provenance`。
+- 验证顺序：`bun run typecheck` → `bun test`（改 TUI 时加跑两个 smoke）。CI `publish.yml` 只在 GitHub Release 触发：校验 tag == `v<package.json version>` → `typecheck` → `bun test` → `npm publish --provenance`。`compat.yml` 每天（及手动）检查 npm 最新 `@opencode/plugin`/`@opencode/theme`，有新版则在 CI 用 latest 跑 `typecheck`/`bun test`/两个 smoke，失败或基线落后时自动维护 `compat` issue；运行时 OpenCode 版本超出 2.6.x 只告警（`[tower]` 日志与 `/tower status` 的 `warning:` 行）。
 - 本地加载（在**测试项目**的 `opencode.jsonc`，不是 opencode 源码仓库）：
 
 ```jsonc

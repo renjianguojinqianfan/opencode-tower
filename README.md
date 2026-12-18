@@ -199,6 +199,8 @@ bun run test:ticket-graph-smoke
 
 npm 侧使用 GitHub Actions Trusted Publishing（OIDC），不需要在仓库保存 `NPM_TOKEN`。工作流文件名是 `publish.yml`；一次性配置在 npm 包的 Settings → Trusted publishing，填入仓库 `renjianguojinqianfan/opencode-tower`。
 
+`.github/workflows/compat.yml` 每天定时（也可手动触发）检查 npm 上 `@opencode/plugin` 与 `@opencode/theme` 的最新版：有新版时在 CI 工作区升级到 latest 并跑 `typecheck`、`bun test` 和两个 smoke；检查失败或依赖基线落后时自动创建/更新带 `compat` label 的 issue，提示升级依赖、本地重跑验证并发版。运行时若 OpenCode 版本超出已测试的 2.6.x，插件启动只打一条 `[tower]` 警告（不阻止启动），`/tower status` 也会显示 `warning:` 行。
+
 ## 已知边界
 
 - 只有 build mission；artifact / survey 未实现。
