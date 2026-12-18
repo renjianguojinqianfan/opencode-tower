@@ -208,7 +208,7 @@ npm 侧使用 GitHub Actions Trusted Publishing（OIDC），不需要在仓库�
 - 没有全局并发上限。
 - 重启后不自动恢复，需要显式 `resume`。
 - `/tower <base>` 不会自动创建 base branch。
-- legacy `TowerPlan` 的 title 仍要求 ASCII；`WorkItem` / `TowerPlanItems` 支持非 ASCII。
+- legacy `TowerPlan` 的 title 仍要求 ASCII；`WorkItem` / `TowerPlanItems` 支持非 ASCII 标题，分支名为 ASCII-safe slug（含确定性短后缀）。
 
 ## License
 

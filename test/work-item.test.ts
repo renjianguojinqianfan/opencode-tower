@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { TicketGraphPlanner, type WorkItem } from "../src/work-item";
+import { isValidBranchName } from "../src/git";
+import { slugify, TicketGraphPlanner, type WorkItem } from "../src/work-item";
 
 const planner = new TicketGraphPlanner();
 const item = (overrides: Partial<WorkItem> = {}): WorkItem => ({
@@ -69,14 +70,50 @@ describe("TicketGraphPlanner", () => {
   test("rejects paths outside the repository", () => {
     expect(reason([item({ scope: ["../outside.ts"] })])).toBe("invalid-scope");
   });
-  test("accepts non-ASCII titles and keeps distinct branches", () => {
+  test("accepts non-ASCII titles and generates ASCII-safe distinct branches", () => {
     const result = planner.preview(
       [item({ id: "a", title: "功能甲" }), item({ id: "b", title: "功能乙" })],
       { base: "main" },
     );
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.data.missions.map((mission) => mission.slug)).toEqual(["功能甲", "功能乙"]);
-    expect(result.data.missions.map((mission) => mission.branch)).toEqual(["feat/功能甲", "feat/功能乙"]);
+    const branches = result.data.missions.map((mission) => mission.branch);
+    const slugs = result.data.missions.map((mission) => mission.slug);
+    expect(new Set(branches).size).toBe(2);
+    expect(slugs.every((slug) => /^mission-[0-9a-f]{6}$/.test(slug))).toBe(true);
+    expect(branches.every((branch) => branch.startsWith("feat/mission-"))).toBe(true);
+    expect(branches.every((branch) => isValidBranchName(branch))).toBe(true);
+  });
+
+  test("slugify keeps ASCII titles and produces deterministic hashed suffixes", () => {
+    expect(slugify("Alpha feature")).toBe("alpha-feature");
+    expect(slugify("Alpha feature")).toBe("alpha-feature");
+
+    const first = slugify("功能甲");
+    expect(first).toBe(slugify("功能甲"));
+    expect(first).toMatch(/^mission-[0-9a-f]{6}$/);
+    expect(first).not.toBe(slugify("功能乙"));
+    expect(isValidBranchName(`feat/${first}`)).toBe(true);
+
+    const mixed = slugify("功能 Alpha");
+    expect(mixed).toMatch(/^alpha-[0-9a-f]{6}$/);
+    expect(isValidBranchName(`feat/${mixed}`)).toBe(true);
+
+    const empty = slugify("!!!");
+    expect(empty).toMatch(/^mission-[0-9a-f]{6}$/);
+    expect(isValidBranchName(`feat/${empty}`)).toBe(true);
+  });
+
+  test("slugify bounds slugs to 40 characters without dropping the suffix", () => {
+    const longAscii = slugify("a".repeat(60));
+    expect(longAscii.length).toBeLessThanOrEqual(40);
+    expect(longAscii).toBe("a".repeat(40));
+    expect(isValidBranchName(`feat/${longAscii}`)).toBe(true);
+
+    const longMixed = slugify(`${"beta ".repeat(20)}功能甲`);
+    expect(longMixed.length).toBeLessThanOrEqual(40);
+    expect(longMixed).toMatch(/-[0-9a-f]{6}$/);
+    expect(longMixed.endsWith("-")).toBe(false);
+    expect(isValidBranchName(`feat/${longMixed}`)).toBe(true);
   });
 });

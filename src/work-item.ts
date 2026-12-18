@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { isValidBranchName } from "./git";
 import { normalizeScope, validateScope } from "./scope";
 import { MISSION_ID_PATTERN } from "./store";
 
@@ -45,14 +47,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const SLUG_MAX_LENGTH = 40;
+
+function slugHash(normalizedTitle: string): string {
+  return createHash("sha256").update(normalizedTitle).digest("hex").slice(0, 6);
+}
+
 export function slugify(title: string): string {
-  return (
-    title
-      .normalize("NFKC")
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}]+/gu, "-")
-      .replace(/^-+|-+$/g, "") || "mission"
-  );
+  const normalized = title.normalize("NFKC");
+  const ascii = normalized
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const needsSuffix = /[^\x00-\x7F]/.test(title) || ascii.length === 0;
+  if (!needsSuffix) {
+    return ascii.slice(0, SLUG_MAX_LENGTH).replace(/-+$/g, "") || "mission";
+  }
+  const suffix = `-${slugHash(normalized)}`;
+  const base = ascii || "mission";
+  const truncated = base.slice(0, SLUG_MAX_LENGTH - suffix.length).replace(/-+$/g, "");
+  return `${truncated || "mission"}${suffix}`;
 }
 
 function findCycle(ids: string[], deps: Map<string, string[]>): string[] | undefined {
@@ -156,6 +170,9 @@ export class TicketGraphPlanner {
       const scope = normalizeScope(value.scope);
       const slug = slugify(value.title);
       const branch = `feat/${slug}`;
+      if (!isValidBranchName(branch)) {
+        return fail("invalid-branch", `Work item ${value.id} generated an invalid branch name: ${branch}`);
+      }
       if (branches.has(branch)) return fail("duplicate-branch", `Two planned missions would use ${branch}.`);
       branches.add(branch);
       missions.push({

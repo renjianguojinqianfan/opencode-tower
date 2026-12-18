@@ -4,7 +4,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { createGitPort } from "../src/git";
+import { createGitPort, isValidBranchName } from "../src/git";
+import { slugify } from "../src/work-item";
 
 const exec = promisify(execFile);
 const dirs: string[] = [];
@@ -68,6 +69,17 @@ describe("git port", () => {
     await exec("git", ["add", "."], { cwd: dir });
     await exec("git", ["commit", "-m", "alpha"], { cwd: dir });
     expect(await git.hasCommitsSince("main", dir)).toBe(true);
+  }, 60_000);
+
+  test("creates a branch from a non-ASCII work item slug", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    const branch = `feat/${slugify("功能甲")}`;
+
+    expect(isValidBranchName(branch)).toBe(true);
+    await git.switchNewBranch(dir, branch);
+    expect(await git.currentBranch()).toBe(branch);
+    expect(await git.branchExists(branch)).toBe(true);
   }, 60_000);
 
   test("rejects an invalid branch name", async () => {

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { GitPort } from "../src/git";
+import { isValidBranchName, type GitPort } from "../src/git";
 import {
   createMissionService,
   FINAL_REVIEWER_PERMISSIONS,
@@ -163,7 +163,7 @@ class FakeSessions implements SessionPort {
   }
 }
 
-async function harness(options?: { reviewLimit?: number }) {
+async function harness(options?: { reviewLimit?: number; ticketGraph?: boolean }) {
   const dir = await mkdtemp(join(tmpdir(), "tower-mission-"));
   dirs.push(dir);
   const store = new TowerStore(dir);
@@ -189,6 +189,7 @@ async function harness(options?: { reviewLimit?: number }) {
     },
     now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, tick++)),
     reviewLimit: options?.reviewLimit,
+    ...(options?.ticketGraph ? { ticketGraph: true } : {}),
   });
 
   return { dir, store, git, worktree, sessions, notifications, service };
@@ -384,6 +385,26 @@ describe("mission service", () => {
     expect(await git.currentBranch(a.worktree)).toBe("feat/alpha-feature");
     expect(sessions.prompts.find((prompt) => prompt.sessionID === a.sessionID)?.text).toContain("TowerComplete");
     expect(sessions.prompts.find((prompt) => prompt.sessionID === a.sessionID)?.text).toContain("src/alpha.ts");
+  });
+
+  test("planItems previews and spawns an ASCII-safe branch for a non-ASCII title", async () => {
+    const { service, store, git } = await harness({ ticketGraph: true });
+    const items = [
+      { id: "zh", title: "功能甲", acceptance: ["works"], scope: ["src/zh.ts"] },
+    ];
+    const preview = await service.planItems({ items });
+    expect(preview.ok).toBe(true);
+    if (!preview.ok || !preview.data) return;
+    const branch = preview.data.missions[0]!.branch;
+    expect(branch).toMatch(/^feat\/mission-[0-9a-f]{6}$/);
+    expect(isValidBranchName(branch)).toBe(true);
+
+    const applied = await service.planItems({ items, apply: true });
+    expect(applied.ok).toBe(true);
+    expect(await store.readMission("zh")).toMatchObject({ branch });
+    const spawned = await service.spawn({ missionID: "zh" });
+    expect(spawned.ok).toBe(true);
+    expect(git.branches.has(branch)).toBe(true);
   });
 
   test("spawn requires the base checkout when the main tree is dirty", async () => {
