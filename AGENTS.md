@@ -84,7 +84,6 @@ OPENCODE_SERVER=http://127.0.0.1:4099 OPENCODE_PASSWORD=<password> \
 ## 6. 已知缺口 / 陷阱（别当成已支持）
 
 - 只实现 build；survey / artifact 无类型、无门禁（README 已声明）。
-- 权限矩阵不完整：`roles.ts` 的 `ALL_TOWER_TOOLS` 不含 `TowerFinalReview`，`REVIEWER_PERMISSIONS` 未 deny `TowerReview` / `TowerFinalReview`（`mission.ts:174-187`）；隔离靠 service 层校验兜底，动权限时 `roles.ts` 与 `mission.ts` 一起改。
 - 非 ASCII 标题：`slugify` 保留 Unicode 字母，但 `isValidBranchName` 只允许 ASCII（`src/git.ts:26`）→ 真实 spawn 会 `worktree-failed`；README 的“支持非 ASCII”只覆盖了 planner 预览。
 - `state.json` 非法 JSON 不触发恢复（`readJson` 直接抛错）；state 丢失恢复只回退 `mode:"off"` + mission 索引，base/owner/roster 丢失；锁仅按 mtime 30s 过期，不查 pid。
 - 插件 options 实际只读：`ticketGraph`、`autoSpawn`、`spawnRequiresDeps`、`reviewerTimeoutMs`、`workItemImporter`、`workItemSource`、`workItemPattern`（`src/index.ts:97-108`）；`agent`/`model` 未暴露（固定 `general` + owner 当前 model）。

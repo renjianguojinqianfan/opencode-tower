@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { GitPort } from "../src/git";
 import {
   createMissionService,
+  FINAL_REVIEWER_PERMISSIONS,
   REVIEWER_PERMISSIONS,
   WORKER_PERMISSIONS,
   workerBrief,
@@ -277,14 +278,22 @@ describe("mission service", () => {
   test("worker and reviewer permissions deny the other role's tools", () => {
     const workerActions = new Set(WORKER_PERMISSIONS.map((rule) => rule.action));
     const reviewerActions = new Set(REVIEWER_PERMISSIONS.map((rule) => rule.action));
+    const finalReviewerActions = new Set(FINAL_REVIEWER_PERMISSIONS.map((rule) => rule.action));
 
     expect(workerActions.has("TowerPlan")).toBe(true);
     expect(workerActions.has("TowerReview")).toBe(true);
+    expect(workerActions.has("TowerFinalReview")).toBe(true);
     expect(workerActions.has("TowerComplete")).toBe(false);
     expect(reviewerActions.has("TowerMission")).toBe(true);
     expect(reviewerActions.has("TowerComplete")).toBe(true);
+    expect(reviewerActions.has("TowerFinalReview")).toBe(true);
     expect(reviewerActions.has("TowerReview")).toBe(false);
     expect(reviewerActions.has("edit")).toBe(true);
+    expect(finalReviewerActions.has("TowerMission")).toBe(true);
+    expect(finalReviewerActions.has("TowerComplete")).toBe(true);
+    expect(finalReviewerActions.has("TowerReview")).toBe(true);
+    expect(finalReviewerActions.has("TowerFinalReview")).toBe(false);
+    expect(finalReviewerActions.has("edit")).toBe(true);
   });
 
   test("worker briefing stays project-generic", async () => {
@@ -456,9 +465,14 @@ describe("mission service", () => {
     expect(review.tip).toBe(completed.tip);
     expect(review.round).toBe(1);
     expect(review.worktree).toContain("review-alpha-feature-r1");
-    expect(sessions.created.find((session) => session.id === sessionID)?.permissions).toEqual(
-      expect.arrayContaining([{ action: "edit", resource: "*", effect: "deny" }]),
+    const permissions = sessions.created.find((session) => session.id === sessionID)?.permissions ?? [];
+    expect(permissions).toEqual(
+      expect.arrayContaining([
+        { action: "edit", resource: "*", effect: "deny" },
+        { action: "TowerFinalReview", resource: "*", effect: "deny" },
+      ]),
     );
+    expect(permissions.some((rule) => rule.action === "TowerReview")).toBe(false);
     expect(sessions.prompts.find((prompt) => prompt.sessionID === sessionID)?.text).toContain(completed.tip);
 
     const mission = (await store.readMission("t1")) as Mission;

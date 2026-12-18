@@ -287,13 +287,16 @@ describe("ticket graph finalize", () => {
     expect(sessions.created).toHaveLength(1);
     expect(sessions.prompts).toHaveLength(1);
     expect(sessions.created[0]).toMatchObject({ directory: store.canonical, title: "Tower final review target" });
-    expect(sessions.created[0]!.permissions).toEqual(
+    const finalReviewerPermissions = sessions.created[0]!.permissions;
+    expect(finalReviewerPermissions).toEqual(
       expect.arrayContaining([
         { action: "edit", resource: "*", effect: "deny" },
         { action: "TowerFinalize", resource: "*", effect: "deny" },
+        { action: "TowerReview", resource: "*", effect: "deny" },
         { action: "subagent", resource: "*", effect: "deny" },
       ]),
     );
+    expect(finalReviewerPermissions.some((rule) => rule.action === "TowerFinalReview")).toBe(false);
     expect(sessions.prompts[0]!.text).toContain("git diff target..integration-tip");
     expect(sessions.prompts[0]!.text).toContain("TowerFinalReview");
     const status = await service.status();

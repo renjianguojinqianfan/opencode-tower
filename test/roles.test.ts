@@ -12,6 +12,7 @@ describe("Tower role matrix", () => {
     expect(tools.has("TowerStatus")).toBe(true);
     expect(tools.has("TowerComplete")).toBe(false);
     expect(tools.has("TowerReview")).toBe(false);
+    expect(tools.has("TowerFinalReview")).toBe(false);
   });
 
   test("worker sees only Complete", () => {
@@ -20,6 +21,11 @@ describe("Tower role matrix", () => {
 
   test("reviewer sees only Review", () => {
     expect([...allowedTools("reviewer")]).toEqual(["TowerReview"]);
+    expect([...allowedTools("reviewer", { finalReviewer: false })]).toEqual(["TowerReview"]);
+  });
+
+  test("final reviewer sees only FinalReview", () => {
+    expect([...allowedTools("reviewer", { finalReviewer: true })]).toEqual(["TowerFinalReview"]);
   });
 
   test("no role sees no Tower tools", () => {
@@ -31,6 +37,7 @@ describe("Tower role matrix", () => {
       ...allowedTools("tower"),
       ...allowedTools("worker"),
       ...allowedTools("reviewer"),
+      ...allowedTools("reviewer", { finalReviewer: true }),
     ]);
     expect([...union].sort()).toEqual([...ALL_TOWER_TOOLS].sort());
   });

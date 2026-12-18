@@ -160,7 +160,6 @@ export default Plugin.define({
       const state = await store.readState();
       const entry = state && state.mode === "on" ? state.roster[event.sessionID] : undefined;
       const role = entry?.role ?? null;
-      const allowed = allowedTools(role);
       const finalReview = state?.finalReview;
       const isFinalReviewer = Boolean(
         role === "reviewer" &&
@@ -169,12 +168,11 @@ export default Plugin.define({
           finalReview?.status === "pending" &&
           finalReview.reviewerSessionID === event.sessionID,
       );
+      const allowed = allowedTools(role, { finalReviewer: isFinalReviewer });
 
       for (const name of ALL_TOWER_TOOLS) {
         if (!allowed.has(name)) delete event.tools[name];
       }
-      if (isFinalReviewer) delete event.tools.TowerReview;
-      else delete event.tools.TowerFinalReview;
       if (role === "worker" || role === "reviewer") {
         delete event.tools.subagent;
         delete event.tools.question;

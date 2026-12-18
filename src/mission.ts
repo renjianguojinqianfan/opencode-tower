@@ -172,7 +172,8 @@ export type ServiceResult<T = unknown> =
   | { ok: false; reason: string; message: string };
 
 const workerDeny = [...TOWER_TOOLS, "TowerReview", "TowerFinalReview", "subagent", "question"];
-const reviewerDeny = [...TOWER_TOOLS, "TowerComplete", "subagent", "edit", "question"];
+const reviewerDeny = [...TOWER_TOOLS, "TowerComplete", "TowerFinalReview", "subagent", "edit", "question"];
+const finalReviewerDeny = [...TOWER_TOOLS, "TowerComplete", "TowerReview", "subagent", "edit", "question"];
 
 export const WORKER_PERMISSIONS: PermissionRule[] = workerDeny.map((action) => ({
   action,
@@ -181,6 +182,12 @@ export const WORKER_PERMISSIONS: PermissionRule[] = workerDeny.map((action) => (
 }));
 
 export const REVIEWER_PERMISSIONS: PermissionRule[] = reviewerDeny.map((action) => ({
+  action,
+  resource: "*",
+  effect: "deny",
+}));
+
+export const FINAL_REVIEWER_PERMISSIONS: PermissionRule[] = finalReviewerDeny.map((action) => ({
   action,
   resource: "*",
   effect: "deny",
@@ -1707,7 +1714,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           model: input.model ?? options.model,
           directory: store.canonical,
           title: `Tower final review ${input.target}`,
-          permissions: REVIEWER_PERMISSIONS,
+          permissions: FINAL_REVIEWER_PERMISSIONS,
         });
       } catch (error) {
         return fail("final-reviewer-session-failed", error instanceof Error ? error.message : String(error));

@@ -170,6 +170,7 @@ Tower 的协议状态在项目根目录的 `.tower/comms/`：
 
 - 一个 workspace 只能有一个 Tower owner；只能由用户通过 `/tower on` 开启，agent 不能自行进入。
 - worker/reviewer session 通过 session 级 `deny` 限制 controller 工具；工具内部还会再次校验 owner。
+- mission reviewer 只能使用 `TowerReview`（deny `TowerFinalReview`）；final reviewer 只能使用 `TowerFinalReview`（deny `TowerReview`），两者都只读且不能调用 controller/worker 工具。
 - worktree 只隔离写入，不是安全沙箱。
 - `TowerMerge` 要求主 checkout 在记录的 base 上，并拒绝覆盖未提交的 base 文件。
 - reviewer 不能编辑；worker 不能 merge/rebase，除非正在处理 Tower 交还的冲突。
