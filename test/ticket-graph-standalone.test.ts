@@ -31,13 +31,14 @@ async function repository(): Promise<string> {
   return dir;
 }
 
-async function load(options: Record<string, unknown> = {}) {
+async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
   const dir = await repository();
   const tools = new Map<string, { execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }> }>();
   const commands = new Map<string, { execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void> }>();
   const contextHooks: Array<(event: ContextEvent) => Promise<void>> = [];
+  const syntheticTexts: string[] = [];
   const context = {
-    app: { version: "2.6.3" },
+    app: { version },
     location: { directory: dir, project: { canonical: dir, id: "project" } },
     options,
     tool: {
@@ -47,7 +48,9 @@ async function load(options: Record<string, unknown> = {}) {
     command: { transform: async (apply: (editor: { add: (command: never) => void }) => void) => apply({ add: (command) => commands.set((command as { name: string }).name, command as never) }) },
     session: {
       get: async () => ({ model: undefined }),
-      synthetic: async () => undefined,
+      synthetic: async ({ text }: { text: string }) => {
+        syntheticTexts.push(text);
+      },
       hook: async (name: string, handler: (event: ContextEvent) => Promise<void>) => {
         if (name === "context") contextHooks.push(handler);
       },
@@ -70,6 +73,8 @@ async function load(options: Record<string, unknown> = {}) {
   return {
     dir,
     tools,
+    commands,
+    syntheticTexts,
     context: runContext,
     cleanup: typeof cleanup === "function" ? cleanup : () => undefined,
   };
@@ -147,6 +152,61 @@ test("context hook exposes only the role-appropriate Tower tool", async () => {
     expect(Object.keys(outsider.tools).sort()).toEqual(["question", "subagent"]);
   } finally {
     await loaded.cleanup();
+  }
+}, 30000);
+
+test("server plugin warns on untested OpenCode version and surfaces it in /tower status", async () => {
+  const warns: string[] = [];
+  const originalWarn = console.warn;
+  const originalLog = console.log;
+  console.warn = (...args: unknown[]) => {
+    warns.push(args.map((arg) => String(arg)).join(" "));
+  };
+  console.log = () => undefined;
+  try {
+    const loaded = await load({}, "2.7.0");
+    try {
+      expect(
+        warns.some(
+          (line) =>
+            line.startsWith("[tower]") &&
+            line.includes("2.7.0") &&
+            line.includes("2.6.x") &&
+            line.includes("2.6.3"),
+        ),
+      ).toBe(true);
+
+      await loaded.commands.get("tower")!.execute({ sessionID: "ses_tower", prompt: { text: "status" } });
+      const output = loaded.syntheticTexts.at(-1) ?? "";
+      expect(output).toContain("warning: OpenCode 2.7.0 is outside the tested 2.6.x range");
+      expect(output).toContain('"runtimeWarning": "OpenCode 2.7.0 is outside the tested 2.6.x range');
+    } finally {
+      await loaded.cleanup();
+    }
+  } finally {
+    console.warn = originalWarn;
+    console.log = originalLog;
+  }
+}, 30000);
+
+test("server plugin does not warn on the tested OpenCode version", async () => {
+  const warns: string[] = [];
+  const originalWarn = console.warn;
+  const originalLog = console.log;
+  console.warn = (...args: unknown[]) => {
+    warns.push(args.map((arg) => String(arg)).join(" "));
+  };
+  console.log = () => undefined;
+  try {
+    const loaded = await load({}, "2.6.3");
+    try {
+      expect(warns.filter((line) => line.startsWith("[tower]"))).toEqual([]);
+    } finally {
+      await loaded.cleanup();
+    }
+  } finally {
+    console.warn = originalWarn;
+    console.log = originalLog;
   }
 }, 30000);
 

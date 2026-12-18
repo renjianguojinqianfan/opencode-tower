@@ -35,6 +35,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Use latest OpenCode packages in CI
+        id: upgrade
         if: steps.versions.outputs.outdated == 'true'
         run: bun add @opencode/plugin@latest @opencode/theme@latest
 
@@ -56,21 +57,30 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           JOB_STATUS: ${{ job.status }}
+          OUTDATED: ${{ steps.versions.outputs.outdated }}
+          VERSIONS_OUTCOME: ${{ steps.versions.outcome }}
+          UPGRADE_OUTCOME: ${{ steps.upgrade.outcome }}
+          BASELINE_PLUGIN: ${{ steps.versions.outputs.baseline_plugin }}
+          BASELINE_THEME: ${{ steps.versions.outputs.baseline_theme }}
           LATEST_PLUGIN: ${{ steps.versions.outputs.latest_plugin }}
           LATEST_THEME: ${{ steps.versions.outputs.latest_theme }}
         run: |
           set -euo pipefail
 
-          if [ "$JOB_STATUS" = "failure" ]; then
+          if [ "$VERSIONS_OUTCOME" = "failure" ]; then
+            TITLE="[compat] OpenCode version check failed"
+            SUMMARY="Could not query npm for the latest @opencode/plugin/@opencode/theme versions."
+          elif [ "$JOB_STATUS" = "failure" ] && [ "$OUTDATED" = "true" ] && [ "$UPGRADE_OUTCOME" = "success" ]; then
             TITLE="[compat] OpenCode latest breaks Tower"
             SUMMARY="Testing against the latest @opencode/plugin/@opencode/theme failed."
+          elif [ "$JOB_STATUS" = "failure" ]; then
+            TITLE="[compat] compat workflow failed on the current baseline"
+            SUMMARY="The workflow failed on the current baseline; the latest packages were not installed or were not tested."
           else
             TITLE="[compat] OpenCode dependency baseline is outdated"
             SUMMARY="A newer @opencode/plugin or @opencode/theme version is available than the declared baseline."
           fi
 
-          BASELINE_PLUGIN=$(node -p "require('./package.json').dependencies['@opencode/plugin']")
-          BASELINE_THEME=$(node -p "require('./package.json').devDependencies['@opencode/theme']")
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
           BODY=$(cat <<EOF
@@ -80,8 +90,8 @@ jobs:
           - Workflow run: ${RUN_URL}
           - Latest @opencode/plugin: ${LATEST_PLUGIN:-unknown}
           - Latest @opencode/theme: ${LATEST_THEME:-unknown}
-          - Baseline @opencode/plugin: ${BASELINE_PLUGIN}
-          - Baseline @opencode/theme: ${BASELINE_THEME}
+          - Baseline @opencode/plugin: ${BASELINE_PLUGIN:-unknown}
+          - Baseline @opencode/theme: ${BASELINE_THEME:-unknown}
 
           Next steps:
           1. Bump @opencode/plugin and @opencode/theme in package.json to the latest versions and run bun install.

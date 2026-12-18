@@ -54,8 +54,10 @@ async function fetchLatest(url) {
 async function main() {
   const packagePath = join(dirname(fileURLToPath(import.meta.url)), "..", "package.json");
   const pkg = JSON.parse(readFileSync(packagePath, "utf8"));
-  const baselinePlugin = stripRange(pkg.dependencies?.[PACKAGES.plugin.name]);
-  const baselineTheme = stripRange(pkg.devDependencies?.[PACKAGES.theme.name]);
+  const baselinePluginRange = String(pkg.dependencies?.[PACKAGES.plugin.name] ?? "").trim();
+  const baselineThemeRange = String(pkg.devDependencies?.[PACKAGES.theme.name] ?? "").trim();
+  const baselinePlugin = stripRange(baselinePluginRange);
+  const baselineTheme = stripRange(baselineThemeRange);
   if (!baselinePlugin || !baselineTheme) {
     throw new Error("package.json is missing @opencode/plugin or @opencode/theme");
   }
@@ -68,6 +70,8 @@ async function main() {
     isOutdated(baselinePlugin, latestPlugin) || isOutdated(baselineTheme, latestTheme);
 
   const lines = [
+    `baseline_plugin=${baselinePluginRange}`,
+    `baseline_theme=${baselineThemeRange}`,
     `latest_plugin=${latestPlugin}`,
     `latest_theme=${latestTheme}`,
     `outdated=${outdated}`,

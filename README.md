@@ -171,10 +171,10 @@ Tower 的协议状态在项目根目录的 `.tower/comms/`：
 
 - 一个 workspace 只能有一个 Tower owner；只能由用户通过 `/tower on` 开启，agent 不能自行进入。
 - worker/reviewer session 通过 session 级 `deny` 限制 controller 工具；工具内部还会再次校验 owner。
-- mission reviewer 只能使用 `TowerReview`（deny `TowerFinalReview`）；final reviewer 只能使用 `TowerFinalReview`（deny `TowerReview`）；两者都 deny `edit` 和 controller/worker 工具，不能编辑文件。shell 仍受 guards 约束，worktree 不是安全边界。
+- mission reviewer 只能使用 `TowerReview`（deny `TowerFinalReview`）；final reviewer 只能使用 `TowerFinalReview`（deny `TowerReview`）；两者都 deny `edit`（edit 工具不可用）和 controller/worker 工具；shell 仍可执行命令（仅 merge/rebase 被 guards 拦截），worktree 不是安全边界。
 - worktree 只隔离写入，不是安全沙箱。
 - `TowerMerge` 要求主 checkout 在记录的 base 上，并拒绝覆盖未提交的 base 文件。
-- reviewer 不能编辑；worker 不能 merge/rebase，除非正在处理 Tower 交还的冲突。
+- reviewer 的 `edit` 工具被禁用；worker 不能 merge/rebase，除非正在处理 Tower 交还的冲突。
 - 只做本地合并，不 push 远程，不提供远端 PR 流程。
 
 ## 开发与验证（源码仓库）
@@ -187,7 +187,7 @@ bun run test:tui-smoke
 bun run test:ticket-graph-smoke
 ```
 
-当前单测/集成测试是 **239 pass / 0 fail / 23 files / 1141 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
+当前单测/集成测试是 **241 pass / 0 fail / 23 files / 1147 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
 
 ## 发布（维护者）
 
