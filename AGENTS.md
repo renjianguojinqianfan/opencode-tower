@@ -29,14 +29,14 @@
 - 扩展：`src/work-item.ts` + `src/graph.ts`（WorkItem 校验、frontier/blocked/wave）；`src/importer.ts` + `src/ticket-close.ts` + `src/closeout.ts`（本地 JSON/markdown 导入、关票、final 报告）；`src/scope.ts`、`src/liveness.ts`（纯函数）。
 - UI：`src/tui.tsx`（`session.panel` slot、prompt footer、`Ctrl+Shift+T`；只读）。
 - 文档：`GLOSSARY.md`（术语，命名/写文档前先读）、`docs/ticket-graph.md`、`docs/work-item-importer.md` + `docs/examples/`、`README.md`。
-- 测试/夹具：`test/`（`bun test`，174 个 / 21 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
+- 测试/夹具：`test/`（`bun test`，211 个 / 21 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
 
 ## 4. 常用命令
 
 ```bash
 bun install
 bun run typecheck                  # tsc --noEmit
-bun test                           # 174 pass / 21 files，约 30s
+bun test                           # 211 pass / 21 files，约 30s
 bun test test/mission.test.ts      # 单文件
 bun test -t "merge refuses"        # 单用例
 bun run test:tui-smoke             # 假 context 加载 TUI part，检查 slot/keymap

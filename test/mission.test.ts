@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isValidBranchName, type GitPort } from "../src/git";
@@ -30,11 +30,16 @@ class FakeGit implements GitPort {
   dirty: string[] = [];
   missing = new Set<string>();
   ancestor = true;
+  ancestorAfterMerge = true;
   mergeConflict = false;
   rebaseConflict = false;
   merged = false;
   abortedMerges = 0;
   abortedRebases = 0;
+  abortMergeError: Error | null = null;
+  headAfterAbort: string | null = null;
+  mergeCalls: Array<{ cwd: string; ref: string; message: string }> = [];
+  mergeInProgress?: (cwd: string) => Promise<boolean>;
 
   async currentBranch(cwd = "canonical"): Promise<string | null> {
     return this.current.get(cwd) ?? "main";
@@ -57,6 +62,7 @@ class FakeGit implements GitPort {
   }
 
   async isAncestor(): Promise<boolean> {
+    if (this.merged && !this.ancestorAfterMerge) return false;
     return this.ancestor;
   }
 
@@ -82,14 +88,17 @@ class FakeGit implements GitPort {
     return cwd ? !this.missing.has(cwd) : true;
   }
 
-  async mergeNoFf(cwd: string, _branch: string, _message: string): Promise<void> {
+  async mergeNoFf(cwd: string, ref: string, message: string): Promise<void> {
+    this.mergeCalls.push({ cwd, ref, message });
     if (this.mergeConflict) throw new Error("conflict");
     this.merged = true;
     this.heads.set(cwd, "merge-tip");
   }
 
-  async abortMerge(): Promise<void> {
+  async abortMerge(cwd: string): Promise<void> {
     this.abortedMerges += 1;
+    if (this.abortMergeError) throw this.abortMergeError;
+    if (this.headAfterAbort !== null) this.heads.set(cwd, this.headAfterAbort);
   }
 
   async rebase(cwd: string, _onto: string): Promise<void> {
@@ -837,6 +846,121 @@ describe("mission service", () => {
     const mission = (await store.readMission("t1")) as Mission;
     expect(mission.status).toBe("merged");
     expect(mission.mergedTip).toBe("merge-tip");
+  });
+
+  test("merge invokes mergeNoFf with the evaluated completion tip", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    const mission = (await store.readMission("t1")) as Mission;
+
+    const result = await service.merge({ missionID: "t1" });
+    expect(result.ok).toBe(true);
+    expect(git.mergeCalls).toHaveLength(1);
+    expect(git.mergeCalls[0]?.ref).toBe(mission.completionTip!);
+    expect(git.mergeCalls[0]?.ref).not.toBe(mission.branch);
+  });
+
+  test("merge refuses when the main checkout already has a merge in progress", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    git.mergeInProgress = async () => true;
+    const promptsBefore = sessions.prompts.length;
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "repo-busy" });
+    expect(git.merged).toBe(false);
+    expect(git.mergeCalls).toHaveLength(0);
+    expect(git.abortedMerges).toBe(0);
+    expect(sessions.prompts.length).toBe(promptsBefore);
+    expect(await store.readMission("t1")).toMatchObject({ status: "completed" });
+  });
+
+  test("merge reports non-conflict failures without blocking or handing off", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+    git.mergeConflict = true;
+    git.mergeInProgress = async () => false;
+    const promptsBefore = sessions.prompts.length;
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "merge-failed" });
+    expect(git.abortedMerges).toBe(0);
+    expect(sessions.prompts.length).toBe(promptsBefore);
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.status).toBe("completed");
+    expect(mission.blockers).toEqual([]);
+    expect((await store.readState())?.roster[spawned.sessionID]).toMatchObject({ status: "released" });
+  });
+
+  test("merge reports recovery-required when abort changes the base checkout", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    git.mergeConflict = true;
+    let calls = 0;
+    git.mergeInProgress = async () => {
+      calls += 1;
+      return calls === 2;
+    };
+    git.headAfterAbort = "unexpected-head";
+    const promptsBefore = sessions.prompts.length;
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "recovery-required" });
+    expect(git.abortedMerges).toBe(1);
+    expect(sessions.prompts.length).toBe(promptsBefore);
+    expect(await store.readMission("t1")).toMatchObject({ status: "completed", blockers: [] });
+    expect(await readFile(store.paths.log, "utf8")).toContain("merge-recovery-required");
+  });
+
+  test("merge reports recovery-required when the merge state remains after abort", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    git.mergeConflict = true;
+    let calls = 0;
+    git.mergeInProgress = async () => {
+      calls += 1;
+      return calls >= 2;
+    };
+    const promptsBefore = sessions.prompts.length;
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "recovery-required" });
+    expect(git.abortedMerges).toBe(1);
+    expect(sessions.prompts.length).toBe(promptsBefore);
+    expect(await store.readMission("t1")).toMatchObject({ status: "completed", blockers: [] });
+  });
+
+  test("merge reports recovery-required when the postcondition check fails", async () => {
+    const { service, store, git, notifications } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    git.ancestorAfterMerge = false;
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "recovery-required" });
+    expect(git.merged).toBe(true);
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.status).toBe("completed");
+    expect(mission.mergedAt).toBeUndefined();
+    expect(notifications.some((text) => text.includes("not in"))).toBe(true);
+    expect(await readFile(store.paths.log, "utf8")).toContain("merge-postcondition");
+  });
+
+  test("merge reports tip-moved when the branch advances after the merged tip", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    const originalMerge = git.mergeNoFf.bind(git);
+    git.mergeNoFf = async (cwd, ref, message) => {
+      await originalMerge(cwd, ref, message);
+      git.branchTips.set("feat/alpha-feature", "advanced-tip");
+    };
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "tip-moved" });
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.status).toBe("completed");
+    expect(mission.mergedAt).toBeUndefined();
+    expect(await readFile(store.paths.log, "utf8")).toContain("merge-advanced");
   });
 
   test("merge refuses a tip moved after review", async () => {

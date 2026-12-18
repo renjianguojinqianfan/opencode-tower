@@ -12,7 +12,7 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 - `TowerSpawnFrontier` 只启动依赖已满足且没有 active scope 冲突的任务；`TowerStatus` 与 TUI 显示 frontier、blocked reason 和 wave。
 - `TowerSpawn` 为每个 mission 创建 worktree + branch，并在其中启动 worker session；ticket-graph 模式下，scope 与 active mission 重叠时拒绝为 `scope-busy`。
 - worker 完成后调用 `TowerComplete`；Tower 再启动一个只读 reviewer session，审查指定 tip。
-- `TowerMerge` 按顺序检查：mission 状态、tasks/blockers、worker 是否仍在跑、依赖、branch 归属、base 是否落后、review（必须 clean 且 merge 已批准、tip 匹配）、scope，以及主 checkout 中会被覆盖的未提交改动；最后执行 `git merge --no-ff`。
+- `TowerMerge` 按顺序检查：mission 状态、tasks/blockers、worker 是否仍在跑、依赖、branch 归属、base 是否落后、review（必须 clean 且 merge 已批准、tip 匹配）、scope，以及主 checkout 中会被覆盖的未提交改动；合并前拒绝进行中的 merge（`repo-busy`），按评估时固定的 completion tip 执行 `git merge --no-ff`，abort 无法验证恢复时返回 `recovery-required`，合并后校验失败或分支前进则返回 `recovery-required`/`tip-moved` 而不误标 `merged`。
 - `TowerRebase` 处理 stale base；冲突时 abort，把 mission 标为 `blocked`，交还 worker 解决。
 - `/tower teardown`（对应 `TowerTeardown`）删除可移除的 worktree；branch 和 `.tower/comms` 保留。
 - `TowerMission action:"resume"` 可在 worker 卡住或 server 重启后恢复原 session，不重复派发。
@@ -186,7 +186,7 @@ bun run test:tui-smoke
 bun run test:ticket-graph-smoke
 ```
 
-当前单测/集成测试是 **174 pass / 0 fail / 21 files / 808 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
+当前单测/集成测试是 **211 pass / 0 fail / 21 files / 1001 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
 
 ## 发布（维护者）
 

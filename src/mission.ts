@@ -1170,11 +1170,71 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("base-dirty", `Uncommitted base changes would be overwritten: ${collisions.join(", ")}.`);
       }
 
+      const headBefore = await git.head(store.canonical);
+      const statusBefore = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath).sort();
+      if (git.mergeInProgress && (await git.mergeInProgress(store.canonical))) {
+        return fail("repo-busy", `Main checkout ${store.canonical} already has a merge in progress.`);
+      }
+
       try {
-        await git.mergeNoFf(store.canonical, mission.branch, `merge: ${mission.id} ${mission.title}`);
+        await git.mergeNoFf(store.canonical, missionTip, `merge: ${mission.id} ${mission.title}`);
       } catch (error) {
-        await git.abortMerge(store.canonical);
         const message = error instanceof Error ? error.message : String(error);
+        const inProgress = git.mergeInProgress ? await git.mergeInProgress(store.canonical) : true;
+        if (!inProgress) {
+          return fail("merge-failed", `Merge failed before a merge state was created: ${message}`);
+        }
+        let abortError: string | undefined;
+        try {
+          await git.abortMerge(store.canonical);
+        } catch (abortFailure) {
+          abortError = abortFailure instanceof Error ? abortFailure.message : String(abortFailure);
+        }
+        let recovery: {
+          ok: boolean;
+          mergeInProgress?: boolean;
+          headAfter?: string;
+          statusAfter?: string[];
+          detail?: string;
+        };
+        try {
+          const stillInProgress = git.mergeInProgress ? await git.mergeInProgress(store.canonical) : false;
+          const headAfter = await git.head(store.canonical);
+          const statusAfter = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath).sort();
+          const statusSame =
+            statusAfter.length === statusBefore.length &&
+            statusAfter.every((path, index) => path === statusBefore[index]);
+          recovery = {
+            ok: !stillInProgress && headAfter === headBefore && statusSame,
+            mergeInProgress: stillInProgress,
+            headAfter,
+            statusAfter,
+          };
+        } catch (validationError) {
+          recovery = {
+            ok: false,
+            detail: validationError instanceof Error ? validationError.message : String(validationError),
+          };
+        }
+        if (!recovery.ok) {
+          await store
+            .appendLog({
+              type: "merge-recovery-required",
+              missionID: mission.id,
+              abortError,
+              mergeInProgress: recovery.mergeInProgress,
+              headBefore,
+              headAfter: recovery.headAfter,
+              statusBefore,
+              statusAfter: recovery.statusAfter,
+              detail: recovery.detail,
+            })
+            .catch(() => undefined);
+          return fail(
+            "recovery-required",
+            `Merge failed and abort recovery could not be verified for ${mission.id}; inspect ${store.canonical} before retrying: ${message}`,
+          );
+        }
         const stillDirty = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath);
         const stillColliding = stillDirty.filter((path) => changed.includes(path));
         if (stillColliding.length > 0) {
@@ -1200,7 +1260,43 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
 
       const mergedTip = await git.head(store.canonical);
       if (!(await git.isAncestor(missionTip, mergedTip))) {
-        return fail("merge-postcondition", `Merge finished but ${missionTip} is not in ${mergedTip}.`);
+        await store
+          .appendLog({
+            type: "merge-postcondition",
+            missionID: mission.id,
+            missionTip,
+            mergedTip,
+          })
+          .catch(() => undefined);
+        try {
+          await notifyTower(
+            `Merge for ${mission.id} finished but ${missionTip} is not in ${mergedTip}; inspect ${store.canonical} before continuing.`,
+          );
+        } catch {
+          // Best-effort notification; the caller still receives recovery-required.
+        }
+        return fail(
+          "recovery-required",
+          `Merge finished but ${missionTip} is not in ${mergedTip}; mission ${mission.id} was not marked merged. Inspect ${store.canonical}.`,
+        );
+      }
+
+      const branchNow = await git.branchTip(mission.branch);
+      if (branchNow !== missionTip) {
+        await store
+          .appendLog({
+            type: "merge-advanced",
+            missionID: mission.id,
+            branch: mission.branch,
+            missionTip,
+            branchTip: branchNow,
+            mergedTip,
+          })
+          .catch(() => undefined);
+        return fail(
+          "tip-moved",
+          `Merged evaluated tip ${missionTip} for ${mission.id}, but branch ${mission.branch} advanced to ${branchNow}; complete and review again before merging.`,
+        );
       }
 
       const updated: Mission = {

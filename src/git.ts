@@ -10,6 +10,7 @@ export interface GitPort {
   branchExists(name: string): Promise<boolean>;
   branchTip(name: string): Promise<string>;
   head(cwd: string): Promise<string>;
+  mergeInProgress?(cwd: string): Promise<boolean>;
   isClean(cwd: string): Promise<boolean>;
   isAncestor(ancestor: string, descendant: string): Promise<boolean>;
   hasCommitsSince(base: string, cwd: string): Promise<boolean>;
@@ -24,12 +25,17 @@ export interface GitPort {
 }
 
 const BRANCH_PATTERN = /^[A-Za-z0-9._/-]+$/;
+const COMMIT_HASH_PATTERN = /^[0-9a-f]{7,64}$/i;
 
 export function isValidBranchName(name: string): boolean {
   if (!BRANCH_PATTERN.test(name)) return false;
   if (name.startsWith("-") || name.startsWith("/") || name.endsWith("/")) return false;
   if (name.includes("..") || name.includes("//") || name.endsWith(".lock")) return false;
   return true;
+}
+
+function isValidMergeRef(ref: string): boolean {
+  return isValidBranchName(ref) || COMMIT_HASH_PATTERN.test(ref);
 }
 
 async function git(cwd: string, args: string[]): Promise<string> {
@@ -65,6 +71,15 @@ export function createGitPort(cwd: string): GitPort {
 
     async head(worktree) {
       return git(worktree, ["rev-parse", "HEAD"]);
+    },
+
+    async mergeInProgress(worktree) {
+      try {
+        await git(worktree, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
+        return true;
+      } catch {
+        return false;
+      }
     },
 
     async isClean(worktree) {
@@ -109,9 +124,9 @@ export function createGitPort(cwd: string): GitPort {
         });
     },
 
-    async mergeNoFf(worktree, branch, message) {
-      if (!isValidBranchName(branch)) throw new Error(`invalid branch name: ${branch}`);
-      await exec("git", ["merge", "--no-ff", "-m", message, branch], {
+    async mergeNoFf(worktree, ref, message) {
+      if (!isValidMergeRef(ref)) throw new Error(`invalid merge ref: ${ref}`);
+      await exec("git", ["merge", "--no-ff", "-m", message, ref], {
         cwd: worktree,
         windowsHide: true,
         env: { ...process.env, GIT_EDITOR: "true" },
@@ -123,7 +138,7 @@ export function createGitPort(cwd: string): GitPort {
         cwd: worktree,
         windowsHide: true,
         env: { ...process.env, GIT_EDITOR: "true" },
-      }).catch(() => undefined);
+      });
     },
 
     async rebase(worktree, onto) {

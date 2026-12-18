@@ -89,4 +89,22 @@ describe("git port", () => {
     expect(await git.branchExists("-bad")).toBe(false);
     expect(await git.branchExists("../escape")).toBe(false);
   }, 60_000);
+
+  test("merges an evaluated commit tip and reports merge state and abort failures", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    await git.switchNewBranch(dir, "feat/alpha");
+    await writeFile(join(dir, "alpha.txt"), "alpha\n", "utf8");
+    await exec("git", ["add", "."], { cwd: dir });
+    await exec("git", ["commit", "-m", "alpha"], { cwd: dir });
+    const tip = await git.head(dir);
+    expect(await git.mergeInProgress?.(dir)).toBe(false);
+    await exec("git", ["switch", "main"], { cwd: dir });
+
+    await git.mergeNoFf(dir, tip, "merge alpha");
+    expect(await git.mergeInProgress?.(dir)).toBe(false);
+    expect(await git.isAncestor(tip, await git.head(dir))).toBe(true);
+    await expect(git.abortMerge(dir)).rejects.toThrow();
+    await expect(git.mergeNoFf(dir, "--bad ref", "bad")).rejects.toThrow();
+  }, 60_000);
 });
