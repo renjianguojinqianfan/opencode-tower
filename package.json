@@ -38,7 +38,7 @@
     "test:ticket-graph-e2e": "node scripts/e2e/ticket-graph.mjs"
   },
   "dependencies": {
-    "@opencode/plugin": "^2.4.1",
+    "@opencode/plugin": "^2.6.3",
     "picomatch": "^4.0.7"
   },
   "peerDependencies": {
@@ -58,7 +58,7 @@
     }
   },
   "devDependencies": {
-    "@opencode/theme": "2.4.1",
+    "@opencode/theme": "2.6.3",
     "@opentui/core": "^0.9.4",
     "@opentui/solid": "^0.9.4",
     "@types/bun": "^1.4.5",
