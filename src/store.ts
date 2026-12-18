@@ -145,7 +145,11 @@ function isValidMissionShape(value: unknown): value is MissionFile {
 }
 
 function isValidReviewShape(value: unknown): value is ReviewFile {
-  return isPlainObject(value);
+  if (!isPlainObject(value)) return false;
+  if (typeof value.status !== "string") return false;
+  if (value.missionID !== undefined && typeof value.missionID !== "string") return false;
+  if (value.findings !== undefined && !Array.isArray(value.findings)) return false;
+  return true;
 }
 
 type JsonFileRead =
@@ -175,6 +179,8 @@ export interface TowerStoreOptions {
   isPidAlive?: (pid: number) => boolean;
   platform?: NodeJS.Platform;
   openLockFile?: (path: string, flags: string) => Promise<FileHandle>;
+  removeLockFile?: (path: string) => Promise<void>;
+  backupFile?: (source: string, destination: string) => Promise<void>;
 }
 
 export const MAX_LOCK_OPEN_ATTEMPTS = 4;
@@ -203,7 +209,8 @@ export class TowerStore {
   private readonly isPidAlive: (pid: number) => boolean;
   private readonly platform: NodeJS.Platform;
   private readonly openLockFile: (path: string, flags: string) => Promise<FileHandle>;
-  private lockDepth = 0;
+  private readonly removeLockFile: (path: string) => Promise<void>;
+  private readonly backupFile: (source: string, destination: string) => Promise<void>;
 
   constructor(
     readonly canonical: string,
@@ -215,6 +222,8 @@ export class TowerStore {
     this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
     this.platform = options.platform ?? process.platform;
     this.openLockFile = options.openLockFile ?? ((path, flags) => open(path, flags));
+    this.removeLockFile = options.removeLockFile ?? ((path) => unlink(path));
+    this.backupFile = options.backupFile ?? ((source, destination) => rename(source, destination));
   }
 
   get paths(): TowerPaths {
@@ -230,6 +239,10 @@ export class TowerStore {
   }
 
   async readState(): Promise<TowerState | undefined> {
+    return this.readStateInternal(false);
+  }
+
+  private async readStateInternal(heldLock: boolean): Promise<TowerState | undefined> {
     const result = await readJsonFile(this.paths.state);
     if (result.kind === "ok" && isValidStateShape(result.value)) {
       const state = result.value;
@@ -249,9 +262,27 @@ export class TowerStore {
       };
     }
 
-    const backupPath = await this.backupCorruptFile(this.paths.state);
-    const backup = backupPath ? basename(backupPath) : undefined;
-    await this.appendLogBestEffort({ type: "state-corrupt", backup });
+    const backupResult = await this.backupCorruptFile(this.paths.state);
+    let backup: string | undefined;
+    if (backupResult.backup) {
+      backup = basename(backupResult.backup);
+    } else {
+      const stillExists = await stat(this.paths.state).then(
+        () => true,
+        (error) => {
+          if (isErrno(error, "ENOENT")) return false;
+          throw error;
+        },
+      );
+      if (stillExists) {
+        const cause =
+          backupResult.error instanceof Error
+            ? backupResult.error.message
+            : String(backupResult.error ?? "backup failed");
+        throw new Error(`tower-state-corrupt-unbacked: ${this.paths.state}: ${cause}`);
+      }
+    }
+    await this.appendLogBestEffort({ type: "state-corrupt", backup }, heldLock);
     const missions = await this.listMissions();
     return {
       ...emptyState(),
@@ -271,7 +302,7 @@ export class TowerStore {
     const release = await this.acquireLock();
 
     try {
-      const state = (hadCommsDir ? await this.readState() : undefined) ?? emptyState();
+      const state = (hadCommsDir ? await this.readStateInternal(true) : undefined) ?? emptyState();
       await mutate(state);
       await writeJsonAtomic(this.paths.state, state);
       if (event) await this.appendLogUnlocked(event);
@@ -300,7 +331,7 @@ export class TowerStore {
     const release = await this.acquireLock();
 
     try {
-      const state = (hadCommsDir ? await this.readState() : undefined) ?? emptyState();
+      const state = (hadCommsDir ? await this.readStateInternal(true) : undefined) ?? emptyState();
       const previousState = structuredClone(state);
       const previousMissions = new Map<string, MissionFile | undefined>();
       const previousReviews = new Map<string, ReviewFile | undefined>();
@@ -407,7 +438,7 @@ export class TowerStore {
     return undefined;
   }
 
-  private async backupCorruptFile(target: string): Promise<string | undefined> {
+  private async backupCorruptFile(target: string): Promise<{ backup?: string; error?: unknown }> {
     const stamp = new Date(this.now()).toISOString().replaceAll(":", "-").replaceAll(".", "-");
     for (let suffix = 0; suffix < 1_000; suffix += 1) {
       const backup = suffix === 0 ? `${target}.corrupt-${stamp}` : `${target}.corrupt-${stamp}-${suffix}`;
@@ -415,21 +446,21 @@ export class TowerStore {
         await stat(backup);
         continue;
       } catch (error) {
-        if (!isErrno(error, "ENOENT")) return undefined;
+        if (!isErrno(error, "ENOENT")) return { error };
       }
       try {
-        await rename(target, backup);
-        return backup;
-      } catch {
-        return undefined;
+        await this.backupFile(target, backup);
+        return { backup };
+      } catch (error) {
+        return { error };
       }
     }
-    return undefined;
+    return { error: new Error("no available backup name") };
   }
 
-  private async appendLogBestEffort(event: Record<string, unknown>): Promise<void> {
+  private async appendLogBestEffort(event: Record<string, unknown>, heldLock: boolean): Promise<void> {
     try {
-      if (this.lockDepth > 0) await this.appendLogUnlocked(event);
+      if (heldLock) await this.appendLogUnlocked(event);
       else await this.appendLog(event);
     } catch {
       // Best-effort diagnostics; recovery still succeeds.
@@ -469,23 +500,96 @@ export class TowerStore {
     }
   }
 
+  private async attemptReap(): Promise<"retry" | "wait"> {
+    const reapPath = `${this.paths.lock}.reap`;
+    let reapHandle: FileHandle | undefined;
+    let reapOwned = false;
+    try {
+      try {
+        reapHandle = await this.openLockFile(reapPath, "wx");
+        reapOwned = true;
+      } catch (error) {
+        if (!isErrno(error, "EEXIST")) return "wait";
+        try {
+          const info = await stat(reapPath);
+          if (this.now() - info.mtimeMs > this.staleLockMs) {
+            await unlink(reapPath);
+            return "retry";
+          }
+        } catch (statError) {
+          if (isErrno(statError, "ENOENT")) return "retry";
+        }
+        return "wait";
+      }
+
+      try {
+        await reapHandle.writeFile(JSON.stringify({ pid: process.pid, at: this.now() }));
+      } catch {
+        return "wait";
+      } finally {
+        await reapHandle.close().catch(() => undefined);
+        reapHandle = undefined;
+      }
+
+      // Re-read the lock under the reap claim before removing it.
+      const holder = await this.readLockHolderPid();
+      let reclaimable = false;
+      if (holder !== undefined) {
+        if (holder === process.pid || this.isPidAlive(holder)) return "wait";
+        reclaimable = true;
+      } else {
+        try {
+          const info = await stat(this.paths.lock);
+          if (this.now() - info.mtimeMs > this.staleLockMs) reclaimable = true;
+        } catch (statError) {
+          if (isErrno(statError, "ENOENT")) return "retry";
+          return "wait";
+        }
+      }
+      if (!reclaimable) return "wait";
+
+      try {
+        await this.removeLockFile(this.paths.lock);
+      } catch (removeError) {
+        if (isErrno(removeError, "ENOENT")) return "retry";
+        return "wait";
+      }
+      return "retry";
+    } finally {
+      if (reapHandle) await reapHandle.close().catch(() => undefined);
+      if (reapOwned) await unlink(reapPath).catch(() => undefined);
+    }
+  }
+
   private async acquireLock(): Promise<() => Promise<void>> {
-    const started = Date.now();
+    const started = this.now();
+    const elapsed = () => this.now() - started;
+    const remaining = () => this.lockTimeoutMs - elapsed();
+    const timeoutError = () => new Error(`tower-lock-timeout: ${this.paths.lock}`);
+    const wait = async () => {
+      if (elapsed() > this.lockTimeoutMs) throw timeoutError();
+      await sleep(Math.min(this.lockPollDelay(), Math.max(0, remaining())));
+    };
+
     for (;;) {
+      if (elapsed() > this.lockTimeoutMs) throw timeoutError();
+
       let handle: FileHandle | undefined;
       let openAttempt = 0;
       for (;;) {
+        if (openAttempt > 0 && remaining() <= 0) throw timeoutError();
         try {
           handle = await this.openLockFile(this.paths.lock, "wx");
           break;
         } catch (error) {
           if (!shouldRetryLockOpen(error, this.platform, openAttempt)) {
-            if (!isErrno(error, "EEXIST")) throw error;
-            break;
+            if (isErrno(error, "EEXIST")) break;
+            throw error;
           }
           openAttempt += 1;
-          const remaining = this.lockTimeoutMs - (this.now() - started);
-          if (remaining > 0) await sleep(Math.min(this.lockPollDelay(), remaining));
+          const left = remaining();
+          if (left <= 0) throw timeoutError();
+          await sleep(Math.min(this.lockPollDelay(), left));
         }
       }
 
@@ -495,42 +599,33 @@ export class TowerStore {
         } finally {
           await handle.close().catch(() => undefined);
         }
-        this.lockDepth += 1;
         let released = false;
         return async () => {
           if (released) return;
           released = true;
-          this.lockDepth = Math.max(0, this.lockDepth - 1);
-          await unlink(this.paths.lock).catch(() => undefined);
+          await this.removeLockFile(this.paths.lock).catch(() => undefined);
         };
       }
 
       const holder = await this.readLockHolderPid();
+      let reclaimable = false;
       if (holder !== undefined) {
-        if (holder === process.pid || this.isPidAlive(holder)) {
-          // Live holder: wait for it to release; never reclaim by mtime alone.
-        } else {
-          await unlink(this.paths.lock).catch(() => undefined);
-          continue;
-        }
+        reclaimable = holder !== process.pid && !this.isPidAlive(holder);
       } else {
         try {
           const info = await stat(this.paths.lock);
-          if (this.now() - info.mtimeMs > this.staleLockMs) {
-            await unlink(this.paths.lock).catch(() => undefined);
-            continue;
-          }
+          if (this.now() - info.mtimeMs > this.staleLockMs) reclaimable = true;
         } catch (statError) {
           if (isErrno(statError, "ENOENT")) continue;
           throw statError;
         }
       }
 
-      if (this.now() - started > this.lockTimeoutMs) {
-        throw new Error(`tower-lock-timeout: ${this.paths.lock}`);
+      if (reclaimable) {
+        const outcome = await this.attemptReap();
+        if (outcome === "retry") continue;
       }
-      const remaining = this.lockTimeoutMs - (this.now() - started);
-      await sleep(Math.min(this.lockPollDelay(), Math.max(0, remaining)));
+      await wait();
     }
   }
 }

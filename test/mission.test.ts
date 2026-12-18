@@ -38,6 +38,7 @@ class FakeGit implements GitPort {
   abortedRebases = 0;
   abortMergeError: Error | null = null;
   headAfterAbort: string | null = null;
+  dirtyAfterAbort: string[] | null = null;
   mergeCalls: Array<{ cwd: string; ref: string; message: string }> = [];
   mergeInProgress?: (cwd: string) => Promise<boolean>;
 
@@ -99,6 +100,7 @@ class FakeGit implements GitPort {
     this.abortedMerges += 1;
     if (this.abortMergeError) throw this.abortMergeError;
     if (this.headAfterAbort !== null) this.heads.set(cwd, this.headAfterAbort);
+    if (this.dirtyAfterAbort !== null) this.dirty = [...this.dirtyAfterAbort];
   }
 
   async rebase(cwd: string, _onto: string): Promise<void> {
@@ -964,6 +966,8 @@ describe("mission service", () => {
     const { service, store, git, sessions } = await harness();
     await plan(service);
     await reviewedMission(service, store, git);
+    git.changed = ["src/alpha.ts"];
+    git.dirty = ["src/alpha.ts"];
     git.mergeInProgress = async () => true;
     const promptsBefore = sessions.prompts.length;
 
@@ -1030,6 +1034,39 @@ describe("mission service", () => {
     expect(await store.readMission("t1")).toMatchObject({ status: "completed", blockers: [] });
   });
 
+  test("merge reports recovery-required when abort leaves different dirty files", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    git.mergeConflict = true;
+    git.dirtyAfterAbort = ["unexpected-dirt.txt"];
+    const promptsBefore = sessions.prompts.length;
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "recovery-required" });
+    expect(git.abortedMerges).toBe(1);
+    expect(sessions.prompts.length).toBe(promptsBefore);
+    expect(await store.readMission("t1")).toMatchObject({ status: "completed", blockers: [] });
+    expect(await readFile(store.paths.log, "utf8")).toContain("merge-recovery-required");
+  });
+
+  test("merge continues conflict handoff when abort throws but the checkout recovered", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+    git.mergeConflict = true;
+    git.abortMergeError = new Error("abort reported a transient error");
+    const promptsBefore = sessions.prompts.length;
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "merge-conflict" });
+    expect(git.abortedMerges).toBe(1);
+    expect(sessions.prompts.length).toBeGreaterThan(promptsBefore);
+    expect(sessions.prompts.at(-1)?.text).toContain("Merge conflict");
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.status).toBe("blocked");
+    expect(mission.blockers.join(" ")).toContain("merge-conflict");
+    expect((await store.readState())?.roster[spawned.sessionID]).toMatchObject({ status: "active" });
+  });
+
   test("merge reports recovery-required when the postcondition check fails", async () => {
     const { service, store, git, notifications } = await harness();
     await plan(service);
@@ -1055,7 +1092,12 @@ describe("mission service", () => {
       git.branchTips.set("feat/alpha-feature", "advanced-tip");
     };
 
-    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "tip-moved" });
+    const result = await service.merge({ missionID: "t1" });
+    expect(result).toMatchObject({ ok: false, reason: "tip-moved" });
+    if (!result.ok) {
+      expect(result.message).toContain("TowerRebase");
+      expect(result.message).toContain("review");
+    }
     const mission = (await store.readMission("t1")) as Mission;
     expect(mission.status).toBe("completed");
     expect(mission.mergedAt).toBeUndefined();

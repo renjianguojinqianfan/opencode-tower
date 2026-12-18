@@ -16,7 +16,9 @@ type ModeState = {
   mode?: "on" | "off";
   base?: string | null;
   ownerSessionID?: string | null;
+  missions?: string[];
   roster?: Record<string, RosterEntry>;
+  reviews?: Record<string, unknown>;
 };
 
 type Mission = {
@@ -54,19 +56,40 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
 function isModeState(value: unknown): value is ModeState {
   if (!isPlainObject(value)) return false;
   if (value.mode !== "on" && value.mode !== "off") return false;
-  if (value.roster !== undefined && !isPlainObject(value.roster)) return false;
+  if (value.missions !== undefined && !isStringArray(value.missions)) return false;
+  if (value.reviews !== undefined && !isPlainObject(value.reviews)) return false;
+  if (value.roster !== undefined) {
+    if (!isPlainObject(value.roster)) return false;
+    if (!Object.values(value.roster).every(isPlainObject)) return false;
+  }
   return true;
 }
 
 function isMission(value: unknown): value is Mission {
-  return isPlainObject(value) && typeof value.id === "string" && typeof value.status === "string";
+  if (!isPlainObject(value)) return false;
+  if (typeof value.id !== "string" || typeof value.status !== "string") return false;
+  if (value.deps !== undefined && !isStringArray(value.deps)) return false;
+  if (value.scope !== undefined && !isStringArray(value.scope)) return false;
+  if (value.blockers !== undefined && !isStringArray(value.blockers)) return false;
+  return true;
 }
 
 function isReview(value: unknown): value is Review {
-  return isPlainObject(value) && typeof value.status === "string";
+  if (!isPlainObject(value)) return false;
+  if (typeof value.status !== "string") return false;
+  if (value.missionID !== undefined && typeof value.missionID !== "string") return false;
+  return true;
 }
 
 type JsonRead<T> =
@@ -103,8 +126,14 @@ async function readJSONDirectory<T>(directory: string, validate: (value: unknown
 }
 
 function sortSnapshotData(missions: Mission[], reviews: Review[]): void {
-  missions.sort((a, b) => a.id.localeCompare(b.id));
-  reviews.sort((a, b) => (a.missionID ?? "").localeCompare(b.missionID ?? ""));
+  missions.sort((a, b) =>
+    (typeof a.id === "string" ? a.id : "").localeCompare(typeof b.id === "string" ? b.id : ""),
+  );
+  reviews.sort((a, b) =>
+    (typeof a.missionID === "string" ? a.missionID : "").localeCompare(
+      typeof b.missionID === "string" ? b.missionID : "",
+    ),
+  );
 }
 
 async function snapshotFrom(directory: string): Promise<Snapshot | null> {
@@ -140,16 +169,22 @@ function statusColor(context: Context, status: string) {
 }
 
 function missionLine(mission: Mission): string {
-  const review = mission.reviewRound && mission.reviewRound > 0 ? ` r${mission.reviewRound}` : "";
-  return `${mission.id.padEnd(4)} ${mission.status.padEnd(10)}${review.padEnd(4)} ${mission.title ?? ""}`;
+  const id = typeof mission.id === "string" ? mission.id : "?";
+  const status = typeof mission.status === "string" ? mission.status : "unknown";
+  const review = typeof mission.reviewRound === "number" && mission.reviewRound > 0 ? ` r${mission.reviewRound}` : "";
+  const title = typeof mission.title === "string" ? mission.title : "";
+  return `${id.padEnd(4)} ${status.padEnd(10)}${review.padEnd(4)} ${title}`;
 }
 
 function stateLine(state: ModeState): string {
-  return `mode ${state.mode ?? "?"} · base ${state.base ?? "?"} · owner ${state.ownerSessionID ?? "-"}`;
+  const mode = typeof state.mode === "string" ? state.mode : "?";
+  const base = typeof state.base === "string" ? state.base : "?";
+  const owner = typeof state.ownerSessionID === "string" ? state.ownerSessionID : "-";
+  return `mode ${mode} · base ${base} · owner ${owner}`;
 }
 
 function rosterLine(roster: Record<string, RosterEntry> | undefined): string {
-  const entries = Object.values(roster ?? {});
+  const entries = Object.values(isPlainObject(roster) ? roster : {}).filter(isPlainObject) as RosterEntry[];
   if (entries.length === 0) return "roster empty";
   const active = entries.filter((entry) => entry.status === "active").length;
   const workers = entries.filter((entry) => entry.role === "worker").length;
@@ -159,24 +194,34 @@ function rosterLine(roster: Record<string, RosterEntry> | undefined): string {
 
 function reviewLine(reviews: Review[]): string {
   return `reviews ${reviews
-    .map((review) => `${review.missionID ?? "?"}:${review.status}`)
+    .map(
+      (review) =>
+        `${typeof review.missionID === "string" ? review.missionID : "?"}:${
+          typeof review.status === "string" ? review.status : "?"
+        }`,
+    )
     .join(" · ")}`;
 }
 
 function graphInputs(missions: Mission[], reviews: Review[]): GraphMission[] {
-  const reviewByID = new Map(reviews.map((review) => [review.missionID, review.status]));
+  const reviewByID = new Map(
+    reviews
+      .filter((review) => typeof review.missionID === "string" && typeof review.status === "string")
+      .map((review) => [review.missionID as string, review.status]),
+  );
   return missions.map((mission) => ({
-    id: mission.id,
-    status: mission.status,
-    deps: mission.deps ?? [],
-    scope: mission.scope ?? [],
+    id: typeof mission.id === "string" ? mission.id : "",
+    status: typeof mission.status === "string" ? mission.status : "unknown",
+    deps: stringList(mission.deps),
+    scope: stringList(mission.scope),
     review: reviewByID.get(mission.id) ?? "none",
   }));
 }
 
 function missionGraphLine(mission: Mission, graph: ReturnType<typeof missionGraphState>, review: string): string {
   const state = graph.ready ? "ready" : graph.reason ? `blocked:${graph.reason}` : mission.status;
-  return `      ticket ${mission.ticketID ?? mission.id} · deps ${(mission.deps ?? []).join(",") || "-"} · ${state} · wave ${graph.wave} · review ${review}`;
+  const ticket = typeof mission.ticketID === "string" ? mission.ticketID : typeof mission.id === "string" ? mission.id : "?";
+  return `      ticket ${ticket} · deps ${stringList(mission.deps).join(",") || "-"} · ${state} · wave ${graph.wave} · review ${review}`;
 }
 
 function TowerPanel(props: { snapshot: () => Snapshot | null }) {
@@ -226,15 +271,16 @@ function TowerPanel(props: { snapshot: () => Snapshot | null }) {
               >
                 {(mission) => {
                   const graph = missionGraphState(inputs.find((entry) => entry.id === mission.id)!, inputs);
+                  const blockers = stringList(mission.blockers);
                   return (
                     <box flexDirection="column">
                       <text fg={statusColor(context, graph.reason ? "blocked" : mission.status)}>{missionLine(mission)}</text>
                       <text fg={context.theme.text.muted}>
                         {missionGraphLine(mission, graph, reviewByID.get(mission.id) ?? "none")}
                       </text>
-                      <Show when={(mission.blockers ?? []).length > 0}>
+                      <Show when={blockers.length > 0}>
                         <text fg={context.theme.text.feedback.error.base}>
-                          {"      " + (mission.blockers?.join("; ") ?? "")}
+                          {"      " + blockers.join("; ")}
                         </text>
                       </Show>
                     </box>
@@ -260,10 +306,14 @@ export default Plugin.define({
 
     async function refresh() {
       for (const directory of candidateDirectories(context)) {
-        const found = await snapshotFrom(directory);
-        if (found) {
-          if (alive) setSnapshot(found);
-          return;
+        try {
+          const found = await snapshotFrom(directory);
+          if (found) {
+            if (alive) setSnapshot(found);
+            return;
+          }
+        } catch {
+          // Skip unreadable/bad-shape projects instead of crashing the refresh loop.
         }
       }
       if (alive) setSnapshot(null);

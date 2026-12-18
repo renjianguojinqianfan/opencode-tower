@@ -1157,6 +1157,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("base-mismatch", `Main checkout is on ${currentBranch ?? "detached"}, expected ${state.base}.`);
       }
 
+      if (git.mergeInProgress && (await git.mergeInProgress(store.canonical))) {
+        return fail("repo-busy", `Main checkout ${store.canonical} already has a merge in progress.`);
+      }
+
       const dirty = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath);
       const collisions = dirty.filter((path) => changed.includes(path));
       if (collisions.length > 0) {
@@ -1165,9 +1169,6 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
 
       const headBefore = await git.head(store.canonical);
       const statusBefore = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath).sort();
-      if (git.mergeInProgress && (await git.mergeInProgress(store.canonical))) {
-        return fail("repo-busy", `Main checkout ${store.canonical} already has a merge in progress.`);
-      }
 
       try {
         await git.mergeNoFf(store.canonical, missionTip, `merge: ${mission.id} ${mission.title}`);
@@ -1288,7 +1289,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           .catch(() => undefined);
         return fail(
           "tip-moved",
-          `Merged evaluated tip ${missionTip} for ${mission.id}, but branch ${mission.branch} advanced to ${branchNow}; complete and review again before merging.`,
+          `Merged evaluated tip ${missionTip} for ${mission.id}, but branch ${mission.branch} advanced to ${branchNow}; run TowerRebase, then complete and review again before merging.`,
         );
       }
 
