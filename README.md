@@ -38,9 +38,9 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 
 ## 环境要求与兼容性
 
-- 当前验证基线：OpenCode 2.6.x；类型与实测基线 2.6.3（本机 `opencode --version`）。
-- `package.json` 的 `@opencode/plugin` 依赖是 `^2.6.3`：最低支持 2.6.3，允许后续 2.x。低于 2.6.3 的旧版不在支持范围；3.x 是 breaking major，升级后需重跑 typecheck / tests / E2E 再声明兼容。
-- `bun.lock` 只固定本仓库 `bun install` 的精确解析（当前 2.6.3），用于本地/CI 复现；它不是使用方的版本限制，也不代表插件只能跑 2.6.3。
+- 当前验证基线：OpenCode 2.6.x；`@opencode/plugin` 类型与 `@opencode/theme` 按 2.6.4，本机 `opencode --version` 为 2.6.3。
+- `package.json` 的 `@opencode/plugin` 依赖是 `^2.6.4`：最低支持 2.6.4，允许后续 2.x。低于 2.6.4 的旧版不在支持范围；3.x 是 breaking major，升级后需重跑 typecheck / tests / E2E 再声明兼容。
+- `bun.lock` 只固定本仓库 `bun install` 的精确解析（当前 2.6.4），用于本地/CI 复现；它不是使用方的版本限制，也不代表插件只能跑 2.6.4。
 - 这里的“兼容”指 2.x 内向前兼容，不是回退支持所有旧版，也不是跨 3.x 兼容。运行时 OpenCode 版本超出 2.6.x 只告警，不阻止启动。
 - 需要 Git 在 `PATH` 上。
 - 目标目录必须是 git 仓库，且当前 checkout 在本地 base branch 上。`/tower <base>` 要求 base 已是本地 branch；当前不会自动 `git init` 或创建缺失 branch。

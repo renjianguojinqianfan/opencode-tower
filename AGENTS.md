@@ -6,8 +6,8 @@
 
 - **是什么**：OpenCode V2 插件（TypeScript ESM 包），不是 Kimi 内部 feature，也不是 opencode 源码子包。
 - **目标与现状**：main session 作控制塔，worker 在独立 git worktree + branch 执行，独立 reviewer 审查后由 Tower 通过门禁合并回本地 base。**当前只实现 build mission**（survey / artifact 未实现）；另有可选 ticket-graph 模式（WorkItem → mission、frontier/wave、final review + 关票）和只读 TUI 面板。
-- **事实源**：OpenCode 文档 <https://opencode.ai/docs/build/plugins> 与 `@opencode/plugin@2.6.3` 类型；Kimi 行为参考 `E:\code\kimi-code\docs\zh\guides\tower.md` 和 `packages/agent-core-v2/src/features/tower/`（只读）。
-- **环境**：Windows + bash；本机 `opencode --version` 为 v2.6.3（2026-12-18 查）；依赖/类型按 `@opencode/plugin@2.6.3`（`package.json` `^2.6.3`，node_modules 实装 2.6.3）；Bun / Node 可用。
+- **事实源**：OpenCode 文档 <https://opencode.ai/docs/build/plugins> 与 `@opencode/plugin@2.6.4` 类型；Kimi 行为参考 `E:\code\kimi-code\docs\zh\guides\tower.md` 和 `packages/agent-core-v2/src/features/tower/`（只读）。
+- **环境**：Windows + bash；本机 `opencode --version` 为 v2.6.3（2026-12-18 查）；依赖/类型按 `@opencode/plugin@2.6.4`（`package.json` `^2.6.4`，node_modules 实装 2.6.4）；Bun / Node 可用。
 
 ## 2. 硬规则（踩过的坑，改前必读）
 
