@@ -38,10 +38,10 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 
 ## 环境要求与兼容性
 
-- 当前验证基线：OpenCode 2.4.x；E2E 实测 host 2.4.3，`@opencode/plugin` 类型按 2.4.1。
-- `package.json` 的 `@opencode/plugin` 依赖是 `^2.4.1`：最低支持 2.4.1，允许后续 2.x。低于 2.4.1 的旧版不在支持范围；3.x 是 breaking major，升级后需重跑 typecheck / tests / E2E 再声明兼容。
-- `bun.lock` 只固定本仓库 `bun install` 的精确解析（当前 2.4.1），用于本地/CI 复现；它不是使用方的版本限制，也不代表插件只能跑 2.4.1。
-- 这里的“兼容”指 2.x 内向前兼容，不是回退支持所有旧版，也不是跨 3.x 兼容。
+- 当前验证基线：OpenCode 2.6.x；类型与实测基线 2.6.3（本机 `opencode --version`）。
+- `package.json` 的 `@opencode/plugin` 依赖是 `^2.6.3`：最低支持 2.6.3，允许后续 2.x。低于 2.6.3 的旧版不在支持范围；3.x 是 breaking major，升级后需重跑 typecheck / tests / E2E 再声明兼容。
+- `bun.lock` 只固定本仓库 `bun install` 的精确解析（当前 2.6.3），用于本地/CI 复现；它不是使用方的版本限制，也不代表插件只能跑 2.6.3。
+- 这里的“兼容”指 2.x 内向前兼容，不是回退支持所有旧版，也不是跨 3.x 兼容。运行时 OpenCode 版本超出 2.6.x 只告警，不阻止启动。
 - 需要 Git 在 `PATH` 上。
 - 目标目录必须是 git 仓库，且当前 checkout 在本地 base branch 上。`/tower <base>` 要求 base 已是本地 branch；当前不会自动 `git init` 或创建缺失 branch。
 - Windows 路径含空格、反斜杠、CRLF 已覆盖。
@@ -186,7 +186,7 @@ bun run test:tui-smoke
 bun run test:ticket-graph-smoke
 ```
 
-当前单测/集成测试是 **211 pass / 0 fail / 21 files / 1001 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
+当前单测/集成测试是 **219 pass / 0 fail / 23 files / 1041 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
 
 ## 发布（维护者）
 

@@ -6,8 +6,8 @@
 
 - **是什么**：OpenCode V2 插件（TypeScript ESM 包），不是 Kimi 内部 feature，也不是 opencode 源码子包。
 - **目标与现状**：main session 作控制塔，worker 在独立 git worktree + branch 执行，独立 reviewer 审查后由 Tower 通过门禁合并回本地 base。**当前只实现 build mission**（survey / artifact 未实现）；另有可选 ticket-graph 模式（WorkItem → mission、frontier/wave、final review + 关票）和只读 TUI 面板。
-- **事实源**：OpenCode 文档 <https://opencode.ai/docs/build/plugins> 与 `@opencode/plugin@2.4.1` 类型；Kimi 行为参考 `E:\code\kimi-code\docs\zh\guides\tower.md` 和 `packages/agent-core-v2/src/features/tower/`（只读）。
-- **环境**：Windows + bash；本机 `opencode --version` 为 v2.6.3（2026-12-18 查；README/E2E 基线写的是 2.4.x）；依赖/类型仍按 `@opencode/plugin@2.4.1`（`package.json` `^2.4.1`，node_modules 实装 2.4.1）；Bun / Node 可用。
+- **事实源**：OpenCode 文档 <https://opencode.ai/docs/build/plugins> 与 `@opencode/plugin@2.6.3` 类型；Kimi 行为参考 `E:\code\kimi-code\docs\zh\guides\tower.md` 和 `packages/agent-core-v2/src/features/tower/`（只读）。
+- **环境**：Windows + bash；本机 `opencode --version` 为 v2.6.3（2026-12-18 查）；依赖/类型按 `@opencode/plugin@2.6.3`（`package.json` `^2.6.3`，node_modules 实装 2.6.3）；Bun / Node 可用。
 
 ## 2. 硬规则（踩过的坑，改前必读）
 
@@ -29,14 +29,14 @@
 - 扩展：`src/work-item.ts` + `src/graph.ts`（WorkItem 校验、frontier/blocked/wave）；`src/importer.ts` + `src/ticket-close.ts` + `src/closeout.ts`（本地 JSON/markdown 导入、关票、final 报告）；`src/scope.ts`、`src/liveness.ts`（纯函数）。
 - UI：`src/tui.tsx`（`session.panel` slot、prompt footer、`Ctrl+Shift+T`；只读）。
 - 文档：`GLOSSARY.md`（术语，命名/写文档前先读）、`docs/ticket-graph.md`、`docs/work-item-importer.md` + `docs/examples/`、`README.md`。
-- 测试/夹具：`test/`（`bun test`，211 个 / 21 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
+- 测试/夹具：`test/`（`bun test`，219 个 / 23 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
 
 ## 4. 常用命令
 
 ```bash
 bun install
 bun run typecheck                  # tsc --noEmit
-bun test                           # 211 pass / 21 files，约 30s
+bun test                           # 219 pass / 23 files，约 30s
 bun test test/mission.test.ts      # 单文件
 bun test -t "merge refuses"        # 单用例
 bun run test:tui-smoke             # 假 context 加载 TUI part，检查 slot/keymap
