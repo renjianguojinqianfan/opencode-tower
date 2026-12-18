@@ -15,7 +15,11 @@ function status(): TowerStatus {
   };
 }
 
-function fakeMode(calls: Array<[string, unknown]>, result: ModeResult = { ok: true, message: "ok" }): TowerMode {
+function fakeMode(
+  calls: Array<[string, unknown]>,
+  result: ModeResult = { ok: true, message: "ok" },
+  statusOverride: Partial<TowerStatus> = {},
+): TowerMode {
   return {
     async enable(input) {
       calls.push(["enable", input]);
@@ -31,7 +35,7 @@ function fakeMode(calls: Array<[string, unknown]>, result: ModeResult = { ok: tr
     },
     async status() {
       calls.push(["status", undefined]);
-      return status();
+      return { ...status(), ...statusOverride };
     },
   };
 }
@@ -70,6 +74,21 @@ describe("/tower command", () => {
     expect(text).toContain("Tower: off");
     expect(text).toContain("```json");
     expect(text).toContain('"currentBranch": "main"');
+    expect(text).not.toContain("warning:");
+  });
+
+  test("status shows the runtime warning line before the JSON block", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const warning = "OpenCode 2.7.0 is outside the tested 2.6.x range (tested with 2.6.3); Tower may misbehave.";
+    const text = await runTowerCommand(
+      fakeMode(calls, { ok: true, message: "ok" }, { runtimeWarning: warning }),
+      "ses_owner",
+      "status",
+    );
+
+    expect(text).toContain(`warning: ${warning}`);
+    expect(text.indexOf(`warning: ${warning}`)).toBeLessThan(text.indexOf("```json"));
+    expect(text).toContain(`"runtimeWarning": "${warning}"`);
   });
 
   test("refusals keep the structured reason", async () => {

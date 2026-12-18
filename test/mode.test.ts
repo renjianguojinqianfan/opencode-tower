@@ -42,6 +42,7 @@ async function harness(options?: {
   current?: string | null;
   local?: string[];
   teardown?: () => Promise<ModeResult> | ModeResult;
+  versionWarning?: string;
 }) {
   const dir = await tempDir();
   const store = new TowerStore(dir);
@@ -55,6 +56,7 @@ async function harness(options?: {
       teardownCalls.push("teardown");
       return options?.teardown ? await options.teardown() : { ok: true, message: "removed 1 worktree" };
     },
+    ...(options?.versionWarning ? { versionWarning: options.versionWarning } : {}),
   });
   return { dir, store, mode, active, teardownCalls };
 }
@@ -244,5 +246,22 @@ describe("Tower mode", () => {
     expect(status.recoveredAt).toBeTruthy();
     expect(status.mode).toBe("off");
     expect(status.missions.map((mission) => mission.id)).toEqual(["m1"]);
+  });
+
+  test("status exposes runtimeWarning when versionWarning is configured", async () => {
+    const warning = "OpenCode 2.7.0 is outside the tested 2.6.x range (tested with 2.6.3); Tower may misbehave.";
+    const { mode } = await harness({ versionWarning: warning });
+
+    const status = await mode.status();
+
+    expect(status.runtimeWarning).toBe(warning);
+  });
+
+  test("status omits runtimeWarning when versionWarning is not configured", async () => {
+    const { mode } = await harness();
+
+    const status = await mode.status();
+
+    expect("runtimeWarning" in status).toBe(false);
   });
 });

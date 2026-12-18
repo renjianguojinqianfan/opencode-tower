@@ -47,6 +47,7 @@ export interface TowerStatus {
   finalReview?: FinalReviewRecord | null;
   roster: Record<string, RosterEntry>;
   recoveredAt?: string;
+  runtimeWarning?: string;
   commsDir: string;
 }
 
@@ -62,6 +63,7 @@ export interface TowerModeOptions {
   git: GitPort;
   isSessionActive(sessionID: string): Promise<boolean>;
   teardown?(): Promise<ModeResult>;
+  versionWarning?: string;
 }
 
 function fail(reason: ModeFailure, message: string): ModeResult {
@@ -240,6 +242,7 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
         }),
         roster: state?.roster ?? {},
         recoveredAt: state?.recoveredAt,
+        ...(options.versionWarning ? { runtimeWarning: options.versionWarning } : {}),
         commsDir: store.paths.comms,
       };
     },

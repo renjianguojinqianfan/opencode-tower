@@ -29,7 +29,7 @@ async function load(options: Record<string, unknown> = {}) {
   const tools = new Map<string, { execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }> }>();
   const commands = new Map<string, { execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void> }>();
   const context = {
-    app: { version: "2.4.2" },
+    app: { version: "2.6.3" },
     location: { directory: dir, project: { canonical: dir, id: "project" } },
     options,
     tool: {

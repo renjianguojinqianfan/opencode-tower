@@ -20,6 +20,7 @@ import { createTowerMode } from "./mode";
 import { ALL_TOWER_TOOLS, allowedTools } from "./roles";
 import { TowerStore } from "./store";
 import { registerTowerTools } from "./tools";
+import { opencodeVersionWarning } from "./version";
 
 export default Plugin.define({
   id: "tower",
@@ -29,7 +30,9 @@ export default Plugin.define({
     const loadedAt = Date.now();
     const store = new TowerStore(canonical);
 
+    const versionWarning = opencodeVersionWarning(ctx.app.version);
     console.log(`[tower] loaded for ${ctx.location.directory} (OpenCode ${ctx.app.version})`);
+    if (versionWarning) console.warn(`[tower] ${versionWarning}`);
 
     async function inspectSession(sessionID: string): Promise<SessionInspection> {
       try {
@@ -118,6 +121,7 @@ export default Plugin.define({
           ? { ok: true, message: result.message }
           : { ok: false, reason: result.reason, message: result.message };
       },
+      ...(versionWarning ? { versionWarning } : {}),
     });
 
     await registerTowerTools(ctx, { mission, store });
