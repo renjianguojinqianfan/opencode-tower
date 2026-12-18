@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, open, readFile, readdir, rename, stat, truncate, unlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, readdir, rename, stat, truncate, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { TowerRole } from "./roles";
 
@@ -172,12 +172,37 @@ export interface TowerStoreOptions {
   now?: () => number;
   lockTimeoutMs?: number;
   staleLockMs?: number;
+  isPidAlive?: (pid: number) => boolean;
+  platform?: NodeJS.Platform;
+  openLockFile?: (path: string, flags: string) => Promise<FileHandle>;
+}
+
+export const MAX_LOCK_OPEN_ATTEMPTS = 4;
+
+export function shouldRetryLockOpen(error: unknown, platform: NodeJS.Platform, attempt: number): boolean {
+  if (platform !== "win32") return false;
+  if (attempt >= MAX_LOCK_OPEN_ATTEMPTS - 1) return false;
+  return isErrno(error, "EPERM") || isErrno(error, "EACCES") || isErrno(error, "EBUSY");
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (isErrno(error, "EPERM")) return true;
+    if (isErrno(error, "ESRCH")) return false;
+    return true;
+  }
 }
 
 export class TowerStore {
   private readonly now: () => number;
   private readonly lockTimeoutMs: number;
   private readonly staleLockMs: number;
+  private readonly isPidAlive: (pid: number) => boolean;
+  private readonly platform: NodeJS.Platform;
+  private readonly openLockFile: (path: string, flags: string) => Promise<FileHandle>;
   private lockDepth = 0;
 
   constructor(
@@ -187,6 +212,9 @@ export class TowerStore {
     this.now = options.now ?? (() => Date.now());
     this.lockTimeoutMs = options.lockTimeoutMs ?? 5_000;
     this.staleLockMs = options.staleLockMs ?? 30_000;
+    this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+    this.platform = options.platform ?? process.platform;
+    this.openLockFile = options.openLockFile ?? ((path, flags) => open(path, flags));
   }
 
   get paths(): TowerPaths {
@@ -426,14 +454,47 @@ export class TowerStore {
     await appendFile(this.paths.log, `${line}\n`, "utf8");
   }
 
+  private lockPollDelay(): number {
+    return 10 + Math.floor(Math.random() * 20);
+  }
+
+  private async readLockHolderPid(): Promise<number | undefined> {
+    try {
+      const parsed = JSON.parse(await readFile(this.paths.lock, "utf8")) as unknown;
+      if (!isPlainObject(parsed)) return undefined;
+      const pid = parsed.pid;
+      return typeof pid === "number" && Number.isInteger(pid) && pid > 0 ? pid : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async acquireLock(): Promise<() => Promise<void>> {
     const started = Date.now();
     for (;;) {
-      try {
-        const handle = await open(this.paths.lock, "wx");
-        await handle.writeFile(JSON.stringify({ pid: process.pid, at: this.now() }));
-        await handle.close();
+      let handle: FileHandle | undefined;
+      let openAttempt = 0;
+      for (;;) {
+        try {
+          handle = await this.openLockFile(this.paths.lock, "wx");
+          break;
+        } catch (error) {
+          if (!shouldRetryLockOpen(error, this.platform, openAttempt)) {
+            if (!isErrno(error, "EEXIST")) throw error;
+            break;
+          }
+          openAttempt += 1;
+          const remaining = this.lockTimeoutMs - (this.now() - started);
+          if (remaining > 0) await sleep(Math.min(this.lockPollDelay(), remaining));
+        }
+      }
 
+      if (handle) {
+        try {
+          await handle.writeFile(JSON.stringify({ pid: process.pid, at: this.now() }));
+        } finally {
+          await handle.close().catch(() => undefined);
+        }
         this.lockDepth += 1;
         let released = false;
         return async () => {
@@ -442,9 +503,17 @@ export class TowerStore {
           this.lockDepth = Math.max(0, this.lockDepth - 1);
           await unlink(this.paths.lock).catch(() => undefined);
         };
-      } catch (error) {
-        if (!isErrno(error, "EEXIST")) throw error;
+      }
 
+      const holder = await this.readLockHolderPid();
+      if (holder !== undefined) {
+        if (holder === process.pid || this.isPidAlive(holder)) {
+          // Live holder: wait for it to release; never reclaim by mtime alone.
+        } else {
+          await unlink(this.paths.lock).catch(() => undefined);
+          continue;
+        }
+      } else {
         try {
           const info = await stat(this.paths.lock);
           if (this.now() - info.mtimeMs > this.staleLockMs) {
@@ -455,12 +524,13 @@ export class TowerStore {
           if (isErrno(statError, "ENOENT")) continue;
           throw statError;
         }
-
-        if (this.now() - started > this.lockTimeoutMs) {
-          throw new Error(`tower-lock-timeout: ${this.paths.lock}`);
-        }
-        await sleep(10 + Math.floor(Math.random() * 20));
       }
+
+      if (this.now() - started > this.lockTimeoutMs) {
+        throw new Error(`tower-lock-timeout: ${this.paths.lock}`);
+      }
+      const remaining = this.lockTimeoutMs - (this.now() - started);
+      await sleep(Math.min(this.lockPollDelay(), Math.max(0, remaining)));
     }
   }
 }

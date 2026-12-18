@@ -1,10 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { TowerStore } from "../src/store";
+import { shouldRetryLockOpen, TowerStore } from "../src/store";
 
 const dirs: string[] = [];
+
+function errnoError(code: string): NodeJS.ErrnoException {
+  const error = new Error(code) as NodeJS.ErrnoException;
+  error.code = code;
+  return error;
+}
 
 async function tempDir(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "tower-store-"));
@@ -233,5 +239,151 @@ describe("TowerStore", () => {
     expect(missionEntries.some((name) => name.startsWith("m1.json.corrupt-"))).toBe(true);
     const reviewEntries = await readdir(store.paths.reviews);
     expect(reviewEntries.some((name) => name.startsWith("m1.json.corrupt-"))).toBe(true);
+  });
+
+  test("reclaims a lock whose pid is dead without waiting for staleLockMs", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir, { isPidAlive: () => false, staleLockMs: 60_000, lockTimeoutMs: 1_000 });
+    await mkdir(store.paths.comms, { recursive: true });
+    await writeFile(store.paths.lock, JSON.stringify({ pid: 999_999, at: Date.now() }), "utf8");
+
+    const started = Date.now();
+    await store.updateState((state) => {
+      state.mode = "on";
+    });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect((await store.readState())?.mode).toBe("on");
+    await expect(stat(store.paths.lock)).rejects.toThrow();
+  });
+
+  test("does not reclaim a lock held by a live pid even when mtime is stale", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir, {
+      isPidAlive: () => true,
+      staleLockMs: 1_000,
+      lockTimeoutMs: 60,
+    });
+    await mkdir(store.paths.comms, { recursive: true });
+    await writeFile(store.paths.lock, JSON.stringify({ pid: 424_242, at: 0 }), "utf8");
+    const old = new Date(Date.now() - 120_000);
+    await utimes(store.paths.lock, old, old);
+
+    await expect(store.appendLog({ type: "blocked" })).rejects.toThrow(/tower-lock-timeout/);
+    expect(JSON.parse(await readFile(store.paths.lock, "utf8"))).toMatchObject({ pid: 424_242 });
+    expect(await readFile(store.paths.log, "utf8").catch(() => "")).toBe("");
+  });
+
+  test("treats the current process pid as a live lock holder", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir, {
+      isPidAlive: () => false,
+      staleLockMs: 1_000,
+      lockTimeoutMs: 60,
+    });
+    await mkdir(store.paths.comms, { recursive: true });
+    await writeFile(store.paths.lock, JSON.stringify({ pid: process.pid, at: 0 }), "utf8");
+    const old = new Date(Date.now() - 120_000);
+    await utimes(store.paths.lock, old, old);
+
+    await expect(store.appendLog({ type: "blocked" })).rejects.toThrow(/tower-lock-timeout/);
+    expect(await stat(store.paths.lock)).toBeTruthy();
+  });
+
+  test("falls back to mtime staleness for an unparseable lock file", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir, { staleLockMs: 1_000, lockTimeoutMs: 60 });
+    await mkdir(store.paths.comms, { recursive: true });
+    await writeFile(store.paths.lock, "not json", "utf8");
+    const old = new Date(Date.now() - 120_000);
+    await utimes(store.paths.lock, old, old);
+
+    await store.appendLog({ type: "reclaimed" });
+    expect(await readFile(store.paths.log, "utf8")).toContain("reclaimed");
+    await expect(stat(store.paths.lock)).rejects.toThrow();
+  });
+
+  test("waits on a fresh unparseable lock file until the timeout", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir, { staleLockMs: 60_000, lockTimeoutMs: 60 });
+    await mkdir(store.paths.comms, { recursive: true });
+    await writeFile(store.paths.lock, "not json", "utf8");
+
+    await expect(store.appendLog({ type: "blocked" })).rejects.toThrow(/tower-lock-timeout/);
+    expect(await readFile(store.paths.lock, "utf8")).toBe("not json");
+  });
+
+  test("retries transient Windows lock-open errors at most four attempts", () => {
+    for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+      expect(shouldRetryLockOpen(errnoError(code), "win32", 0)).toBe(true);
+      expect(shouldRetryLockOpen(errnoError(code), "win32", 2)).toBe(true);
+      expect(shouldRetryLockOpen(errnoError(code), "win32", 3)).toBe(false);
+      expect(shouldRetryLockOpen(errnoError(code), "linux", 0)).toBe(false);
+    }
+    expect(shouldRetryLockOpen(errnoError("EEXIST"), "win32", 0)).toBe(false);
+    expect(shouldRetryLockOpen(errnoError("ENOENT"), "win32", 0)).toBe(false);
+    expect(shouldRetryLockOpen(new Error("plain"), "win32", 0)).toBe(false);
+  });
+
+  test("retries transient Windows lock opens and succeeds on the fourth attempt", async () => {
+    const dir = await tempDir();
+    let calls = 0;
+    const store = new TowerStore(dir, {
+      platform: "win32",
+      lockTimeoutMs: 500,
+      openLockFile: async (path, flags) => {
+        calls += 1;
+        if (calls < 4) throw errnoError("EPERM");
+        return open(path, flags);
+      },
+    });
+
+    await store.appendLog({ type: "retried" });
+    expect(calls).toBe(4);
+    expect(await readFile(store.paths.log, "utf8")).toContain("retried");
+    await expect(stat(store.paths.lock)).rejects.toThrow();
+  });
+
+  test("throws the last error after four failed transient Windows lock opens", async () => {
+    const dir = await tempDir();
+    let calls = 0;
+    const store = new TowerStore(dir, {
+      platform: "win32",
+      lockTimeoutMs: 20,
+      openLockFile: async () => {
+        calls += 1;
+        throw errnoError("EPERM");
+      },
+    });
+
+    let caught: unknown;
+    try {
+      await store.appendLog({ type: "blocked" });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toMatchObject({ code: "EPERM" });
+    expect(calls).toBe(4);
+  });
+
+  test("does not retry transient lock-open errors on non-Windows platforms", async () => {
+    const dir = await tempDir();
+    let calls = 0;
+    const store = new TowerStore(dir, {
+      platform: "linux",
+      lockTimeoutMs: 500,
+      openLockFile: async () => {
+        calls += 1;
+        throw errnoError("EPERM");
+      },
+    });
+
+    let caught: unknown;
+    try {
+      await store.appendLog({ type: "blocked" });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toMatchObject({ code: "EPERM" });
+    expect(calls).toBe(1);
   });
 });
