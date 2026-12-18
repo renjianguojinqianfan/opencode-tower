@@ -136,6 +136,7 @@ class FakeSessions implements SessionPort {
   readonly prompts: Array<{ sessionID: string; text: string }> = [];
   readonly interrupted: string[] = [];
   readonly live = new Map<string, boolean>();
+  promptError: string | null = null;
   private count = 0;
 
   async create(input: {
@@ -151,6 +152,7 @@ class FakeSessions implements SessionPort {
   }
 
   async prompt(input: { sessionID: string; text: string }): Promise<void> {
+    if (this.promptError) throw new Error(this.promptError);
     this.prompts.push(input);
   }
 
@@ -612,10 +614,10 @@ describe("mission service", () => {
   });
 
   test("mission status lists deps and steering reaches the worker", async () => {
-    const { service, store, git, sessions } = await harness();
+    const { service, sessions } = await harness();
     await plan(service);
-    const { spawned } = await completeMission(service, store, git, "t1");
-    await service.requestReview({ missionID: "t1" });
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok) throw new Error(`${spawned.reason}: ${spawned.message}`);
 
     const summary = await service.mission({});
     expect(summary.ok).toBe(true);
@@ -623,9 +625,124 @@ describe("mission service", () => {
     const list = summary.data as Array<{ id: string; deps: string[] }>;
     expect(list.find((mission) => mission.id === "t1")).toBeTruthy();
 
-    const steer = await service.mission({ missionID: "t1", text: "please add a test" });
+    const steer = await service.mission({ missionID: "t1", action: "steer", text: "please add a test" });
     expect(steer.ok).toBe(true);
-    expect(sessions.prompts.at(-1)).toMatchObject({ sessionID: spawned.sessionID, text: "please add a test" });
+    expect(sessions.prompts.at(-1)).toMatchObject({ sessionID: spawned.data!.sessionID, text: "please add a test" });
+  });
+
+  test("mission rejects invalid actions, status text, and incomplete steer inputs", async () => {
+    const { service } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok) throw new Error(`${spawned.reason}: ${spawned.message}`);
+
+    expect(await service.mission({ missionID: "t1", action: "unknown" as never })).toMatchObject({
+      ok: false,
+      reason: "invalid-action",
+    });
+    expect(await service.mission({ missionID: "t1", action: "status", text: "nope" })).toMatchObject({
+      ok: false,
+      reason: "invalid-input",
+    });
+    expect(await service.mission({ missionID: "t1", action: "steer" })).toMatchObject({
+      ok: false,
+      reason: "missing-text",
+    });
+    expect(await service.mission({ missionID: "t1", action: "steer", text: "   " })).toMatchObject({
+      ok: false,
+      reason: "missing-text",
+    });
+    expect(await service.mission({ action: "steer", text: "nudge" })).toMatchObject({
+      ok: false,
+      reason: "missing-mission",
+    });
+    for (const action of ["review", "resume", "pause", "abandon", "retry-review"] as const) {
+      expect(await service.mission({ action })).toMatchObject({
+        ok: false,
+        reason: "missing-mission",
+      });
+    }
+  });
+
+  test("mission steer refuses missions that are not active or blocked", async () => {
+    const { service, store } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok) throw new Error(`${spawned.reason}: ${spawned.message}`);
+
+    for (const status of ["completed", "merged", "abandoned", "paused", "planned"] as const) {
+      await store.transaction(async (tx) => {
+        const mission = (await tx.readMission("t1")) as Mission;
+        await tx.writeMission({ ...mission, status });
+      });
+      expect(await service.mission({ missionID: "t1", action: "steer", text: "nudge" })).toMatchObject({
+        ok: false,
+        reason: "not-steerable",
+      });
+    }
+  });
+
+  test("mission steer returns worker-prompt-failed after marking the worker active", async () => {
+    const { service, store, sessions } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok) throw new Error(`${spawned.reason}: ${spawned.message}`);
+    sessions.promptError = "worker session is dead";
+
+    const result = await service.mission({ missionID: "t1", action: "steer", text: "nudge" });
+
+    expect(result).toMatchObject({ ok: false, reason: "worker-prompt-failed" });
+    expect((await store.readState())?.roster[spawned.data!.sessionID]).toMatchObject({ status: "active" });
+  });
+
+  test("review rejects an invalid verdict and a non-completed mission", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+
+    expect(
+      await service.review({
+        sessionID: request.data.sessionID,
+        missionID: "t1",
+        status: "bogus" as never,
+      }),
+    ).toMatchObject({ ok: false, reason: "invalid-verdict" });
+
+    const mission = (await store.readMission("t1")) as Mission;
+    await store.transaction(async (tx) => {
+      await tx.writeMission({ ...mission, status: "active" });
+    });
+    expect(
+      await service.review({
+        sessionID: request.data.sessionID,
+        missionID: "t1",
+        status: "clean",
+      }),
+    ).toMatchObject({ ok: false, reason: "not-completed" });
+    expect(await store.readReview("t1")).toMatchObject({ status: "pending" });
+  });
+
+  test("review returns worker-prompt-failed but keeps the committed verdict", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    sessions.promptError = "worker session is dead";
+
+    const result = await service.review({
+      sessionID: request.data.sessionID,
+      missionID: "t1",
+      status: "hold",
+      findings: ["missing test"],
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: "worker-prompt-failed" });
+    expect(await store.readReview("t1")).toMatchObject({ status: "hold", merge: "hold" });
+    expect((await store.readMission("t1"))?.status).toBe("active");
+    expect((await store.readState())?.roster[request.data.sessionID]).toMatchObject({ status: "released" });
   });
 
   test("mission resume interrupts and prompts a stopped worker", async () => {

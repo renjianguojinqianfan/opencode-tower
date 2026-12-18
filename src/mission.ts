@@ -1017,10 +1017,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     },
 
     async review(input) {
+      if (input.status !== "clean" && input.status !== "hold" && input.status !== "fix-then-merge") {
+        return fail("invalid-verdict", `Review status must be clean, hold, or fix-then-merge: ${String(input.status)}.`);
+      }
       const state = await readState();
       if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
       const mission = await readMission(input.missionID);
       if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+      if (mission.status !== "completed") return fail("not-completed", `Mission ${mission.id} is ${mission.status}.`);
       const review = await store.readReview(input.missionID);
       if (!review || review.status !== "pending") return fail("no-pending-review", `No pending review for ${mission.id}.`);
       if (mission.reviewRound !== review.round) {
@@ -1066,15 +1070,29 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         { type: "review-completed", missionID: mission.id, status: input.status, round: review.round, tip: review.tip },
       );
 
-      await notifyTower(
-        `Review ${input.status} for ${mission.id} at ${review.tip}. ${input.summary ?? ""}`.trim(),
-      );
+      try {
+        await notifyTower(
+          `Review ${input.status} for ${mission.id} at ${review.tip}. ${input.summary ?? ""}`.trim(),
+        );
+      } catch (error) {
+        return fail(
+          "notify-failed",
+          `Review ${input.status} was recorded for ${mission.id}, but notifying Tower failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
       if (input.status !== "clean" && mission.owner) {
-        await sessions.prompt({
-          sessionID: mission.owner,
-          text: `Reviewer returned ${input.status} for ${mission.id}. Fix the findings, commit, and call TowerComplete again.\nFindings:\n${(input.findings ?? []).join("\n") || "(none)"}`,
-          delivery: "steer",
-        });
+        try {
+          await sessions.prompt({
+            sessionID: mission.owner,
+            text: `Reviewer returned ${input.status} for ${mission.id}. Fix the findings, commit, and call TowerComplete again.\nFindings:\n${(input.findings ?? []).join("\n") || "(none)"}`,
+            delivery: "steer",
+          });
+        } catch (error) {
+          return fail(
+            "worker-prompt-failed",
+            `Review ${input.status} was recorded for ${mission.id}, but the worker could not be prompted: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       }
 
       return { ok: true, message: `Review ${input.status} recorded for ${mission.id}.`, data: { mission: updated, review: completedReview } };
@@ -1616,25 +1634,49 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     },
 
     async mission(input) {
-      if (input.action === "review" && input.missionID) {
-        return this.requestReview({ missionID: input.missionID, model: input.model });
+      const action = input.action;
+      const validActions: ReadonlyArray<NonNullable<typeof action>> = [
+        "status",
+        "review",
+        "steer",
+        "resume",
+        "abandon",
+        "pause",
+        "retry-review",
+      ];
+      if (action !== undefined && !validActions.includes(action)) {
+        return fail("invalid-action", `Unknown mission action: ${String(action)}.`);
       }
-      if (input.action === "resume" && input.missionID) {
-        return this.resume({ missionID: input.missionID });
+      if (action === "status" && typeof input.text === "string" && input.text.trim() !== "") {
+        return fail("invalid-input", 'text is only supported with action "steer".');
       }
-      if (input.action === "pause" && input.missionID) {
-        return this.pause({ missionID: input.missionID });
-      }
-      if (input.action === "abandon" && input.missionID) {
-        return this.abandon({ missionID: input.missionID });
-      }
-      if (input.action === "retry-review" && input.missionID) {
+      if (action === "review" || action === "resume" || action === "pause" || action === "abandon" || action === "retry-review") {
+        if (!input.missionID) return fail("missing-mission", `Mission id is required for action ${action}.`);
+        if (action === "review") return this.requestReview({ missionID: input.missionID, model: input.model });
+        if (action === "resume") return this.resume({ missionID: input.missionID });
+        if (action === "pause") return this.pause({ missionID: input.missionID });
+        if (action === "abandon") return this.abandon({ missionID: input.missionID });
         return this.retryReview({ missionID: input.missionID });
       }
-      if ((input.action === "steer" || input.action === "status" || input.action === undefined) && input.text && input.missionID) {
+      if (action === "steer") {
+        if (!input.missionID) return fail("missing-mission", "Mission id is required for action steer.");
+        if (typeof input.text !== "string" || input.text.trim() === "") {
+          return fail("missing-text", "A non-empty steering text is required.");
+        }
         const mission = await readMission(input.missionID);
         if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+        if (mission.status !== "active" && mission.status !== "blocked") {
+          return fail(
+            "not-steerable",
+            `Mission ${mission.id} is ${mission.status}; only active or blocked missions can be steered.`,
+          );
+        }
         if (!mission.owner) return fail("no-worker", `Mission ${mission.id} has no worker session.`);
+        const state = await readState();
+        const roster = state?.roster[mission.owner];
+        if (!roster || roster.role !== "worker") {
+          return fail("no-worker", `Mission ${mission.id} has no worker roster entry.`);
+        }
         await store.updateState((state) => {
           const entry = state.roster[mission.owner!];
           if (entry) {
@@ -1644,7 +1686,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             delete entry.lifecycleDetail;
           }
         });
-        await sessions.prompt({ sessionID: mission.owner, text: input.text, delivery: "steer" });
+        try {
+          await sessions.prompt({ sessionID: mission.owner, text: input.text, delivery: "steer" });
+        } catch (error) {
+          return fail(
+            "worker-prompt-failed",
+            `Worker session ${mission.owner} for ${mission.id} could not be prompted: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
         return { ok: true, message: `Sent steering message to the worker for ${mission.id}.` };
       }
       if (input.missionID) {
