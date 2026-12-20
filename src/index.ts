@@ -13,6 +13,7 @@ import {
   workerBrief,
   type Mission,
   type SessionInspection,
+  type SessionModel,
   type SessionPort,
   type WorktreePort,
 } from "./mission";
@@ -21,6 +22,30 @@ import { ALL_TOWER_TOOLS, allowedTools } from "./roles";
 import { TowerStore } from "./store";
 import { registerTowerTools } from "./tools";
 import { opencodeVersionWarning } from "./version";
+
+export function parseSessionModelOption(name: string, value: unknown): SessionModel | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    console.warn(`[tower] Ignoring invalid ${name} option: expected an object with non-empty providerID and id.`);
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.providerID !== "string" ||
+    record.providerID.trim() === "" ||
+    typeof record.id !== "string" ||
+    record.id.trim() === "" ||
+    (record.variant !== undefined && typeof record.variant !== "string")
+  ) {
+    console.warn(
+      `[tower] Ignoring invalid ${name} option: providerID and id must be non-empty strings and variant must be a string when present.`,
+    );
+    return undefined;
+  }
+  return record.variant !== undefined
+    ? { providerID: record.providerID, id: record.id, variant: record.variant }
+    : { providerID: record.providerID, id: record.id };
+}
 
 export default Plugin.define({
   id: "tower",
@@ -90,6 +115,9 @@ export default Plugin.define({
       await ctx.session.synthetic({ sessionID: owner, text, resume: true });
     }
 
+    const workerModel = parseSessionModelOption("workerModel", ctx.options.workerModel);
+    const reviewerModel = parseSessionModelOption("reviewerModel", ctx.options.reviewerModel);
+
     const mission = createMissionService({
       store,
       git,
@@ -97,6 +125,8 @@ export default Plugin.define({
       sessions,
       notifyTower,
       agent: "general",
+      ...(workerModel ? { workerModel } : {}),
+      ...(reviewerModel ? { reviewerModel } : {}),
       ticketGraph: ctx.options.ticketGraph === true,
       autoSpawn: ctx.options.autoSpawn === true,
       ...(typeof ctx.options.spawnRequiresDeps === "boolean"

@@ -124,6 +124,7 @@ export interface MissionPlanInput {
 export interface SessionModel {
   providerID: string;
   id: string;
+  variant?: string;
 }
 
 export interface PermissionRule {
@@ -165,6 +166,8 @@ export interface MissionServiceOptions {
   now?: () => Date;
   agent?: string;
   model?: SessionModel;
+  workerModel?: SessionModel;
+  reviewerModel?: SessionModel;
   reviewLimit?: number;
   ticketGraph?: boolean;
   autoSpawn?: boolean;
@@ -895,7 +898,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         sessionID = await sessions.create({
           agent,
-          model: input.model ?? options.model,
+          model: options.workerModel ?? input.model ?? options.model,
           directory,
           title: `Tower ${mission.id}: ${mission.title}`,
           permissions: WORKER_PERMISSIONS,
@@ -1053,7 +1056,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         reviewerSessionID = await sessions.create({
           agent,
-          model: input.model ?? options.model,
+          model: options.reviewerModel ?? input.model ?? options.model,
           directory: reviewDirectory,
           title: `Tower review ${mission.id} r${round}`,
           permissions: REVIEWER_PERMISSIONS,
@@ -1991,7 +1994,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         reviewerSessionID = await sessions.create({
           agent,
-          model: input.model ?? options.model,
+          model: options.reviewerModel ?? input.model ?? options.model,
           directory: store.canonical,
           title: `Tower final review ${input.target}`,
           permissions: FINAL_REVIEWER_PERMISSIONS,

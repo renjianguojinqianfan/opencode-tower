@@ -133,6 +133,24 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
 
 兼容性上，原有 build 模式的 deps 默认只 gate `TowerMerge`；`spawnRequiresDeps: true` 才让 deps gate `TowerSpawn`，ticket-graph 模式默认打开它，并让 deps gate `TowerSpawnFrontier`，因此下游必须等上游 merged 或 abandoned 才能启动。`autoSpawn` 默认 false；merge 后是否自动开启新 frontier 由该选项控制。`workItemPattern` 可作为目录导入的默认 pattern；`reviewerTimeoutMs` 控制 review retry 超时，默认 `300000`ms。
 
+插件 options 还支持按角色指定模型（`variant` 可选）：
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "opencode-tower",
+      "options": {
+        "workerModel": { "providerID": "opencode-go", "id": "deepseek-v4.1-flash", "variant": "high" },
+        "reviewerModel": { "providerID": "opencode-go", "id": "deepseek-v4.1-flash" }
+      }
+    }
+  ]
+}
+```
+
+`workerModel` 用于 worker spawn；`reviewerModel` 同时用于普通 reviewer 与 final reviewer。配置后分别优先于 owner 传入的模型；省略 `workerModel` 时 worker 继承 Tower 当前模型，省略 `reviewerModel` 时 reviewer 继承 Tower 当前模型。对象形状非法、`providerID`/`id` 为空字符串或 `variant` 非字符串时该选项会被忽略并打印 `[tower]` warning；`agent` 仍固定为 `general`。
+
 最终集成审查在所有模式下可用，不依赖 `ticketGraph` 开关：所有 mission 进入 `merged` / `abandoned` 终态后，调用 `TowerFinalize { target: "目标分支" }`。这里的 base 是集成分支；Tower 会要求集成 checkout 干净、在记录的 base 上且 HEAD 与 base tip 一致，target 分支存在且其 tip 是 base tip 的祖先。fresh 只读 reviewer 通过专用 `TowerFinalReview` 工具提交 `clean` / `hold`，`TowerStatus` 持久化并显示 `finalReview`、findings 与关票状态。
 
 `clean` 只会关闭来自 ticket 的已 merge mission（带 `ticketID`/`source`/`ticketSource` 的 mission，例如 ticket-graph/WorkItem 或 importer 来源）；普通 build mission 不会被伪造为 `closed`，在报告 `tickets` 中以 `retained` 列出。Abandoned 票保留为 `retained`，并返回含 merged/abandoned、findings、各 ticket 结果和最终审查结果的报告。默认在 ticket-backed mission 文件写 `ticketStatus:"closed"`；若票来自项目内 markdown 文件，还会按 id 原子写回 `#`/`##` 票 section 的 `Status:` 或 `**Status:**`，保留原标题级别、字段格式和 CRLF/LF。JSON 来源在 V1 只关闭 mission 元数据。需要接本地 ticket 系统时，向 `createMissionService` 注入 `TicketCloseAdapter`，并遵守确定性 `idempotencyKey`。重复 finalize 不重复 reviewer，并容忍上一次关票写入的 ticket 文件改动；`hold` 不关票；adapter 中途失败时保留 clean verdict，重试只补关未关闭的 ticket。完整语义见 [docs/ticket-graph.md](docs/ticket-graph.md)。
@@ -187,7 +205,7 @@ bun run test:tui-smoke
 bun run test:ticket-graph-smoke
 ```
 
-当前单测/集成测试是 **254 pass / 0 fail / 23 files / 1219 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
+当前单测/集成测试是 **261 pass / 0 fail / 23 files / 1274 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
 
 ## 发布（维护者）
 
@@ -207,7 +225,7 @@ npm 侧使用 GitHub Actions Trusted Publishing（OIDC），不需要在仓库�
 - 只有 build 与 survey mission；artifact 未实现。
 - survey mission 只读、要求相对 base 零改动、`TowerMerge` 为 noop 且无需 review；有改动会被 `read-only-survey` 拒绝。
 - build mission 只有 Tower 发起的无冲突 rebase 才记录 review waiver（可链式 A→B→C 豁免重审）；冲突、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不会豁免，仍需重新 review。
-- worker/reviewer 继承 Tower 当前模型；没有按角色选模型或 model pool。
+- worker/reviewer 默认继承 Tower 当前模型；可用插件 options `workerModel`/`reviewerModel` 按角色指定模型（含可选 `variant`），没有 model pool。
 - 没有 inbox / findings 工具；`TowerMission action:"steer"` 通过 `delivery:"steer"` 注入当前 worker/reviewer 的下一步执行。
 - TUI 面板只读；没有 GUI part。
 - 没有全局并发上限。

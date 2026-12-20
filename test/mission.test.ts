@@ -12,6 +12,7 @@ import {
   type Mission,
   type MissionService,
   type PermissionRule,
+  type SessionModel,
   type SessionPort,
   type WorktreePort,
 } from "../src/mission";
@@ -148,7 +149,13 @@ class FakeWorktrees implements WorktreePort {
 }
 
 class FakeSessions implements SessionPort {
-  readonly created: Array<{ id: string; title: string; directory: string; permissions: PermissionRule[] }> = [];
+  readonly created: Array<{
+    id: string;
+    title: string;
+    directory: string;
+    permissions: PermissionRule[];
+    model?: SessionModel;
+  }> = [];
   readonly prompts: Array<{ sessionID: string; text: string }> = [];
   readonly interrupted: string[] = [];
   readonly live = new Map<string, boolean>();
@@ -157,13 +164,20 @@ class FakeSessions implements SessionPort {
 
   async create(input: {
     agent: string;
+    model?: SessionModel;
     directory: string;
     title: string;
     permissions: PermissionRule[];
   }): Promise<string> {
     this.count += 1;
     const id = `ses_${this.count}`;
-    this.created.push({ id, title: input.title, directory: input.directory, permissions: input.permissions });
+    this.created.push({
+      id,
+      title: input.title,
+      directory: input.directory,
+      permissions: input.permissions,
+      ...(input.model ? { model: input.model } : {}),
+    });
     return id;
   }
 
@@ -181,7 +195,13 @@ class FakeSessions implements SessionPort {
   }
 }
 
-async function harness(options?: { reviewLimit?: number; ticketGraph?: boolean }) {
+async function harness(options?: {
+  reviewLimit?: number;
+  ticketGraph?: boolean;
+  model?: SessionModel;
+  workerModel?: SessionModel;
+  reviewerModel?: SessionModel;
+}) {
   const dir = await mkdtemp(join(tmpdir(), "tower-mission-"));
   dirs.push(dir);
   const store = new TowerStore(dir);
@@ -210,6 +230,9 @@ async function harness(options?: { reviewLimit?: number; ticketGraph?: boolean }
     now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, tick++)),
     reviewLimit: options?.reviewLimit,
     ...(options?.ticketGraph ? { ticketGraph: true } : {}),
+    ...(options?.model ? { model: options.model } : {}),
+    ...(options?.workerModel ? { workerModel: options.workerModel } : {}),
+    ...(options?.reviewerModel ? { reviewerModel: options.reviewerModel } : {}),
   });
 
   return {
@@ -304,6 +327,45 @@ async function reviewedMission(
   });
   if (!verdict.ok) throw new Error(`${verdict.reason}: ${verdict.message}`);
   return result;
+}
+
+async function mergedBuild(
+  service: MissionService,
+  store: TowerStore,
+  git: FakeGit,
+  model?: SessionModel,
+) {
+  const planned = await service.plan({
+    missions: [{ id: "m1", title: "mission one", scope: ["src/one.ts"], tasks: ["implement one"] }],
+  });
+  if (!planned.ok) throw new Error(`${planned.reason}: ${planned.message}`);
+  const spawned = await service.spawn({ missionID: "m1", ...(model ? { model } : {}) });
+  if (!spawned.ok || !spawned.data) throw new Error(`${spawned.ok ? "no-data" : spawned.reason}: ${spawned.message}`);
+  const mission = (await store.readMission("m1")) as Mission;
+  git.commits.add(spawned.data.worktree);
+  git.heads.set(spawned.data.worktree, "tip:m1");
+  git.branchTips.set(spawned.data.mission.branch, "tip:m1");
+  const completed = await service.complete({
+    sessionID: spawned.data.sessionID,
+    missionID: "m1",
+    summary: "mission one done",
+    tasksDone: mission.tasks.map((task) => task.id),
+  });
+  if (!completed.ok) throw new Error(`${completed.reason}: ${completed.message}`);
+  const request = await service.requestReview({ missionID: "m1", ...(model ? { model } : {}) });
+  if (!request.ok || !request.data) throw new Error(`${request.ok ? "no-data" : request.reason}: ${request.message}`);
+  const verdict = await service.review({
+    sessionID: request.data.sessionID,
+    missionID: "m1",
+    status: "clean",
+    summary: "clean",
+  });
+  if (!verdict.ok) throw new Error(`${verdict.reason}: ${verdict.message}`);
+  const merged = await service.merge({ missionID: "m1", ...(model ? { model } : {}) });
+  if (!merged.ok) throw new Error(`${merged.reason}: ${merged.message}`);
+  git.branchTips.set("main", "merge-tip");
+  git.branches.add("target");
+  git.branchTips.set("target", "target-tip");
 }
 
 describe("mission service", () => {
@@ -1788,5 +1850,34 @@ describe("mission service", () => {
       state.mode = "off";
     });
     expect(await service.finalize({ target: "main" })).toMatchObject({ ok: false, reason: "mode-off" });
+  });
+
+  test("configured workerModel and reviewerModel override the owner model for spawn, review, and finalize", async () => {
+    const workerModel: SessionModel = { providerID: "provider", id: "worker-model", variant: "high" };
+    const reviewerModel: SessionModel = { providerID: "provider", id: "reviewer-model", variant: "low" };
+    const ownerModel: SessionModel = { providerID: "owner-provider", id: "owner-model" };
+    const { service, store, git, sessions } = await harness({ workerModel, reviewerModel });
+    await mergedBuild(service, store, git, ownerModel);
+
+    const finalReview = await service.finalize({ target: "target", model: ownerModel });
+    expect(finalReview.ok).toBe(true);
+    expect(sessions.created).toHaveLength(3);
+    expect(sessions.created[0]?.model).toEqual(workerModel);
+    expect(sessions.created[1]?.model).toEqual(reviewerModel);
+    expect(sessions.created[2]?.model).toEqual(reviewerModel);
+    expect(sessions.created[2]?.model?.variant).toBe("low");
+  });
+
+  test("owner model is passed to spawn, review, and finalize when role models are unconfigured", async () => {
+    const ownerModel: SessionModel = { providerID: "owner-provider", id: "owner-model" };
+    const { service, store, git, sessions } = await harness();
+    await mergedBuild(service, store, git, ownerModel);
+
+    const finalReview = await service.finalize({ target: "target", model: ownerModel });
+    expect(finalReview.ok).toBe(true);
+    expect(sessions.created).toHaveLength(3);
+    expect(sessions.created[0]?.model).toEqual(ownerModel);
+    expect(sessions.created[1]?.model).toEqual(ownerModel);
+    expect(sessions.created[2]?.model).toEqual(ownerModel);
   });
 });

@@ -26,7 +26,8 @@ async function repository(): Promise<string> {
   execFileSync("git", ["config", "user.email", "tower@example.invalid"], { cwd: dir });
   execFileSync("git", ["config", "user.name", "Tower Test"], { cwd: dir });
   await writeFile(join(dir, "README.md"), "fixture\n");
-  execFileSync("git", ["add", "README.md"], { cwd: dir });
+  await writeFile(join(dir, ".gitignore"), ".tower/\n");
+  execFileSync("git", ["add", "README.md", ".gitignore"], { cwd: dir });
   execFileSync("git", ["commit", "-m", "fixture"], { cwd: dir, stdio: "ignore" });
   return dir;
 }
@@ -37,6 +38,14 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
   const commands = new Map<string, { execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void> }>();
   const contextHooks: Array<(event: ContextEvent) => Promise<void>> = [];
   const syntheticTexts: string[] = [];
+  const createdSessions: Array<{
+    agent: string;
+    model?: unknown;
+    location?: { directory?: string };
+    title: string;
+    permissions?: unknown;
+  }> = [];
+  let sessionCount = 0;
   const context = {
     app: { version },
     location: { directory: dir, project: { canonical: dir, id: "project" } },
@@ -48,6 +57,19 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
     command: { transform: async (apply: (editor: { add: (command: never) => void }) => void) => apply({ add: (command) => commands.set((command as { name: string }).name, command as never) }) },
     session: {
       get: async () => ({ model: undefined }),
+      create: async (input: {
+        agent: string;
+        model?: unknown;
+        location?: { directory?: string };
+        title: string;
+        permissions?: unknown;
+      }) => {
+        createdSessions.push(input);
+        sessionCount += 1;
+        return `ses_created_${sessionCount}`;
+      },
+      prompt: async () => undefined,
+      interrupt: async () => undefined,
       synthetic: async ({ text }: { text: string }) => {
         syntheticTexts.push(text);
       },
@@ -75,6 +97,7 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
     tools,
     commands,
     syntheticTexts,
+    createdSessions,
     context: runContext,
     cleanup: typeof cleanup === "function" ? cleanup : () => undefined,
   };
@@ -201,6 +224,58 @@ test("server plugin does not warn on the tested OpenCode version", async () => {
     const loaded = await load({}, "2.6.3");
     try {
       expect(warns.filter((line) => line.startsWith("[tower]"))).toEqual([]);
+    } finally {
+      await loaded.cleanup();
+    }
+  } finally {
+    console.warn = originalWarn;
+    console.log = originalLog;
+  }
+}, 30000);
+
+test("server plugin passes the reviewerModel option and variant to the final reviewer session", async () => {
+  const reviewerModel = { providerID: "provider", id: "reviewer-model", variant: "high" };
+  const loaded = await load({ reviewerModel });
+  try {
+    const started = await loaded.tools.get("TowerFinalize")!.execute(
+      { target: "main" },
+      { sessionID: "ses_tower" },
+    );
+    expect(started.content).toContain("Started final review");
+    expect(loaded.createdSessions).toHaveLength(1);
+    expect(loaded.createdSessions[0]).toMatchObject({
+      agent: "general",
+      model: reviewerModel,
+      location: { directory: loaded.dir },
+    });
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("server plugin ignores invalid workerModel and reviewerModel options with a warning", async () => {
+  const warns: string[] = [];
+  const originalWarn = console.warn;
+  const originalLog = console.log;
+  console.warn = (...args: unknown[]) => {
+    warns.push(args.map((arg) => String(arg)).join(" "));
+  };
+  console.log = () => undefined;
+  try {
+    const loaded = await load({
+      workerModel: { providerID: "", id: "worker-model" },
+      reviewerModel: { providerID: "provider", id: "reviewer-model", variant: 3 },
+    });
+    try {
+      expect(warns.some((line) => line.startsWith("[tower]") && line.includes("workerModel"))).toBe(true);
+      expect(warns.some((line) => line.startsWith("[tower]") && line.includes("reviewerModel"))).toBe(true);
+      const started = await loaded.tools.get("TowerFinalize")!.execute(
+        { target: "main" },
+        { sessionID: "ses_tower" },
+      );
+      expect(started.content).toContain("Started final review");
+      expect(loaded.createdSessions).toHaveLength(1);
+      expect(loaded.createdSessions[0]?.model).toBeUndefined();
     } finally {
       await loaded.cleanup();
     }
