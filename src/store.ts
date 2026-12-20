@@ -41,6 +41,16 @@ export function sameReviewBinding(left: ReviewBinding, right: ReviewBinding): bo
     left.integrationTip === right.integrationTip;
 }
 
+export interface TowerAutoWakeState {
+  consecutive?: number;
+  pausedAt?: string;
+  lastWakeAt?: string;
+  backoffUntil?: string;
+  backoffKind?: "overload" | "quota";
+  backoffFailures?: number;
+  [key: string]: unknown;
+}
+
 export interface TowerState {
   version: 1;
   base: string | null;
@@ -52,6 +62,7 @@ export interface TowerState {
   recoveredAt?: string;
   ticketGraph?: boolean;
   autoSpawn?: boolean;
+  autoWake?: TowerAutoWakeState;
   finalReview?: FinalReviewRecord;
   [key: string]: unknown;
 }

@@ -1,5 +1,6 @@
 import { isValidBranchName, type GitPort } from "./git";
 import { basename } from "node:path";
+import { classifyWakeFailure, parseRetryAfterMs, wakeBackoffDelayMs } from "./backoff";
 import { TOWER_TOOLS } from "./roles";
 import {
   MISSION_ID_PATTERN,
@@ -7,6 +8,7 @@ import {
   type MissionFile,
   type ReviewBinding,
   type ReviewFile,
+  type TowerAutoWakeState,
   type TowerState,
   type TowerTransaction,
   sameReviewBinding,
@@ -405,6 +407,23 @@ export type MissionAction =
   | "retry-review"
   | "transcript";
 
+export const MAX_AUTO_WAKES = 8;
+export const AUTO_WAKE_COOLDOWN_MS = 300_000;
+export const RECONCILE_ALERT_CAP = 200;
+
+export interface ReconcileGap {
+  key: string;
+  reason: string;
+  missionID?: string;
+  sessionID?: string;
+}
+
+export interface ReconcileData {
+  gaps: ReconcileGap[];
+  woke: boolean;
+  skipped?: string;
+}
+
 export interface MissionService {
   plan(input: { missions: MissionPlanInput[] }): Promise<ServiceResult<{ missions: Mission[] }>>;
   planItems(input: {
@@ -465,6 +484,8 @@ export interface MissionService {
     summary?: string;
     findings?: string[];
   }): Promise<ServiceResult<FinalizeResult>>;
+  reconcile(): Promise<ServiceResult<ReconcileData>>;
+  noteWakeFailure(message: string, retryAfterMs?: number): Promise<void>;
   status(): Promise<ServiceResult>;
 }
 
@@ -542,6 +563,65 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     if (mission.owner) {
       tx.state.roster[mission.owner] = { role: "worker", mission: mission.id, status: "active" };
     }
+  }
+
+  const pendingGaps = new Map<string, string>();
+  const alertedGaps = new Set<string>();
+
+  async function inspectRunningSafely(sessionID: string): Promise<boolean> {
+    if (!sessions.inspect) return true;
+    try {
+      return (await sessions.inspect(sessionID)).running;
+    } catch {
+      // Unknown liveness must never be treated as a gap.
+      return true;
+    }
+  }
+
+  async function noteProgress(): Promise<void> {
+    try {
+      const state = await readState();
+      const autoWake = state?.autoWake;
+      if (!autoWake) return;
+      if (
+        autoWake.consecutive === undefined &&
+        autoWake.pausedAt === undefined &&
+        autoWake.backoffUntil === undefined &&
+        autoWake.backoffKind === undefined &&
+        autoWake.backoffFailures === undefined
+      ) {
+        return;
+      }
+      await store.updateState((current) => {
+        const wake = current.autoWake;
+        if (!wake) return;
+        delete wake.consecutive;
+        delete wake.pausedAt;
+        delete wake.backoffUntil;
+        delete wake.backoffKind;
+        delete wake.backoffFailures;
+      });
+    } catch {
+      // Progress bookkeeping must never fail the operation itself.
+    }
+  }
+
+  function gapFingerprint(gap: ReconcileGap): string {
+    return `${gap.reason}:${gap.missionID ?? ""}:${gap.sessionID ?? ""}`;
+  }
+
+  function autoWakeDigest(gaps: ReconcileGap[]): string {
+    const shown = gaps.slice(0, 4);
+    const more = gaps.length - shown.length;
+    return [
+      `Tower auto-wake: ${gaps.length} gap(s) detected while the owner was idle.`,
+      ...shown.map(
+        (gap) =>
+          `- ${gap.key} (${gap.reason}${gap.missionID ? `, mission ${gap.missionID}` : ""}${gap.sessionID ? `, session ${gap.sessionID}` : ""})`,
+      ),
+      ...(more > 0 ? [`- ... and ${more} more gap(s)`] : []),
+      'Inspect with TowerStatus; recover with TowerMission action "resume", "retry-review", or "steer". This wake does not acknowledge or clear these gaps.',
+    ].join("\n");
   }
 
   async function inspectFinalizeCheckout(
@@ -709,6 +789,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         }
         return fail("store-error", error instanceof Error ? error.message : String(error));
       }
+      await noteProgress();
       return {
         ok: true,
         message: `Applied ${missions.length} work item(s) as missions.`,
@@ -849,6 +930,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         { type: "missions-planned", ids: planned.map((mission) => mission.id) },
       );
 
+      await noteProgress();
       return { ok: true, message: `Planned ${planned.length} mission(s).`, data: { missions: planned } };
     },
 
@@ -948,6 +1030,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         );
       }
 
+      await noteProgress();
       return {
         ok: true,
         message: `Spawned ${mission.id} on ${mission.branch} in ${directory}.`,
@@ -1032,6 +1115,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       );
 
       await notifyTower(`Mission ${mission.id} completed at ${tip}: ${updated.completionReport}`);
+      await noteProgress();
       return { ok: true, message: `Mission ${mission.id} completed at ${tip}.`, data: { mission: updated, tip } };
     },
 
@@ -1190,6 +1274,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         }
       }
 
+      await noteProgress();
       return { ok: true, message: `Review ${input.status} recorded for ${mission.id}.`, data: { mission: updated, review: completedReview } };
     },
 
@@ -1253,6 +1338,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           { type: "mission-merged", missionID: mission.id, branch: mission.branch, mergedTip, noop: true },
         );
         const advance = await advanceAfterMerge(mission.id, input.model);
+        await noteProgress();
         return {
           ok: true,
           message: `Survey ${mission.id} merged as noop without touching ${state.base}; newly ready=${advance.newlyReady.length}, spawned=${advance.spawned.length}.`,
@@ -1458,6 +1544,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         },
       );
       const advance = await advanceAfterMerge(mission.id, input.model);
+      await noteProgress();
       return {
         ok: true,
         message: `Merged ${mission.branch} into ${state.base} with --no-ff (${mergedTip}); newly ready=${advance.newlyReady.length}, spawned=${advance.spawned.length}.`,
@@ -1491,6 +1578,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       const baseTip = await git.branchTip(state.base);
       const missionTip = await git.head(mission.worktree);
       if (await git.isAncestor(baseTip, missionTip)) {
+        await noteProgress();
         return { ok: true, message: `Mission ${mission.id} already contains ${state.base}.`, data: { mission, tip: missionTip } };
       }
       const fromCommit = (await git.branchExists(mission.branch)) ? await git.branchTip(mission.branch) : missionTip;
@@ -1547,6 +1635,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         },
         { type: "mission-rebased", missionID: mission.id, fromCommit, toCommit: newTip, tip: newTip },
       );
+      await noteProgress();
       return {
         ok: true,
         message: `Rebased ${mission.branch} onto ${state.base} at ${newTip}; conflict-free rebase waives the previous clean review.`,
@@ -1690,6 +1779,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         }
       }
 
+      await noteProgress();
       return {
         ok: true,
         message: `Removed ${removed.length} worktree(s); branches and .tower/comms were retained. Tower stays on.`,
@@ -1776,6 +1866,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       );
       if (sessions.interrupt) await sessions.interrupt(mission.owner).catch(() => undefined);
       await notifyTower(`Mission ${mission.id} paused; worker ${mission.owner} was interrupted.`);
+      await noteProgress();
       return { ok: true, message: `Paused ${mission.id}; its worker, branch, and worktree were retained.`, data: { mission: updated } };
     },
 
@@ -1833,6 +1924,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (sessions.interrupt) await sessions.interrupt(sessionID).catch(() => undefined);
       }
       await notifyTower(`Mission ${mission.id} abandoned; branch ${mission.branch} and worktrees were retained.`);
+      await noteProgress();
       return { ok: true, message: `Abandoned ${mission.id}; branch and worktrees were retained.`, data: { mission: updated } };
     },
 
@@ -1883,6 +1975,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       } catch (error) {
         return fail("resume-failed", error instanceof Error ? error.message : String(error));
       }
+      await noteProgress();
       return { ok: true, message: `Resumed worker ${mission.owner} for ${mission.id}.`, data: { mission: updated } };
     },
 
@@ -1974,6 +2067,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             delete entry.deathReason;
           }
         });
+        await noteProgress();
         return { ok: true, message: `Sent steering message to the worker for ${mission.id}.` };
       }
       if (input.missionID) {
@@ -2016,6 +2110,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         } else {
           const closed = await closeFinalTickets(existing);
           if (!closed.ok) return closed;
+          await noteProgress();
           return {
             ok: true,
             message: `Final review ${closed.data.status}; tickets closed=${closed.data.ticketsClosed}.`,
@@ -2027,6 +2122,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (!inspected.ok) return inspected;
       const { targetTip, integrationTip } = inspected.data;
       if (existing && sameReviewBinding(existing, { target: input.target, targetTip, integrationTip })) {
+        await noteProgress();
         return {
           ok: true,
           message: `Final review is already ${existing.status} for ${input.target} at ${integrationTip}.`,
@@ -2077,6 +2173,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       } catch (error) {
         return fail("final-reviewer-prompt-failed", error instanceof Error ? error.message : String(error));
       }
+      await noteProgress();
       return {
         ok: true,
         message: `Started final review of ${input.target}..${integrationTip} in read-only session ${reviewerSessionID}.`,
@@ -2129,6 +2226,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         const closed = await closeFinalTickets(completed);
         if (!closed.ok) return closed;
         await notifyTower(`Final review clean for ${completed.target} at ${completed.integrationTip}; closed ${closed.data.closedTickets.length} ticket(s).`);
+        await noteProgress();
         return {
           ok: true,
           message: `Final review clean; closed ${closed.data.closedTickets.length} local ticket(s).`,
@@ -2136,11 +2234,214 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         };
       }
       await notifyTower(`Final review hold for ${completed.target} at ${completed.integrationTip}: ${completed.summary ?? ""}`.trim());
+      await noteProgress();
       return {
         ok: true,
         message: `Final review hold; local tickets were retained.`,
         data: await finalizeData(completed),
       };
+    },
+
+    async reconcile() {
+      const state = await readState();
+      if (!state || state.mode !== "on") {
+        pendingGaps.clear();
+        alertedGaps.clear();
+        return {
+          ok: true,
+          message: "Tower is off; reconcile skipped.",
+          data: { gaps: [], woke: false, skipped: "mode-off" },
+        };
+      }
+      const owner = state.ownerSessionID;
+      if (owner && (await inspectRunningSafely(owner))) {
+        pendingGaps.clear();
+        return {
+          ok: true,
+          message: `Owner session ${owner} is running; reconcile skipped.`,
+          data: { gaps: [], woke: false, skipped: "owner-running" },
+        };
+      }
+
+      const current = options.now?.() ?? new Date();
+      const nowMs = current.getTime();
+      const timestamp = current.toISOString();
+      const missions = (await store.listMissions()) as Mission[];
+      const running = new Map<string, boolean>();
+      const runningOf = async (sessionID: string): Promise<boolean> => {
+        if (!running.has(sessionID)) running.set(sessionID, await inspectRunningSafely(sessionID));
+        return running.get(sessionID)!;
+      };
+
+      const gaps: ReconcileGap[] = [];
+      for (const mission of missions) {
+        if (mission.status === "active" && mission.owner && state.roster[mission.owner]) {
+          if (!(await runningOf(mission.owner))) {
+            gaps.push({
+              key: `worker-ended:${mission.id}`,
+              reason: "ended-without-complete",
+              missionID: mission.id,
+              sessionID: mission.owner,
+            });
+          }
+        }
+        if (mission.status === "completed") {
+          const review = await store.readReview(mission.id);
+          if (review?.status === "pending" && review.reviewerSessionID && state.roster[review.reviewerSessionID]) {
+            if (!(await runningOf(review.reviewerSessionID))) {
+              gaps.push({
+                key: `reviewer-ended:${mission.id}`,
+                reason: "ended-without-review",
+                missionID: mission.id,
+                sessionID: review.reviewerSessionID,
+              });
+            }
+          }
+        }
+      }
+      for (const [sessionID, entry] of Object.entries(state.roster)) {
+        if (
+          (entry.role === "worker" || entry.role === "reviewer") &&
+          entry.status === "active" &&
+          typeof entry.diedAt === "string" &&
+          entry.diedAt.length > 0
+        ) {
+          gaps.push({
+            key: `died:${sessionID}`,
+            reason: "died",
+            ...(entry.mission ? { missionID: entry.mission } : {}),
+            sessionID,
+          });
+        }
+      }
+
+      const currentKeys = new Set(gaps.map((gap) => gap.key));
+      for (const key of Array.from(pendingGaps.keys())) {
+        if (!currentKeys.has(key)) pendingGaps.delete(key);
+      }
+      for (const key of Array.from(alertedGaps)) {
+        if (!currentKeys.has(key)) alertedGaps.delete(key);
+      }
+
+      const confirmed: ReconcileGap[] = [];
+      for (const gap of gaps) {
+        if (alertedGaps.has(gap.key)) continue;
+        const fingerprint = gapFingerprint(gap);
+        if (pendingGaps.get(gap.key) === fingerprint) {
+          pendingGaps.delete(gap.key);
+          alertedGaps.add(gap.key);
+          while (alertedGaps.size > RECONCILE_ALERT_CAP) {
+            const oldest = alertedGaps.values().next().value;
+            if (oldest === undefined) break;
+            alertedGaps.delete(oldest);
+          }
+          confirmed.push(gap);
+        } else {
+          pendingGaps.set(gap.key, fingerprint);
+        }
+      }
+
+      if (confirmed.length === 0) {
+        return {
+          ok: true,
+          message: gaps.length > 0 ? `${gaps.length} gap(s) pending confirmation.` : "No reconcile gaps.",
+          data: { gaps: [], woke: false },
+        };
+      }
+
+      const backoffUntil = state.autoWake?.backoffUntil;
+      const backoffUntilMs = typeof backoffUntil === "string" ? Date.parse(backoffUntil) : NaN;
+      if (Number.isFinite(backoffUntilMs) && nowMs < backoffUntilMs) {
+        return {
+          ok: true,
+          message: `Auto-wake is in backoff until ${backoffUntil}.`,
+          data: { gaps: confirmed, woke: false, skipped: "backoff" },
+        };
+      }
+
+      const consecutive = state.autoWake?.consecutive ?? 0;
+      let baseConsecutive = consecutive;
+      if (consecutive >= MAX_AUTO_WAKES) {
+        const pausedAtMs =
+          typeof state.autoWake?.pausedAt === "string" ? Date.parse(state.autoWake.pausedAt) : NaN;
+        if (Number.isFinite(pausedAtMs) && nowMs - pausedAtMs >= AUTO_WAKE_COOLDOWN_MS) {
+          baseConsecutive = MAX_AUTO_WAKES - 1;
+        } else if (!Number.isFinite(pausedAtMs)) {
+          await store.updateState(
+            (currentState) => {
+              const prev = currentState.autoWake ?? {};
+              currentState.autoWake = { ...prev, consecutive, pausedAt: timestamp };
+            },
+            { type: "auto-wake-paused", consecutive, gaps: confirmed },
+          );
+          return {
+            ok: true,
+            message: `Auto-wake paused after ${consecutive} wake(s) without progress.`,
+            data: { gaps: confirmed, woke: false, skipped: "paused" },
+          };
+        } else {
+          return {
+            ok: true,
+            message: `Auto-wake paused until ${new Date(pausedAtMs + AUTO_WAKE_COOLDOWN_MS).toISOString()}.`,
+            data: { gaps: confirmed, woke: false, skipped: "paused" },
+          };
+        }
+      }
+
+      try {
+        await notifyTower(autoWakeDigest(confirmed));
+      } catch (error) {
+        for (const gap of confirmed) alertedGaps.delete(gap.key);
+        return fail(
+          "notify-failed",
+          `Auto-wake notification failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+
+      const nextConsecutive = baseConsecutive + 1;
+      await store.updateState(
+        (currentState) => {
+          const next: TowerAutoWakeState = {
+            ...(currentState.autoWake ?? {}),
+            consecutive: nextConsecutive,
+            lastWakeAt: timestamp,
+          };
+          delete next.pausedAt;
+          delete next.backoffUntil;
+          delete next.backoffKind;
+          delete next.backoffFailures;
+          currentState.autoWake = next;
+        },
+        { type: "auto-wake", gaps: confirmed, consecutive: nextConsecutive },
+      );
+      return {
+        ok: true,
+        message: `Auto-wake notified the owner about ${confirmed.length} gap(s).`,
+        data: { gaps: confirmed, woke: true },
+      };
+    },
+
+    async noteWakeFailure(message: string, retryAfterMs?: number) {
+      const kind = classifyWakeFailure(message);
+      if (!kind) return;
+      const state = await readState();
+      if (!state || state.mode !== "on") return;
+      const current = options.now?.() ?? new Date();
+      const failures = (state.autoWake?.backoffFailures ?? 0) + 1;
+      const parsedRetryAfter = retryAfterMs ?? parseRetryAfterMs(message);
+      const delayMs = wakeBackoffDelayMs(kind, failures, parsedRetryAfter);
+      const backoffUntil = new Date(current.getTime() + delayMs).toISOString();
+      await store.updateState(
+        (currentState) => {
+          currentState.autoWake = {
+            ...(currentState.autoWake ?? {}),
+            backoffKind: kind,
+            backoffFailures: failures,
+            backoffUntil,
+          };
+        },
+        { type: "auto-wake-backoff", kind, failures, delayMs, backoffUntil },
+      );
     },
 
     async status() {

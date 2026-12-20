@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isValidBranchName, type GitPort } from "../src/git";
 import {
+  AUTO_WAKE_COOLDOWN_MS,
   createMissionService,
   FINAL_REVIEWER_PERMISSIONS,
+  MAX_AUTO_WAKES,
   REVIEWER_PERMISSIONS,
   WORKER_PERMISSIONS,
   workerBrief,
@@ -210,6 +212,7 @@ async function harness(options?: {
   model?: SessionModel;
   workerModel?: SessionModel;
   reviewerModel?: SessionModel;
+  now?: () => Date;
 }) {
   const dir = await mkdtemp(join(tmpdir(), "tower-mission-"));
   dirs.push(dir);
@@ -236,7 +239,7 @@ async function harness(options?: {
       if (notifyError) throw new Error(notifyError);
       notifications.push(text);
     },
-    now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, tick++)),
+    now: options?.now ?? (() => new Date(Date.UTC(2026, 0, 1, 0, 0, tick++))),
     reviewLimit: options?.reviewLimit,
     ...(options?.ticketGraph ? { ticketGraph: true } : {}),
     ...(options?.model ? { model: options.model } : {}),
@@ -996,6 +999,271 @@ describe("mission service", () => {
     ).toMatchObject({ ok: true });
     expect((await store.readState())?.roster[worker2]).toMatchObject({ role: "worker", mission: "t2", status: "active" });
     expect((await store.readState())?.roster[worker2]?.diedAt).toBeUndefined();
+  });
+
+  test("reconcile confirms a worker gap on the second tick and records autoWake", async () => {
+    const { service, store, sessions, notifications } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error("spawn failed");
+    sessions.live.set("ses_tower", false);
+    sessions.live.set(spawned.data.sessionID, false);
+
+    const first = await service.reconcile();
+    expect(first).toMatchObject({ ok: true, data: { gaps: [], woke: false } });
+    expect(notifications).toHaveLength(0);
+
+    const second = await service.reconcile();
+    expect(second).toMatchObject({ ok: true, data: { woke: true } });
+    if (!second.ok || !second.data) throw new Error("reconcile failed");
+    expect(second.data.gaps.map((gap) => gap.key)).toEqual(["worker-ended:t1"]);
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0]).toContain("worker-ended:t1");
+    expect(notifications[0]).toContain("ended-without-complete");
+    expect(notifications[0]).toContain("TowerStatus");
+    expect(notifications[0]).toContain("TowerMission");
+    const state = await store.readState();
+    expect(state?.autoWake?.consecutive).toBe(1);
+    expect(state?.autoWake?.lastWakeAt).toBeTruthy();
+    const log = await readFile(store.paths.log, "utf8");
+    expect(log).toContain('"type":"auto-wake"');
+  });
+
+  test("reconcile skips while the owner is running or Tower is off", async () => {
+    const { service, store, sessions, notifications } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error("spawn failed");
+    sessions.live.set("ses_tower", true);
+    sessions.live.set(spawned.data.sessionID, false);
+
+    for (let index = 0; index < 3; index += 1) {
+      expect(await service.reconcile()).toMatchObject({ ok: true, data: { woke: false } });
+    }
+    expect(notifications).toHaveLength(0);
+
+    await store.updateState((state) => {
+      state.mode = "off";
+    });
+    expect(await service.reconcile()).toMatchObject({
+      ok: true,
+      data: { gaps: [], woke: false, skipped: "mode-off" },
+    });
+  });
+
+  test("reconcile re-alerts after a gap disappears and returns", async () => {
+    const { service, sessions, notifications } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error("spawn failed");
+    const worker = spawned.data.sessionID;
+    sessions.live.set("ses_tower", false);
+    sessions.live.set(worker, false);
+
+    await service.reconcile();
+    await service.reconcile();
+    expect(notifications).toHaveLength(1);
+
+    sessions.live.set(worker, true);
+    await service.reconcile();
+    sessions.live.set(worker, false);
+    await service.reconcile();
+    expect(notifications).toHaveLength(1);
+    await service.reconcile();
+    expect(notifications).toHaveLength(2);
+  });
+
+  test("reconcile pauses after 8 wakes without progress and retries after the cooldown", async () => {
+    let current = Date.parse("2026-01-01T00:00:00.000Z");
+    const { service, store, sessions, notifications } = await harness({ now: () => new Date(current) });
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error("spawn failed");
+    const worker = spawned.data.sessionID;
+    sessions.live.set("ses_tower", false);
+    sessions.live.set(worker, false);
+
+    const wakeOnce = async () => {
+      sessions.live.set(worker, false);
+      const pending = await service.reconcile();
+      expect(pending.ok && pending.data?.woke).toBe(false);
+      const confirmed = await service.reconcile();
+      expect(confirmed.ok && confirmed.data?.woke).toBe(true);
+      sessions.live.set(worker, true);
+      await service.reconcile();
+    };
+    for (let index = 1; index <= MAX_AUTO_WAKES; index += 1) {
+      await wakeOnce();
+      expect((await store.readState())?.autoWake?.consecutive).toBe(index);
+    }
+    expect(notifications).toHaveLength(MAX_AUTO_WAKES);
+
+    sessions.live.set(worker, false);
+    await service.reconcile();
+    const paused = await service.reconcile();
+    expect(paused).toMatchObject({ ok: true, data: { woke: false, skipped: "paused" } });
+    expect(notifications).toHaveLength(MAX_AUTO_WAKES);
+    let state = await store.readState();
+    expect(state?.autoWake?.consecutive).toBe(MAX_AUTO_WAKES);
+    expect(state?.autoWake?.pausedAt).toBe(new Date(current).toISOString());
+
+    current += AUTO_WAKE_COOLDOWN_MS;
+    sessions.live.set(worker, true);
+    await service.reconcile();
+    sessions.live.set(worker, false);
+    await service.reconcile();
+    const retried = await service.reconcile();
+    expect(retried).toMatchObject({ ok: true, data: { woke: true } });
+    expect(notifications).toHaveLength(MAX_AUTO_WAKES + 1);
+    state = await store.readState();
+    expect(state?.autoWake?.consecutive).toBe(MAX_AUTO_WAKES);
+    expect(state?.autoWake?.pausedAt).toBeUndefined();
+  });
+
+  test("progress operations clear autoWake counters and backoff", async () => {
+    const { service, store, sessions } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error("spawn failed");
+    sessions.live.set("ses_tower", false);
+    sessions.live.set(spawned.data.sessionID, false);
+    await service.reconcile();
+    await service.reconcile();
+    await service.noteWakeFailure("provider overloaded");
+
+    let state = await store.readState();
+    expect(state?.autoWake?.consecutive).toBe(1);
+    expect(state?.autoWake?.backoffUntil).toBeTruthy();
+    expect(state?.autoWake?.backoffFailures).toBe(1);
+
+    const planned = await service.plan({
+      missions: [{ id: "t5", title: "beta five", scope: ["src/beta5.ts"], tasks: ["implement"] }],
+    });
+    expect(planned.ok).toBe(true);
+    state = await store.readState();
+    expect(state?.autoWake?.consecutive).toBeUndefined();
+    expect(state?.autoWake?.pausedAt).toBeUndefined();
+    expect(state?.autoWake?.backoffUntil).toBeUndefined();
+    expect(state?.autoWake?.backoffKind).toBeUndefined();
+    expect(state?.autoWake?.backoffFailures).toBeUndefined();
+    expect(state?.autoWake?.lastWakeAt).toBeTruthy();
+  });
+
+  test("reconcile skips waking until backoffUntil passes", async () => {
+    let current = Date.parse("2026-01-01T00:00:00.000Z");
+    const { service, store, sessions, notifications } = await harness({ now: () => new Date(current) });
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error("spawn failed");
+    const worker = spawned.data.sessionID;
+    sessions.live.set("ses_tower", false);
+    sessions.live.set(worker, false);
+    await store.updateState((state) => {
+      state.autoWake = {
+        backoffUntil: new Date(current + 60_000).toISOString(),
+        backoffKind: "overload",
+        backoffFailures: 1,
+      };
+    });
+
+    await service.reconcile();
+    const skipped = await service.reconcile();
+    expect(skipped).toMatchObject({ ok: true, data: { woke: false, skipped: "backoff" } });
+    expect(notifications).toHaveLength(0);
+
+    current += 60_000;
+    sessions.live.set(worker, true);
+    await service.reconcile();
+    sessions.live.set(worker, false);
+    await service.reconcile();
+    expect(await service.reconcile()).toMatchObject({ ok: true, data: { woke: true } });
+    expect(notifications).toHaveLength(1);
+    const state = await store.readState();
+    expect(state?.autoWake?.consecutive).toBe(1);
+    expect(state?.autoWake?.backoffUntil).toBeUndefined();
+  });
+
+  test("noteWakeFailure applies overload and quota backoff and ignores unrelated messages", async () => {
+    let current = Date.parse("2026-01-01T00:00:00.000Z");
+    const { service, store } = await harness({ now: () => new Date(current) });
+
+    await service.noteWakeFailure("something unrelated");
+    expect((await store.readState())?.autoWake).toBeUndefined();
+
+    await service.noteWakeFailure("provider overloaded (429)");
+    let state = await store.readState();
+    expect(state?.autoWake).toMatchObject({
+      backoffKind: "overload",
+      backoffFailures: 1,
+      backoffUntil: new Date(current + 60_000).toISOString(),
+    });
+
+    current += 10_000;
+    await service.noteWakeFailure("rate limit retry-after: 200");
+    state = await store.readState();
+    expect(state?.autoWake).toMatchObject({
+      backoffKind: "overload",
+      backoffFailures: 2,
+      backoffUntil: new Date(current + 205_000).toISOString(),
+    });
+
+    current += 10_000;
+    await service.noteWakeFailure("insufficient_quota", 120_000);
+    state = await store.readState();
+    expect(state?.autoWake).toMatchObject({
+      backoffKind: "quota",
+      backoffFailures: 3,
+      backoffUntil: new Date(current + 3_600_000).toISOString(),
+    });
+    const log = await readFile(store.paths.log, "utf8");
+    expect(log).toContain('"type":"auto-wake-backoff"');
+  });
+
+  test("reconcile reports notify-failed without incrementing autoWake", async () => {
+    const { service, store, sessions, notifications, failNotify } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error("spawn failed");
+    sessions.live.set("ses_tower", false);
+    sessions.live.set(spawned.data.sessionID, false);
+    failNotify("synthetic failed");
+
+    await service.reconcile();
+    const failed = await service.reconcile();
+    if (failed.ok) throw new Error("expected notify-failed");
+    expect(failed.reason).toBe("notify-failed");
+    expect(failed.message).toContain("synthetic failed");
+    expect((await store.readState())?.autoWake?.consecutive).toBeUndefined();
+    expect(notifications).toHaveLength(0);
+  });
+
+  test("reconcile detects reviewer-ended and died roster gaps", async () => {
+    const { service, store, git, sessions, notifications } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    sessions.live.set("ses_tower", false);
+    sessions.live.set(request.data.sessionID, false);
+
+    await service.reconcile();
+    const reviewer = await service.reconcile();
+    expect(reviewer.ok && reviewer.data?.woke).toBe(true);
+    expect(notifications.at(-1)).toContain("reviewer-ended:t1");
+    expect(notifications.at(-1)).toContain("ended-without-review");
+
+    await store.updateState((state) => {
+      state.roster["ses_dead"] = {
+        role: "worker",
+        mission: "m-dead",
+        status: "active",
+        diedAt: "2026-01-01T00:00:00.000Z",
+      };
+    });
+    await service.reconcile();
+    const died = await service.reconcile();
+    expect(died.ok && died.data?.woke).toBe(true);
+    expect(notifications.at(-1)).toContain("died:ses_dead");
   });
 
   test("mission transcript returns worker lines and reports missing, unavailable, and failed reads", async () => {

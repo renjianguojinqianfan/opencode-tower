@@ -15,7 +15,9 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 - `TowerMerge` 对 build mission 按顺序检查：mission 状态、tasks/blockers、worker 是否仍在跑、依赖、branch 归属、base 是否落后、review（必须 clean 且 merge 已批准、tip 匹配）、scope，以及主 checkout 中会被覆盖的未提交改动；合并前拒绝进行中的 merge（`repo-busy`），按评估时固定的 completion tip 执行 `git merge --no-ff`：非冲突失败返回 `merge-failed` 且不标 blocked/handoff，冲突 abort 后校验 HEAD/merge 状态/dirty 文件（校验失败返回 `recovery-required`），合并后校验失败或分支前进返回 `recovery-required`/`tip-moved` 而不误标 `merged`。survey mission 不需要 review，不调用 `git merge`、不检查 stale-base/out-of-scope/base-dirty，校验零改动后直接标 `merged`（日志 `noop: true`）。
 - `TowerRebase` 处理 build mission 的 stale base；冲突时 abort，把 mission 标为 `blocked`，交还 worker 解决；survey mission 拒绝（`not-rebasable`）。无冲突 rebase 记录 `rebaseWaivers` 链（旧 tip → 新 tip）、更新 `completionTip` 并保留旧 clean review；`TowerMerge` 沿 waiver 链豁免重审（日志 `review_waived:"yes"`），但 worker 在 rebase 后新提交、手工改 branch tip 或冲突解决后仍需重审（`tip-moved`）。
 - `/tower teardown`（对应 `TowerTeardown`）删除可移除的 worktree；branch 和 `.tower/comms` 保留。
-- `TowerMission action:"resume"` 可在 worker 卡住或 server 重启后恢复原 session，不重复派发。
+- `TowerMission action:"resume"` 可在 worker 卡住或 server 重启后恢复原 session，不重复派发；`action:"transcript"` 返回 worker 会话的截断 transcript（最多 40 行、每行 500 字符、总长 12000 字符）。
+- 会话 `failed` / `interrupted` 会在 roster 上记录 `diedAt` / `deathStatus` / `deathReason`（原因截断到 500 字符）；`/tower status` 对仍 active 的死亡 worker/reviewer 输出 `death warning:` 行。重新 spawn/resume/steer 会清除死亡标记。
+- canonical location 上的插件实例默认每 60s 运行一次只读 reconcile 巡检：当 owner 空闲且发现 worker 未 complete 就结束、reviewer 未 review 就结束或 roster 中仍有 `diedAt` 的 active 条目时，两 tick 确认后自动唤醒 owner（`TowerMission resume/retry-review/steer` 恢复，不代 ack）。连续 8 次无进展自动暂停 5 分钟；provider overload/quota 失败按指数退避（60s→15min / 15min→2h，支持 retry-after）。
 
 所有操作都在本地完成：不 push 远程，不依赖托管服务。
 
@@ -131,7 +133,7 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
 
 先用 `TowerPlanItems { items }` 做全量校验和纯预览（不写状态，也不枚举 mission 或检查 git branch），再用 `{ items, apply: true }` 原子落成 mission，随后调用 `TowerSpawnFrontier`。缺 scope、未知依赖、重复 ID 或环都会整体拒绝；Tower 不推断 scope。可选本地 JSON/markdown importer 支持目录加 `pattern` 导入、跨文件 deps 和逐项来源映射；`to-tickets` 的 `#`/`##`、`**Blocked by:**`、`**Status:**` 与 `- [ ]` 格式可直接读取，但票文件没有 scope，必须在 `TowerPlanItems` 输入中显式传 `scopeMap`。它不依赖 skill 或 tracker 配置，配置与格式见 [docs/work-item-importer.md](docs/work-item-importer.md)。
 
-兼容性上，原有 build 模式的 deps 默认只 gate `TowerMerge`；`spawnRequiresDeps: true` 才让 deps gate `TowerSpawn`，ticket-graph 模式默认打开它，并让 deps gate `TowerSpawnFrontier`，因此下游必须等上游 merged 或 abandoned 才能启动。`autoSpawn` 默认 false；merge 后是否自动开启新 frontier 由该选项控制。`workItemPattern` 可作为目录导入的默认 pattern；`reviewerTimeoutMs` 控制 review retry 超时，默认 `300000`ms。
+兼容性上，原有 build 模式的 deps 默认只 gate `TowerMerge`；`spawnRequiresDeps: true` 才让 deps gate `TowerSpawn`，ticket-graph 模式默认打开它，并让 deps gate `TowerSpawnFrontier`，因此下游必须等上游 merged 或 abandoned 才能启动。`autoSpawn` 默认 false；merge 后是否自动开启新 frontier 由该选项控制。`workItemPattern` 可作为目录导入的默认 pattern；`reviewerTimeoutMs` 控制 review retry 超时，默认 `300000`ms。`reconcile` 默认 true（设为 false 关闭自动唤醒巡检）；`reconcileIntervalMs` 默认 `60000`，最小按 `1000`ms 保护。
 
 插件 options 还支持按角色指定模型（`variant` 可选）：
 
@@ -161,7 +163,7 @@ worker 卡住时：
 TowerMission { missionID: "t1", action: "resume" }
 ```
 
-`resume` 接受 `active` / `blocked` / `paused` mission，worker 仍在运行时会被拒绝。
+`resume` 接受 `active` / `blocked` / `paused` mission，worker 仍在运行时会被拒绝。worker 会话失败或中断后，可以用 `TowerMission { missionID: "t1", action: "transcript" }` 查看截断后的 transcript，再决定 `resume` 或 `steer`；`/tower status` 的 `death warning:` 行会提示仍处于 active 且有死亡记录的 worker/reviewer。
 
 ## TUI 面板
 
@@ -205,7 +207,7 @@ bun run test:tui-smoke
 bun run test:ticket-graph-smoke
 ```
 
-当前单测/集成测试是 **261 pass / 0 fail / 23 files / 1274 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
+当前单测/集成测试是 **287 pass / 0 fail / 25 files / 1461 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
 
 ## 发布（维护者）
 
@@ -229,7 +231,8 @@ npm 侧使用 GitHub Actions Trusted Publishing（OIDC），不需要在仓库�
 - 没有 inbox / findings 工具；`TowerMission action:"steer"` 通过 `delivery:"steer"` 注入当前 worker/reviewer 的下一步执行。
 - TUI 面板只读；没有 GUI part。
 - 没有全局并发上限。
-- 重启后不自动恢复，需要显式 `resume`。
+- 重启后不会自动恢复 worker，需要显式 `resume`；reconcile 巡检只会在 owner 空闲时两 tick 确认 gap 后唤醒 owner，不直接恢复 worker。
+- 自动唤醒失败退避只按消息文本分类 provider overload/quota（含 `retry-after` / `retryAfterMs`）；`session.execution.succeeded` 暂不自动清除 backoff，下一次成功唤醒或状态推进操作会清除。
 - `/tower <base>` 不会自动创建 base branch。
 - legacy `TowerPlan` 的 title 仍要求 ASCII；`WorkItem` / `TowerPlanItems` 支持非 ASCII 标题，分支名为 ASCII-safe slug（含确定性短后缀，上限 40 字符）。
 

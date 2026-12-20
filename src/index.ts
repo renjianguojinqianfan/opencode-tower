@@ -1,4 +1,5 @@
 import { Plugin } from "@opencode/plugin";
+import { resolve } from "node:path";
 import { runTowerCommand } from "./command";
 import { createGitPort } from "./git";
 import { isForbiddenWorkerGitCommand, isConflictResolutionCommand, manualGitRefusal } from "./guards";
@@ -161,6 +162,29 @@ export default Plugin.define({
 
     await registerTowerTools(ctx, { mission, store });
 
+    const sameDirectory = (left: string, right: string): boolean => {
+      const a = resolve(left);
+      const b = resolve(right);
+      return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+    };
+    const reconcileEnabled = ctx.options.reconcile !== false;
+    const configuredInterval =
+      typeof ctx.options.reconcileIntervalMs === "number" && Number.isFinite(ctx.options.reconcileIntervalMs)
+        ? ctx.options.reconcileIntervalMs
+        : 60_000;
+    const reconcileIntervalMs = Math.max(1_000, configuredInterval);
+    let reconcileTimer: ReturnType<typeof setInterval> | undefined;
+    if (reconcileEnabled && sameDirectory(ctx.location.directory, canonical)) {
+      reconcileTimer = setInterval(() => {
+        void mission.reconcile().catch((error: unknown) => {
+          console.warn(
+            `[tower] reconcile scan failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
+      }, reconcileIntervalMs);
+      reconcileTimer.unref?.();
+    }
+
     async function recordLifecycle(
       sessionID: string,
       state: "idle" | "failed" | "interrupted",
@@ -186,6 +210,12 @@ export default Plugin.define({
             await recordLifecycle(event.data.sessionID, "idle");
           } else if (event.type === "session.execution.failed") {
             await recordLifecycle(event.data.sessionID, "failed", event.data.error.message);
+            const state = await store.readState().catch(() => undefined);
+            if (state?.ownerSessionID === event.data.sessionID && state.autoWake?.lastWakeAt) {
+              await mission
+                .noteWakeFailure(event.data.error.message, event.data.error.retryAfterMs)
+                .catch(() => undefined);
+            }
           } else if (event.type === "session.execution.interrupted") {
             await recordLifecycle(event.data.sessionID, "interrupted", event.data.reason);
           }
@@ -296,6 +326,10 @@ export default Plugin.define({
     });
     return () => {
       listening = false;
+      if (reconcileTimer !== undefined) {
+        clearInterval(reconcileTimer);
+        reconcileTimer = undefined;
+      }
     };
   },
 });

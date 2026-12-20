@@ -96,3 +96,19 @@ _避免_：session list
 作为协议事实源的 `.tower/comms` 文件。
 _避免_：storage
 
+**死亡诊断（Death diagnostics）**：
+会话 `failed` / `interrupted` 时写在 roster 上的 `diedAt` / `deathStatus` / `deathReason`；重新激活时清除。
+_避免_：crash log
+
+**Reconcile 巡检**：
+canonical location 插件实例按间隔扫描 mission/review/roster，找出 worker/reviewer 已结束但未完成或已死亡的 gap；两 tick 确认后才唤醒 owner。
+_避免_：watchdog、health check
+
+**Auto-wake**：
+reconcile 确认 gap 后通过 synthetic 消息唤醒空闲 owner；不代替 ack，也不直接恢复 worker。
+_避免_：auto-resume
+
+**Wake backoff**：
+owner 自动唤醒后的执行因 provider overload 或 quota 失败时，按指数退避推迟下一次自动唤醒。
+_避免_：retry delay
+
