@@ -900,6 +900,95 @@ describe("mission service", () => {
     expect(sessions.prompts.at(-1)).toMatchObject({ sessionID: spawned.data!.sessionID, text: "please add a test" });
   });
 
+  test("lifecycle records death diagnostics for failed and interrupted sessions and truncates reason", async () => {
+    const { service, store } = await harness();
+    await plan(service);
+    const first = await service.spawn({ missionID: "t1" });
+    const second = await service.spawn({ missionID: "t2" });
+    const third = await service.spawn({ missionID: "t3" });
+    if (!first.ok || !second.ok || !third.ok || !first.data || !second.data || !third.data) throw new Error("spawn failed");
+    const long = "x".repeat(600);
+
+    expect(await service.lifecycle({ sessionID: first.data.sessionID, state: "failed", detail: long })).toMatchObject({ ok: true });
+    expect(await service.lifecycle({ sessionID: second.data.sessionID, state: "interrupted", detail: "shutdown" })).toMatchObject({ ok: true });
+    expect(await service.lifecycle({ sessionID: third.data.sessionID, state: "idle" })).toMatchObject({ ok: true });
+
+    const roster = (await store.readState())?.roster;
+    expect(roster?.[first.data.sessionID]).toMatchObject({
+      status: "released",
+      lifecycle: "execution-failed",
+      lifecycleDetail: long,
+      deathStatus: "failed",
+    });
+    expect(roster?.[first.data.sessionID]?.diedAt).toBeTruthy();
+    expect(roster?.[first.data.sessionID]?.deathReason).toHaveLength(500);
+    expect(roster?.[second.data.sessionID]).toMatchObject({
+      status: "released",
+      lifecycle: "execution-interrupted",
+      deathStatus: "interrupted",
+      deathReason: "shutdown",
+    });
+    expect(roster?.[second.data.sessionID]?.diedAt).toBeTruthy();
+    expect(roster?.[third.data.sessionID]).toMatchObject({ status: "released", lifecycle: "idle-without-complete" });
+    expect(roster?.[third.data.sessionID]?.diedAt).toBeUndefined();
+    expect(roster?.[third.data.sessionID]?.deathStatus).toBeUndefined();
+  });
+
+  test("resume, steer, and reactivation clear death diagnostics from the worker roster", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const workerID = spawned.data.sessionID;
+
+    await service.lifecycle({ sessionID: workerID, state: "failed", detail: "boom" });
+    expect((await store.readState())?.roster[workerID]?.diedAt).toBeTruthy();
+
+    sessions.live.set(workerID, false);
+    expect(await service.mission({ missionID: "t1", action: "resume" })).toMatchObject({ ok: true });
+    let entry = (await store.readState())?.roster[workerID];
+    expect(entry?.status).toBe("active");
+    expect(entry?.diedAt).toBeUndefined();
+    expect(entry?.deathStatus).toBeUndefined();
+    expect(entry?.deathReason).toBeUndefined();
+    expect(entry?.lifecycle).toBeUndefined();
+
+    await store.updateState((state) => {
+      const roster = state.roster[workerID]!;
+      roster.status = "released";
+      roster.diedAt = "2026-01-01T00:00:00.000Z";
+      roster.deathStatus = "failed";
+      roster.deathReason = "boom";
+    });
+    expect(await service.mission({ missionID: "t1", action: "steer", text: "continue" })).toMatchObject({ ok: true });
+    entry = (await store.readState())?.roster[workerID];
+    expect(entry?.status).toBe("active");
+    expect(entry?.diedAt).toBeUndefined();
+    expect(entry?.deathStatus).toBeUndefined();
+    expect(entry?.deathReason).toBeUndefined();
+
+    await completeMission(service, store, git, "t2");
+    const request = await service.requestReview({ missionID: "t2" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const worker2 = ((await store.readMission("t2")) as Mission | undefined)?.owner;
+    if (!worker2) throw new Error("missing worker");
+    await store.updateState((state) => {
+      state.roster[worker2] = {
+        role: "worker",
+        mission: "t2",
+        status: "released",
+        diedAt: "2026-01-01T00:00:00.000Z",
+        deathStatus: "failed",
+        deathReason: "boom",
+      };
+    });
+    expect(
+      await service.review({ sessionID: request.data.sessionID, missionID: "t2", status: "hold", findings: ["fix"] }),
+    ).toMatchObject({ ok: true });
+    expect((await store.readState())?.roster[worker2]).toMatchObject({ role: "worker", mission: "t2", status: "active" });
+    expect((await store.readState())?.roster[worker2]?.diedAt).toBeUndefined();
+  });
+
   test("mission rejects invalid actions, status text, and incomplete steer inputs", async () => {
     const { service } = await harness();
     await plan(service);

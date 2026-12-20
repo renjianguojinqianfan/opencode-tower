@@ -726,7 +726,8 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           : input.state === "failed"
             ? "execution-failed"
             : "execution-interrupted";
-      if (entry.status === "released" && entry.lifecycle === lifecycle) {
+      const expectsDeath = input.state === "failed" || input.state === "interrupted";
+      if (entry.status === "released" && entry.lifecycle === lifecycle && (!expectsDeath || entry.diedAt)) {
         return { ok: true, message: `Lifecycle state ${lifecycle} was already recorded.` };
       }
       await store.updateState(
@@ -737,6 +738,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           roster.lifecycle = lifecycle;
           if (input.detail) roster.lifecycleDetail = input.detail;
           roster.lifecycleAt = now();
+          if (input.state === "failed" || input.state === "interrupted") {
+            roster.diedAt = now();
+            roster.deathStatus = input.state;
+            if (input.detail !== undefined) roster.deathReason = input.detail.slice(0, 500);
+          }
         },
         { type: "session-lifecycle", sessionID: input.sessionID, missionID: mission.id, lifecycle, detail: input.detail },
       );
@@ -1856,6 +1862,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             delete roster.lifecycle;
             delete roster.lifecycleAt;
             delete roster.lifecycleDetail;
+            delete roster.diedAt;
+            delete roster.deathStatus;
+            delete roster.deathReason;
           }
         },
         { type: "mission-resumed", missionID: mission.id, sessionID: mission.owner, previousStatus: mission.status },
@@ -1927,6 +1936,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             delete entry.lifecycle;
             delete entry.lifecycleAt;
             delete entry.lifecycleDetail;
+            delete entry.diedAt;
+            delete entry.deathStatus;
+            delete entry.deathReason;
           }
         });
         return { ok: true, message: `Sent steering message to the worker for ${mission.id}.` };

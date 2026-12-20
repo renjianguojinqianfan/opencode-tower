@@ -48,6 +48,7 @@ export interface TowerStatus {
   roster: Record<string, RosterEntry>;
   recoveredAt?: string;
   runtimeWarning?: string;
+  deathWarnings?: string[];
   commsDir: string;
 }
 
@@ -215,6 +216,19 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
       }));
       const graphByID = new Map(graphMissions.map((mission) => [mission.id, mission]));
       const ownerSessionID = state?.ownerSessionID ?? null;
+      const deathWarnings = Object.entries(state?.roster ?? {})
+        .filter(
+          ([, entry]) =>
+            (entry.role === "worker" || entry.role === "reviewer") &&
+            entry.status === "active" &&
+            typeof entry.diedAt === "string" &&
+            entry.diedAt.length > 0,
+        )
+        .slice(0, 10)
+        .map(
+          ([sessionID, entry]) =>
+            `${entry.role} ${sessionID} (mission ${entry.mission ?? "none"}) died at ${entry.diedAt} [${entry.deathStatus ?? "unknown"}]: ${entry.deathReason ?? "(no detail)"}`,
+        );
       return {
         mode: state?.mode ?? "off",
         base: state?.base ?? null,
@@ -242,6 +256,7 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
         }),
         roster: state?.roster ?? {},
         recoveredAt: state?.recoveredAt,
+        ...(deathWarnings.length > 0 ? { deathWarnings } : {}),
         ...(options.versionWarning ? { runtimeWarning: options.versionWarning } : {}),
         commsDir: store.paths.comms,
       };

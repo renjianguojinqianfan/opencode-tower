@@ -91,6 +91,20 @@ describe("/tower command", () => {
     expect(text).toContain(`"runtimeWarning": "${warning}"`);
   });
 
+  test("status shows death warning lines before the JSON block", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const warning = "worker ses_worker (mission m1) died at 2026-01-01T00:00:00.000Z [failed]: boom";
+    const text = await runTowerCommand(
+      fakeMode(calls, { ok: true, message: "ok" }, { deathWarnings: [warning] }),
+      "ses_owner",
+      "status",
+    );
+
+    expect(text).toContain(`death warning: ${warning}`);
+    expect(text.indexOf("death warning:")).toBeLessThan(text.indexOf("```json"));
+    expect(text).toContain(`"deathWarnings": [`);
+  });
+
   test("refusals keep the structured reason", async () => {
     const calls: Array<[string, unknown]> = [];
     const text = await runTowerCommand(

@@ -264,4 +264,66 @@ describe("Tower mode", () => {
 
     expect("runtimeWarning" in status).toBe(false);
   });
+
+  test("status reports death warnings for active workers and reviewers with diedAt", async () => {
+    const { store, mode } = await harness();
+    await mode.enable({ sessionID: "ses_owner" });
+    await store.updateState((state) => {
+      state.roster["ses_worker"] = {
+        role: "worker",
+        mission: "m1",
+        status: "active",
+        diedAt: "2026-01-01T00:00:00.000Z",
+        deathStatus: "failed",
+        deathReason: "boom",
+      };
+      state.roster["ses_reviewer"] = {
+        role: "reviewer",
+        mission: "m2",
+        status: "active",
+        diedAt: "2026-01-01T00:01:00.000Z",
+        deathStatus: "interrupted",
+      };
+      state.roster["ses_released"] = {
+        role: "worker",
+        mission: "m3",
+        status: "released",
+        diedAt: "2026-01-01T00:02:00.000Z",
+      };
+      state.roster["ses_plain"] = { role: "worker", mission: "m4", status: "active" };
+    });
+
+    const status = await mode.status();
+
+    expect(status.deathWarnings).toHaveLength(2);
+    expect(status.deathWarnings?.[0]).toContain("worker");
+    expect(status.deathWarnings?.[0]).toContain("ses_worker");
+    expect(status.deathWarnings?.[0]).toContain("m1");
+    expect(status.deathWarnings?.[0]).toContain("failed");
+    expect(status.deathWarnings?.[0]).toContain("2026-01-01T00:00:00.000Z");
+    expect(status.deathWarnings?.[0]).toContain("boom");
+    expect(status.deathWarnings?.[1]).toContain("reviewer");
+    expect(status.deathWarnings?.[1]).toContain("(no detail)");
+  });
+
+  test("status caps death warnings at 10 and omits the field when empty", async () => {
+    const { store, mode } = await harness();
+    await mode.enable({ sessionID: "ses_owner" });
+    expect("deathWarnings" in (await mode.status())).toBe(false);
+    await store.updateState((state) => {
+      for (let index = 0; index < 12; index += 1) {
+        state.roster[`ses_dead_${index}`] = {
+          role: "worker",
+          mission: `m${index}`,
+          status: "active",
+          diedAt: "2026-01-01T00:00:00.000Z",
+          deathStatus: "failed",
+        };
+      }
+    });
+
+    const status = await mode.status();
+
+    expect(status.deathWarnings).toHaveLength(10);
+  });
 });

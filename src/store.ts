@@ -12,6 +12,9 @@ export interface RosterEntry {
   lifecycle?: "idle-without-complete" | "idle-without-review" | "execution-failed" | "execution-interrupted" | "paused" | "mission-abandoned";
   lifecycleAt?: string;
   lifecycleDetail?: string;
+  diedAt?: string;
+  deathStatus?: string;
+  deathReason?: string;
   [key: string]: unknown;
 }
 

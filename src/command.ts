@@ -31,6 +31,7 @@ function formatStatus(status: TowerStatus): string {
   ];
   if (status.recoveredAt) lines.push(`recovered: ${status.recoveredAt}`);
   if (status.runtimeWarning) lines.push(`warning: ${status.runtimeWarning}`);
+  for (const warning of status.deathWarnings ?? []) lines.push(`death warning: ${warning}`);
   lines.push("", "```json", JSON.stringify(status, null, 2), "```");
   return lines.join("\n");
 }
