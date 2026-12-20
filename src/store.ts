@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, open, readFile, readdir, rename, stat, truncate, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { validateFinding, type Finding, type ReviewFinding } from "./findings";
+import { validateFinding, validateFindings, type Finding, type ReviewFinding } from "./findings";
 import type { TowerRole } from "./roles";
 
 export type TowerModeState = "on" | "off";
@@ -16,6 +16,7 @@ export interface RosterEntry {
   diedAt?: string;
   deathStatus?: string;
   deathReason?: string;
+  expectedInterrupt?: "pause" | "abandon" | "retry-review" | "resume";
   [key: string]: unknown;
 }
 
@@ -188,7 +189,16 @@ function isValidReviewShape(value: unknown): value is ReviewFile {
   if (!isPlainObject(value)) return false;
   if (typeof value.status !== "string") return false;
   if (value.missionID !== undefined && typeof value.missionID !== "string") return false;
-  if (value.findings !== undefined && !Array.isArray(value.findings)) return false;
+  if (
+    value.round !== undefined &&
+    (typeof value.round !== "number" || !Number.isInteger(value.round) || value.round < 1)
+  ) {
+    return false;
+  }
+  if (value.findings !== undefined) {
+    if (!Array.isArray(value.findings)) return false;
+    if (!validateFindings(value.findings).ok) return false;
+  }
   return true;
 }
 
@@ -502,7 +512,12 @@ export class TowerStore {
           if (result.kind === "corrupt") await this.backupCorruptFile(target);
           continue;
         }
-        if (!isValidReviewShape(result.value) || result.value.missionID !== missionID) {
+        if (
+          !isValidReviewShape(result.value) ||
+          result.value.missionID !== missionID ||
+          result.value.round !== Number(roundText) ||
+          String(result.value.round) !== roundText
+        ) {
           await this.backupCorruptFile(target);
           continue;
         }

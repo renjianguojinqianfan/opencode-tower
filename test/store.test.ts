@@ -243,6 +243,9 @@ describe("TowerStore", () => {
       ["bad-status", JSON.stringify({ status: 7 })],
       ["bad-mission-id", JSON.stringify({ status: "clean", missionID: 7 })],
       ["bad-findings", JSON.stringify({ status: "clean", findings: "oops" })],
+      ["invalid-finding-element", JSON.stringify({ status: "clean", round: 1, findings: [null] })],
+      ["bad-round", JSON.stringify({ status: "clean", round: 0, findings: [] })],
+      ["fractional-round", JSON.stringify({ status: "clean", round: 1.5, findings: [] })],
     ];
     for (const [id, content] of cases) {
       await writeFile(join(store.paths.reviews, `${id}.json`), content, "utf8");
@@ -313,6 +316,49 @@ describe("TowerStore", () => {
     const history = await store.listReviewHistory("m1");
     expect(history.map((review) => review.round)).toEqual([1]);
     expect(await store.listReviewHistory("m2")).toEqual([]);
+  });
+
+  test("listReviewHistory skips invalid finding elements and mismatched round files", async () => {
+    const dir = await tempDir();
+    let tick = 0;
+    const store = new TowerStore(dir, { now: () => Date.UTC(2026, 0, 1, 0, 0, tick++) });
+    await mkdir(store.paths.reviewHistory, { recursive: true });
+    const base = {
+      missionID: "m1",
+      tip: "tip-1",
+      status: "clean",
+      merge: "merge",
+      reviewerSessionID: "ses_r",
+      findings: ["ok"],
+    };
+    await writeFile(
+      join(store.paths.reviewHistory, "m1-r1.json"),
+      JSON.stringify({ ...base, round: 1 }),
+      "utf8",
+    );
+    await writeFile(
+      join(store.paths.reviewHistory, "m1-r2.json"),
+      JSON.stringify({ ...base, round: 2, findings: [null] }),
+      "utf8",
+    );
+    await writeFile(
+      join(store.paths.reviewHistory, "m1-r4.json"),
+      JSON.stringify({ ...base, round: 3 }),
+      "utf8",
+    );
+    await writeFile(
+      join(store.paths.reviewHistory, "m1-r5.json"),
+      JSON.stringify({ ...base, round: 5, findings: [{ type: "bug" }] }),
+      "utf8",
+    );
+
+    const history = await store.listReviewHistory("m1");
+    expect(history.map((review) => review.round)).toEqual([1]);
+    const entries = await readdir(store.paths.reviewHistory);
+    for (const skipped of ["m1-r2.json", "m1-r4.json", "m1-r5.json"]) {
+      expect(entries).not.toContain(skipped);
+      expect(entries.some((name) => name.startsWith(`${skipped}.corrupt-`))).toBe(true);
+    }
   });
 
   test("writeInbox, listInbox, and markInboxRead round-trip and skip corrupt entries", async () => {

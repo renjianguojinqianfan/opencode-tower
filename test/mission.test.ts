@@ -8,7 +8,13 @@ import {
   AUTO_WAKE_COOLDOWN_MS,
   createMissionService,
   FINAL_REVIEWER_PERMISSIONS,
+  finalReviewerBrief,
   MAX_AUTO_WAKES,
+  MAX_BODY_LENGTH,
+  MAX_FINDING_TEXT_LENGTH,
+  MAX_INBOX_MESSAGES,
+  MAX_NOTIFY_BODY_LENGTH,
+  MAX_SUBJECT_LENGTH,
   RECONCILE_ALERT_CAP,
   REVIEWER_PERMISSIONS,
   reviewerBrief,
@@ -3090,5 +3096,292 @@ describe("mission service", () => {
       ok: false,
       reason: "not-roster",
     });
+  });
+
+  test("pause ignores its expected interrupted event and records no death gap", async () => {
+    const { service, store, git, sessions, notifications } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const workerID = spawned.data.sessionID;
+
+    expect(await service.pause({ missionID: "t1" })).toMatchObject({ ok: true });
+    expect(sessions.interrupted).toContain(workerID);
+    let entry = (await store.readState())?.roster[workerID];
+    expect(entry).toMatchObject({ status: "released", lifecycle: "paused", expectedInterrupt: "pause" });
+
+    expect(
+      await service.lifecycle({ sessionID: workerID, state: "interrupted", detail: "user" }),
+    ).toMatchObject({ ok: true });
+    entry = (await store.readState())?.roster[workerID];
+    expect(entry).toMatchObject({ status: "released", lifecycle: "paused" });
+    expect(entry?.diedAt).toBeUndefined();
+    expect(entry?.deathStatus).toBeUndefined();
+    expect(entry?.deathReason).toBeUndefined();
+    expect(entry?.expectedInterrupt).toBeUndefined();
+
+    const mode = createTowerMode({ store, git, isSessionActive: async () => false });
+    const status = await mode.status();
+    expect(status.deathWarnings?.some((line) => line.includes(workerID))).toBeFalsy();
+
+    sessions.live.set("ses_tower", false);
+    notifications.length = 0;
+    expect(await service.reconcile()).toMatchObject({ ok: true, data: { gaps: [], woke: false } });
+    expect(await service.reconcile()).toMatchObject({ ok: true, data: { gaps: [], woke: false } });
+    expect(notifications.some((note) => note.includes("died:"))).toBe(false);
+  });
+
+  test("abandon marks expected interrupts for the worker and pending reviewer", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerID = request.data.sessionID;
+    const mission = (await store.readMission("t1")) as Mission;
+    const workerID = mission.owner!;
+
+    expect(await service.abandon({ missionID: "t1" })).toMatchObject({ ok: true });
+    expect(sessions.interrupted).toEqual(expect.arrayContaining([workerID, reviewerID]));
+    for (const sessionID of [workerID, reviewerID]) {
+      expect((await store.readState())?.roster[sessionID]?.expectedInterrupt).toBe("abandon");
+      expect(
+        await service.lifecycle({ sessionID, state: "interrupted", detail: "user" }),
+      ).toMatchObject({ ok: true });
+      const entry = (await store.readState())?.roster[sessionID];
+      expect(entry).toMatchObject({ status: "released", lifecycle: "mission-abandoned" });
+      expect(entry?.diedAt).toBeUndefined();
+      expect(entry?.expectedInterrupt).toBeUndefined();
+    }
+  });
+
+  test("retryReview ignores a late interrupted event for the retried reviewer", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerID = request.data.sessionID;
+    const review = await store.readReview("t1");
+    if (!review) throw new Error("missing review");
+    await store.transaction(async (tx) => {
+      await tx.writeReview({ ...review, requestedAt: "2025-01-01T00:00:00.000Z" });
+    });
+
+    expect(await service.mission({ missionID: "t1", action: "retry-review" })).toMatchObject({ ok: true });
+    expect(sessions.interrupted).toContain(reviewerID);
+    let entry = (await store.readState())?.roster[reviewerID];
+    expect(entry).toMatchObject({
+      role: "reviewer",
+      mission: "t1",
+      status: "active",
+      expectedInterrupt: "retry-review",
+    });
+
+    expect(
+      await service.lifecycle({ sessionID: reviewerID, state: "interrupted", detail: "timeout" }),
+    ).toMatchObject({ ok: true });
+    entry = (await store.readState())?.roster[reviewerID];
+    expect(entry).toMatchObject({ role: "reviewer", mission: "t1", status: "active" });
+    expect(entry?.diedAt).toBeUndefined();
+    expect(entry?.expectedInterrupt).toBeUndefined();
+  });
+
+  test("resume ignores its expected interrupted event after reactivating the worker", async () => {
+    const { service, store, sessions } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const workerID = spawned.data.sessionID;
+    sessions.live.set(workerID, false);
+
+    expect(await service.mission({ missionID: "t1", action: "resume" })).toMatchObject({ ok: true });
+    expect(sessions.interrupted).toContain(workerID);
+    let entry = (await store.readState())?.roster[workerID];
+    expect(entry).toMatchObject({ status: "active", expectedInterrupt: "resume" });
+
+    expect(
+      await service.lifecycle({ sessionID: workerID, state: "interrupted", detail: "user" }),
+    ).toMatchObject({ ok: true });
+    entry = (await store.readState())?.roster[workerID];
+    expect(entry).toMatchObject({ status: "active" });
+    expect(entry?.diedAt).toBeUndefined();
+    expect(entry?.deathStatus).toBeUndefined();
+    expect(entry?.expectedInterrupt).toBeUndefined();
+  });
+
+  test("spawn re-dispatch clears old owner death diagnostics and reconcile gaps", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    const oldOwner = "ses_old";
+    await store.transaction(async (tx) => {
+      const mission = (await tx.readMission("t1")) as Mission;
+      await tx.writeMission({ ...mission, status: "blocked", owner: oldOwner });
+      tx.state.roster[oldOwner] = { role: "worker", mission: "t1", status: "active" };
+    });
+    expect(
+      await service.lifecycle({ sessionID: oldOwner, state: "failed", detail: "blocked boom" }),
+    ).toMatchObject({ ok: true });
+    expect((await store.readState())?.roster[oldOwner]?.diedAt).toBeTruthy();
+
+    const second = await service.spawn({ missionID: "t1" });
+    expect(second.ok).toBe(true);
+    if (!second.ok || !second.data) throw new Error(second.message);
+    expect(second.data.sessionID).not.toBe(oldOwner);
+
+    const oldEntry = (await store.readState())?.roster[oldOwner];
+    expect(oldEntry?.diedAt).toBeUndefined();
+    expect(oldEntry?.deathStatus).toBeUndefined();
+    expect(oldEntry?.deathReason).toBeUndefined();
+    expect(oldEntry?.expectedInterrupt).toBeUndefined();
+    expect(oldEntry?.lifecycle).toBeUndefined();
+    expect(oldEntry?.lifecycleAt).toBeUndefined();
+    expect(oldEntry?.lifecycleDetail).toBeUndefined();
+
+    const mode = createTowerMode({ store, git, isSessionActive: async () => false });
+    const status = await mode.status();
+    expect(status.deathWarnings?.some((line) => line.includes(oldOwner))).toBeFalsy();
+
+    sessions.live.set("ses_tower", false);
+    expect(await service.reconcile()).toMatchObject({ ok: true, data: { gaps: [], woke: false } });
+    expect(await service.reconcile()).toMatchObject({ ok: true, data: { gaps: [], woke: false } });
+  });
+
+  test("review treats review archive failure as best-effort and still steers the worker", async () => {
+    const { service, store, git, sessions, notifications } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    store.archiveReview = async () => {
+      throw new Error("disk full");
+    };
+
+    const verdict = await service.review({
+      sessionID: request.data.sessionID,
+      missionID: "t1",
+      status: "hold",
+      findings: ["fix the edge"],
+    });
+    expect(verdict).toMatchObject({ ok: true });
+    expect((await store.readReview("t1"))?.status).toBe("hold");
+    expect(notifications.some((note) => note.includes("Review hold"))).toBe(true);
+    expect(sessions.prompts.at(-1)?.text).toContain("fix the edge");
+    expect(await readFile(store.paths.log, "utf8")).toContain("review-archive-failed");
+  });
+
+  test("reviewerBrief tolerates malformed history findings and finalReviewerBrief formats structured findings", async () => {
+    const { service, store } = await harness();
+    await plan(service);
+    const mission = (await store.readMission("t1")) as Mission;
+    const current: ReviewFile = {
+      missionID: "t1",
+      tip: "tip-2",
+      status: "pending",
+      merge: null,
+      reviewerSessionID: "ses_r2",
+      round: 2,
+      findings: [],
+    };
+    const history: ReviewFile[] = [
+      { ...current, round: 1, status: "hold", merge: "hold", findings: [null as never, "legacy"] },
+    ];
+    const brief = reviewerBrief(mission, current, "main", history);
+    expect(brief).toContain("null");
+    expect(brief).toContain("legacy");
+
+    const baseReview = {
+      target: "main",
+      targetTip: "tip-main",
+      integrationTip: "tip-int",
+      status: "pending" as const,
+      findings: [{ type: "bug" as const, title: "Broken edge", details: "boom" }],
+      reviewerSessionID: "ses_r",
+      requestedAt: "2026-01-01T00:00:00.000Z",
+      closedTickets: [],
+      ticketsClosed: false,
+    };
+    const finalBrief = finalReviewerBrief(baseReview, "main", ["acceptance one"]);
+    expect(finalBrief).toContain("[bug] Broken edge");
+    expect(finalBrief).toContain("boom");
+    expect(finalBrief).toContain("acceptance one");
+    expect(() => finalReviewerBrief({ ...baseReview, findings: undefined as never }, "main", [])).not.toThrow();
+  });
+
+  test("TowerSend rejects overlong subject and body and truncates the notification body", async () => {
+    const { service, store, notifications } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const workerID = spawned.data.sessionID;
+
+    const longSubject = await service.sendMessage({
+      sessionID: workerID,
+      subject: "s".repeat(MAX_SUBJECT_LENGTH + 1),
+      body: "body",
+    });
+    expect(longSubject).toMatchObject({ ok: false, reason: "invalid-input" });
+    if (!longSubject.ok) expect(longSubject.message).toContain(String(MAX_SUBJECT_LENGTH));
+    const longBody = await service.sendMessage({
+      sessionID: workerID,
+      subject: "subject",
+      body: "b".repeat(MAX_BODY_LENGTH + 1),
+    });
+    expect(longBody).toMatchObject({ ok: false, reason: "invalid-input" });
+    if (!longBody.ok) expect(longBody.message).toContain(String(MAX_BODY_LENGTH));
+    expect(await store.listInbox()).toEqual([]);
+
+    const body = "b".repeat(MAX_NOTIFY_BODY_LENGTH + 100);
+    expect(await service.sendMessage({ sessionID: workerID, subject: "long body", body })).toMatchObject({
+      ok: true,
+    });
+    expect((await store.listInbox())[0]?.body).toHaveLength(body.length);
+    const note = notifications.at(-1) ?? "";
+    expect(note).toContain(`${"b".repeat(MAX_NOTIFY_BODY_LENGTH)}…`);
+    expect(note).not.toContain("b".repeat(MAX_NOTIFY_BODY_LENGTH + 1));
+  });
+
+  test("TowerFinding rejects text fields over the finding length limit", async () => {
+    const { service, store } = await harness();
+    for (const field of ["title", "summary", "location", "details", "suggestedFix"] as const) {
+      const result = await service.recordFinding({
+        sessionID: "ses_tower",
+        finding: {
+          type: "bug",
+          title: "valid title",
+          details: "valid details",
+          [field]: "x".repeat(MAX_FINDING_TEXT_LENGTH + 1),
+        },
+      });
+      expect(result).toMatchObject({ ok: false, reason: "invalid-findings" });
+    }
+    expect(await store.listFindings()).toEqual([]);
+  });
+
+  test("TowerMission inbox returns the latest messages capped with full totals", async () => {
+    const { service, store } = await harness();
+    const total = MAX_INBOX_MESSAGES + 5;
+    for (let index = 0; index < total; index += 1) {
+      await store.writeInbox({
+        id: `m-${index}`,
+        from: "ses_tower",
+        fromRole: "tower",
+        subject: `subject ${index}`,
+        body: `body ${index}`,
+        sentAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+        read: index < 2,
+      });
+    }
+
+    const listed = await service.mission({ action: "inbox" });
+    expect(listed.ok).toBe(true);
+    if (!listed.ok) return;
+    const data = listed.data as { unread: number; total: number; messages: Array<{ id: string }> };
+    expect(data.total).toBe(total);
+    expect(data.unread).toBe(total - 2);
+    expect(data.messages).toHaveLength(MAX_INBOX_MESSAGES);
+    expect(data.messages.map((message) => message.id)).toEqual(
+      Array.from({ length: MAX_INBOX_MESSAGES }, (_, offset) => `m-${total - MAX_INBOX_MESSAGES + offset}`),
+    );
   });
 });

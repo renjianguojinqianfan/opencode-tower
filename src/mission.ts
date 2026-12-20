@@ -22,6 +22,7 @@ import { TowerStore } from "./store";
 import { slugify, TicketGraphPlanner, type MissionKind, type WorkItem, type WorkItemMissionPlan } from "./work-item";
 
 export type { MissionKind } from "./work-item";
+export { MAX_FINDING_TEXT_LENGTH } from "./findings";
 import {
   missionGraphState,
   missionFrontier,
@@ -401,7 +402,7 @@ export function finalAcceptance(missions: Mission[]): string[] {
 }
 
 export function finalReviewerBrief(review: FinalReviewRecord, base: string, acceptance: string[]): string {
-  const findings = review.findings.map((finding) => `- ${formatFinding(finding)}`);
+  const findings = (review.findings ?? []).map((finding) => `- ${formatFinding(finding)}`);
   return [
     "You are the independent Tower final reviewer for the integrated result.",
     `Integration base: ${base} at ${review.integrationTip}`,
@@ -460,6 +461,10 @@ export type MissionAction =
 export const MAX_AUTO_WAKES = 8;
 export const AUTO_WAKE_COOLDOWN_MS = 300_000;
 export const RECONCILE_ALERT_CAP = 200;
+export const MAX_SUBJECT_LENGTH = 200;
+export const MAX_BODY_LENGTH = 4000;
+export const MAX_NOTIFY_BODY_LENGTH = 500;
+export const MAX_INBOX_MESSAGES = 50;
 
 export interface ReconcileGap {
   key: string;
@@ -911,6 +916,18 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             );
           }
           await tx.writeMission(updated);
+          if (mission.owner && mission.owner !== sessionID) {
+            const previous = tx.state.roster[mission.owner];
+            if (previous) {
+              delete previous.diedAt;
+              delete previous.deathStatus;
+              delete previous.deathReason;
+              delete previous.expectedInterrupt;
+              delete previous.lifecycle;
+              delete previous.lifecycleAt;
+              delete previous.lifecycleDetail;
+            }
+          }
           tx.state.roster[sessionID] = { role: "worker", mission: mission.id, status: "active" };
         },
         { type: "mission-spawned", missionID: mission.id, sessionID, worktree: directory, branch: mission.branch },
@@ -1024,6 +1041,25 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       const entry = state.roster[input.sessionID];
       if (!entry || (entry.role !== "worker" && entry.role !== "reviewer") || !entry.mission) {
         return fail("not-roster", `Session ${input.sessionID} is not a Tower worker or reviewer.`);
+      }
+      if (
+        input.state === "interrupted" &&
+        typeof entry.expectedInterrupt === "string" &&
+        entry.expectedInterrupt.length > 0
+      ) {
+        await store.updateState(
+          (current) => {
+            const roster = current.roster[input.sessionID];
+            if (roster) delete roster.expectedInterrupt;
+          },
+          {
+            type: "session-lifecycle-expected-interrupt",
+            sessionID: input.sessionID,
+            missionID: entry.mission,
+            expected: entry.expectedInterrupt,
+          },
+        );
+        return { ok: true, message: `Ignored expected interrupt for ${entry.mission}.` };
       }
       const mission = await readMission(entry.mission);
       const isDeath = input.state === "failed" || input.state === "interrupted";
@@ -1259,8 +1295,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (typeof input.subject !== "string" || input.subject.trim() === "") {
         return fail("invalid-input", "A non-empty subject is required.");
       }
+      if (input.subject.trim().length > MAX_SUBJECT_LENGTH) {
+        return fail("invalid-input", `Subject exceeds ${MAX_SUBJECT_LENGTH} characters.`);
+      }
       if (typeof input.body !== "string" || input.body.trim() === "") {
         return fail("invalid-input", "A non-empty body is required.");
+      }
+      if (input.body.trim().length > MAX_BODY_LENGTH) {
+        return fail("invalid-input", `Body exceeds ${MAX_BODY_LENGTH} characters.`);
       }
       const state = await readState();
       if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
@@ -1288,8 +1330,12 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         ...(message.missionID ? { missionID: message.missionID } : {}),
         subject: message.subject,
       });
+      const previewBody =
+        message.body.length > MAX_NOTIFY_BODY_LENGTH
+          ? `${message.body.slice(0, MAX_NOTIFY_BODY_LENGTH)}…`
+          : message.body;
       await notifyTower(
-        `Inbox message from ${entry.role} ${input.sessionID}: ${message.subject}\n${message.body}`,
+        `Inbox message from ${entry.role} ${input.sessionID}: ${message.subject}\n${previewBody}`,
       ).catch(() => undefined);
       return {
         ok: true,
@@ -1481,8 +1527,20 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         { type: "review-completed", missionID: mission.id, status: input.status, round: review.round, tip: review.tip },
       );
       // State is committed first; archiving is idempotent per round and only
-      // adds reviewer context for the next round.
-      await store.archiveReview(completedReview);
+      // adds reviewer context for the next round, so archive failure is logged
+      // and must not fail the review.
+      try {
+        await store.archiveReview(completedReview);
+      } catch (error) {
+        await store
+          .appendLog({
+            type: "review-archive-failed",
+            missionID: mission.id,
+            round: review.round,
+            error: error instanceof Error ? error.message : String(error),
+          })
+          .catch(() => undefined);
+      }
 
       await notifyTower(
         `Review ${input.status} for ${mission.id} at ${review.tip}. ${input.summary ?? ""}`.trim(),
@@ -2036,7 +2094,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("reviewer-missing", `Reviewer ${review.reviewerSessionID} is not in the mission roster.`);
       }
 
-      if (sessions.interrupt) await sessions.interrupt(review.reviewerSessionID).catch(() => undefined);
+      const willInterrupt = Boolean(sessions.interrupt);
+      if (sessions.interrupt) {
+        await store.updateState((current) => {
+          const entry = current.roster[review.reviewerSessionID!];
+          if (entry) entry.expectedInterrupt = "retry-review";
+        });
+        await sessions.interrupt(review.reviewerSessionID).catch(() => undefined);
+      }
       const timestamp = now();
       const retriedReview: ReviewFile = {
         ...review,
@@ -2048,7 +2113,12 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         async (tx) => {
           await tx.writeReview(retriedReview);
           await tx.writeMission(updated);
-          tx.state.roster[review.reviewerSessionID!] = { role: "reviewer", mission: mission.id, status: "active" };
+          tx.state.roster[review.reviewerSessionID!] = {
+            role: "reviewer",
+            mission: mission.id,
+            status: "active",
+            ...(willInterrupt ? { expectedInterrupt: "retry-review" } : {}),
+          };
         },
         { type: "review-retried", missionID: mission.id, round: review.round, reviewerSessionID: review.reviewerSessionID, retryCount: retriedReview.retryCount },
       );
@@ -2088,6 +2158,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             roster.status = "released";
             roster.lifecycle = "paused";
             roster.lifecycleAt = timestamp;
+            if (sessions.interrupt) roster.expectedInterrupt = "pause";
           }
         },
         { type: "mission-paused", missionID: mission.id, sessionID: mission.owner },
@@ -2107,6 +2178,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("terminal-mission", `Mission ${mission.id} is already ${mission.status}.`);
       }
       const review = await store.readReview(mission.id);
+      const sessionsToStop = new Set<string>();
+      if (mission.owner) sessionsToStop.add(mission.owner);
+      if (review?.status === "pending" && review.reviewerSessionID) sessionsToStop.add(review.reviewerSessionID);
       const timestamp = now();
       const updated: Mission = { ...mission, status: "abandoned", updatedAt: timestamp };
       try {
@@ -2133,6 +2207,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
                 status: "released",
                 lifecycle: "mission-abandoned",
                 lifecycleAt: timestamp,
+                ...(sessions.interrupt && sessionsToStop.has(sessionID)
+                  ? { expectedInterrupt: "abandon" as const }
+                  : {}),
               };
             }
           },
@@ -2145,9 +2222,6 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("store-error", error instanceof Error ? error.message : String(error));
       }
 
-      const sessionsToStop = new Set<string>();
-      if (mission.owner) sessionsToStop.add(mission.owner);
-      if (review?.status === "pending" && review.reviewerSessionID) sessionsToStop.add(review.reviewerSessionID);
       for (const sessionID of sessionsToStop) {
         if (sessions.interrupt) await sessions.interrupt(sessionID).catch(() => undefined);
       }
@@ -2178,6 +2252,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("worker-running", `Worker ${mission.owner} is still running.`);
       }
       if (sessions.interrupt) {
+        await store.updateState((current) => {
+          const roster = current.roster[mission.owner!];
+          if (roster) roster.expectedInterrupt = "resume";
+        });
         await sessions.interrupt(mission.owner).catch(() => undefined);
       }
       const timestamp = now();
@@ -2194,6 +2272,8 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             delete roster.diedAt;
             delete roster.deathStatus;
             delete roster.deathReason;
+            if (sessions.interrupt) roster.expectedInterrupt = "resume";
+            else delete roster.expectedInterrupt;
           }
         },
         { type: "mission-resumed", missionID: mission.id, sessionID: mission.owner, previousStatus: mission.status },
@@ -2251,12 +2331,13 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         };
       }
       if (action === "inbox") {
-        const messages = await store.listInbox();
-        const unread = messages.filter((message) => !message.read).length;
+        const allMessages = await store.listInbox();
+        const unread = allMessages.filter((message) => !message.read).length;
+        const messages = allMessages.slice(-MAX_INBOX_MESSAGES);
         return {
           ok: true,
-          message: `${messages.length} inbox message(s), ${unread} unread.`,
-          data: { unread, total: messages.length, messages },
+          message: `${allMessages.length} inbox message(s), ${unread} unread.`,
+          data: { unread, total: allMessages.length, messages },
         };
       }
       if (action === "inbox-ack") {
@@ -2319,6 +2400,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             delete entry.diedAt;
             delete entry.deathStatus;
             delete entry.deathReason;
+            delete entry.expectedInterrupt;
           }
         });
         await noteProgress();

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatFinding, validateFinding, validateFindings, type Finding } from "../src/findings";
+import { formatFinding, MAX_FINDING_TEXT_LENGTH, validateFinding, validateFindings, type Finding } from "../src/findings";
 
 describe("structured findings", () => {
   test("validateFinding accepts each finding type and optional fields", () => {
@@ -53,5 +53,26 @@ describe("structured findings", () => {
         suggestedFix: "guard x",
       }),
     ).toBe("[bug/high] Broken edge — null deref (src/alpha.ts:10) deref when x is null suggestedFix: guard x");
+  });
+
+  test("formatFinding tolerates malformed non-finding values without throwing", () => {
+    expect(formatFinding(null as never)).toBe("null");
+    expect(formatFinding(undefined as never)).toBe("undefined");
+    expect(formatFinding(42 as never)).toBe("42");
+    expect(formatFinding({ type: "bug" } as never)).toBe('{"type":"bug"}');
+    expect(() => formatFinding({ type: "bug", title: "x", details: {} as never })).not.toThrow();
+  });
+
+  test("validateFinding rejects text fields over the length limit", () => {
+    const long = "x".repeat(MAX_FINDING_TEXT_LENGTH + 1);
+    expect(validateFinding({ type: "bug", title: long })).toContain(`exceeds ${MAX_FINDING_TEXT_LENGTH}`);
+    for (const field of ["summary", "location", "details", "suggestedFix"] as const) {
+      expect(validateFinding({ type: "bug", title: "ok", [field]: long })).toContain(
+        `finding ${field} exceeds ${MAX_FINDING_TEXT_LENGTH}`,
+      );
+    }
+    expect(validateFinding({ type: "bug", title: "x".repeat(MAX_FINDING_TEXT_LENGTH) })).toMatchObject({
+      type: "bug",
+    });
   });
 });
