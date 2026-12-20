@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { resolve, win32 } from "node:path";
 import type { TowerRole } from "./roles";
 
 export function isForbiddenWorkerGitCommand(command: string): boolean {
@@ -25,21 +25,35 @@ export function isConflictResolutionCommand(command: string, base: string): bool
 
 export type DestructiveCommandKind = "tower-rm" | "git-reset-hard" | "git-clean";
 
-function normalizeComparablePath(path: string): string {
-  const unifiedInput = path.replace(/\\/g, "/");
-  if (process.platform !== "win32" && /^[A-Za-z]:\//.test(unifiedInput)) {
-    return unifiedInput.replace(/\/+$/, "").toLowerCase();
+function isWindowsAbsolutePath(path: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
+}
+
+function normalizeComparablePath(input: string): string {
+  if (process.platform !== "win32" && isWindowsAbsolutePath(input)) {
+    return win32.resolve(input).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   }
-  const resolved = resolve(path).replace(/\\/g, "/").replace(/\/+$/, "");
-  const caseInsensitive = process.platform === "win32" || /^[A-Za-z]:\//.test(resolved);
-  return caseInsensitive ? resolved.toLowerCase() : resolved;
+  const resolvedPath = resolve(input).replace(/\\/g, "/").replace(/\/+$/, "");
+  const caseInsensitive = process.platform === "win32" || /^[A-Za-z]:\//.test(resolvedPath);
+  return caseInsensitive ? resolvedPath.toLowerCase() : resolvedPath;
 }
 
 export function isMainCheckoutDirectory(directory: string, canonical: string): boolean {
   const dir = normalizeComparablePath(directory);
   const root = normalizeComparablePath(canonical);
   if (dir === root) return true;
-  return !dir.startsWith(`${root}/.tower/worktrees/`);
+  if (!dir.startsWith(`${root}/`)) return false;
+  if (dir === `${root}/.tower/worktrees` || dir.startsWith(`${root}/.tower/worktrees/`)) return false;
+  return true;
+}
+
+function resolveCommandPath(current: string | undefined, target: string): string | undefined {
+  if (target.startsWith("/") || isWindowsAbsolutePath(target)) return target;
+  if (current === undefined) return undefined;
+  if (process.platform !== "win32" && isWindowsAbsolutePath(current)) {
+    return win32.resolve(current, target);
+  }
+  return resolve(current, target);
 }
 
 function splitCommandSegments(command: string): string[] {
@@ -126,43 +140,87 @@ function isTowerRmCommand(tokens: string[]): boolean {
   if (!command || tokenBasename(command) !== "rm") return false;
   return tokens.slice(index + 1).some((arg) => {
     if (arg.startsWith("-")) return false;
-    return arg.replace(/\\/g, "/").split("/").includes(".tower");
+    return arg
+      .replace(/\\/g, "/")
+      .split("/")
+      .some((component) => component.toLowerCase() === ".tower");
   });
 }
 
-function gitInvocation(tokens: string[]): { subcommand: string; args: string[] } | null {
+interface GitInvocation {
+  subcommand: string;
+  args: string[];
+  targetDirectory?: string;
+}
+
+function gitInvocation(tokens: string[], currentDirectory: string | undefined): GitInvocation | null {
   const index = commandTokenIndex(tokens);
   const command = tokens[index];
   if (!command || tokenBasename(command) !== "git") return null;
   let cursor = index + 1;
+  let workingDirectory = currentDirectory;
+  let workTree: string | undefined;
   while (cursor < tokens.length) {
     const token = tokens[cursor]!;
-    if (token === "-C" || token === "-c" || token === "--git-dir" || token === "--work-tree" || token === "--namespace") {
+    if (token === "-C") {
+      const value = tokens[cursor + 1];
+      if (value !== undefined) workingDirectory = resolveCommandPath(workingDirectory, value);
       cursor += 2;
+      continue;
+    }
+    if (token.startsWith("-C") && token.length > 2) {
+      workingDirectory = resolveCommandPath(workingDirectory, token.slice(2));
+      cursor += 1;
+      continue;
+    }
+    if (token === "--work-tree") {
+      const value = tokens[cursor + 1];
+      if (value !== undefined) workTree = resolveCommandPath(workingDirectory, value);
+      cursor += 2;
+      continue;
+    }
+    if (token.startsWith("--work-tree=")) {
+      workTree = resolveCommandPath(workingDirectory, token.slice("--work-tree=".length));
+      cursor += 1;
+      continue;
+    }
+    if (token === "-c" || token === "--git-dir" || token === "--namespace") {
+      cursor += 2;
+      continue;
+    }
+    if (token.startsWith("--git-dir=") || token.startsWith("--namespace=")) {
+      cursor += 1;
       continue;
     }
     if (token.startsWith("-")) {
       cursor += 1;
       continue;
     }
-    return { subcommand: token.toLowerCase(), args: tokens.slice(cursor + 1) };
+    return {
+      subcommand: token.toLowerCase(),
+      args: tokens.slice(cursor + 1),
+      targetDirectory: workTree ?? workingDirectory,
+    };
   }
   return null;
 }
 
-function isGitResetHard(tokens: string[]): boolean {
-  const invocation = gitInvocation(tokens);
-  if (!invocation || invocation.subcommand !== "reset") return false;
-  return invocation.args.includes("--hard");
+function isGitResetHardArgs(args: string[]): boolean {
+  return args.includes("--hard");
 }
 
-function isGitCleanForceWithIncludes(tokens: string[]): boolean {
-  const invocation = gitInvocation(tokens);
-  if (!invocation || invocation.subcommand !== "clean") return false;
+function isGitCleanForceWithIncludes(args: string[]): boolean {
   let force = false;
   let includes = false;
   let dryRun = false;
-  for (const arg of invocation.args) {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === "-e" || arg === "--exclude") {
+      // Consume the exclude pattern so its letters are not parsed as flags.
+      index += 1;
+      continue;
+    }
+    if ((arg.startsWith("-e") && arg.length > 2) || arg.startsWith("--exclude=")) continue;
     if (arg === "--force") {
       force = true;
       continue;
@@ -182,15 +240,39 @@ function isGitCleanForceWithIncludes(tokens: string[]): boolean {
 
 export function detectDestructiveCommand(
   command: string,
-  options: { mainCheckout: boolean },
+  options: { sessionDirectory?: string; canonical: string },
 ): DestructiveCommandKind | null {
+  const sessionKnown = options.sessionDirectory !== undefined;
+  let currentDirectory = options.sessionDirectory;
+
   for (const segment of splitCommandSegments(command)) {
     const tokens = tokenizeSegment(segment);
     if (tokens.length === 0) continue;
     if (isTowerRmCommand(tokens)) return "tower-rm";
-    if (!options.mainCheckout) continue;
-    if (isGitResetHard(tokens)) return "git-reset-hard";
-    if (isGitCleanForceWithIncludes(tokens)) return "git-clean";
+
+    const commandIndex = commandTokenIndex(tokens);
+    const command = tokens[commandIndex];
+    if (!command) continue;
+    const base = tokenBasename(command);
+    if (base === "cd" || base === "pushd") {
+      let target = tokens[commandIndex + 1];
+      if (target === "--") target = tokens[commandIndex + 2];
+      currentDirectory =
+        target === undefined || target === "-"
+          ? undefined
+          : resolveCommandPath(currentDirectory, target);
+      continue;
+    }
+    if (!sessionKnown) continue;
+
+    const invocation = gitInvocation(tokens, currentDirectory);
+    if (!invocation) continue;
+    const targetDirectory = invocation.targetDirectory;
+    if (targetDirectory === undefined || !isMainCheckoutDirectory(targetDirectory, options.canonical)) {
+      continue;
+    }
+    if (invocation.subcommand === "reset" && isGitResetHardArgs(invocation.args)) return "git-reset-hard";
+    if (invocation.subcommand === "clean" && isGitCleanForceWithIncludes(invocation.args)) return "git-clean";
   }
   return null;
 }

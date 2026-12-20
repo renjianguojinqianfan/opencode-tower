@@ -158,13 +158,29 @@ test("execute.before blocks destructive shell commands while Tower is on", async
     await expect(loaded.executeShell("ses_tower", "echo hi && rm -rf .tower")).rejects.toThrow(
       "Tower refused (tower-rm)",
     );
+    await loaded.executeShell("ses_tower", "git -C .tower/worktrees/wt-1 reset --hard");
+    await loaded.executeShell("ses_tower", "git --work-tree=.tower/worktrees/wt-1 clean -fdx");
 
-    loaded.setSessionDirectory("ses_worker", join(loaded.dir, ".tower", "worktrees", "wt-1"));
+    const worktree = join(loaded.dir, ".tower", "worktrees", "wt-1");
+    loaded.setSessionDirectory("ses_worker", worktree);
     await loaded.executeShell("ses_worker", "git reset --hard");
     await loaded.executeShell("ses_worker", "git clean -fdx");
     await expect(loaded.executeShell("ses_worker", "rm -rf .tower")).rejects.toThrow(
       "Tower refused (tower-rm)",
     );
+    await expect(loaded.executeShell("ses_worker", "rm -rf .TOWER")).rejects.toThrow(
+      "Tower refused (tower-rm)",
+    );
+    await expect(
+      loaded.executeShell("ses_worker", `git -C "${loaded.dir}" reset --hard`),
+    ).rejects.toThrow("Tower refused (git-reset-hard)");
+    await expect(loaded.executeShell("ses_worker", "git -C ../../.. clean -fdx")).rejects.toThrow(
+      "Tower refused (git-clean)",
+    );
+    await expect(
+      loaded.executeShell("ses_worker", "cd ../../.. && git reset --hard"),
+    ).rejects.toThrow("Tower refused (git-reset-hard)");
+    await loaded.executeShell("ses_worker", "cd /tmp && git reset --hard");
   } finally {
     await loaded.cleanup();
   }
@@ -401,6 +417,9 @@ test("parseSessionModelOption validates shapes and trims accepted values", () =>
     expect(
       parseSessionModelOption("workerModel", { providerID: " provider ", id: " model ", variant: " high " }),
     ).toEqual({ providerID: "provider", id: "model", variant: "high" });
+    expect(
+      parseSessionModelOption("workerModel", { providerID: " provider ", id: " model ", variant: "   " }),
+    ).toEqual({ providerID: "provider", id: "model" });
     expect(warns).toHaveLength(invalidValues.length);
   } finally {
     console.warn = originalWarn;
@@ -474,12 +493,13 @@ test("server plugin ignores invalid maxRunning options with a warning", async ()
   };
   console.log = () => undefined;
   try {
-    for (const invalid of [0, -1, 1.5, "2"]) {
+    const maxRunningWarnings = () =>
+      warns.filter((line) => line.startsWith("[tower]") && line.includes("maxRunning")).length;
+    for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "2"]) {
+      const before = maxRunningWarnings();
       const loaded = await load({ maxRunning: invalid });
       try {
-        expect(
-          warns.some((line) => line.startsWith("[tower]") && line.includes("maxRunning")),
-        ).toBe(true);
+        expect(maxRunningWarnings()).toBe(before + 1);
       } finally {
         await loaded.cleanup();
       }

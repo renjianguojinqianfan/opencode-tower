@@ -56,51 +56,103 @@ describe("worker git guard", () => {
 describe("destructive command guard", () => {
   test("identifies the main checkout and worktree slots", () => {
     expect(isMainCheckoutDirectory("/repo", "/repo")).toBe(true);
+    expect(isMainCheckoutDirectory("/repo/", "/repo")).toBe(true);
     expect(isMainCheckoutDirectory("/repo/src", "/repo")).toBe(true);
     expect(isMainCheckoutDirectory("/repo/.tower", "/repo")).toBe(true);
+    expect(isMainCheckoutDirectory("/repo/.tower/worktrees", "/repo")).toBe(false);
     expect(isMainCheckoutDirectory("/repo/.tower/worktrees/wt-1", "/repo")).toBe(false);
     expect(isMainCheckoutDirectory("/repo/.tower/worktrees/wt-1/src", "/repo")).toBe(false);
+    expect(isMainCheckoutDirectory("/repo/.tower/worktrees/wt-1/", "/repo")).toBe(false);
+    expect(isMainCheckoutDirectory("/repo-other", "/repo")).toBe(false);
+    expect(isMainCheckoutDirectory("/repo/../repo-other", "/repo")).toBe(false);
+    expect(isMainCheckoutDirectory("/tmp/x", "/repo")).toBe(false);
 
     expect(isMainCheckoutDirectory("C:\\Repo", "C:\\Repo")).toBe(true);
+    expect(isMainCheckoutDirectory("C:\\Repo\\", "C:\\Repo")).toBe(true);
     expect(isMainCheckoutDirectory("c:/repo/src", "C:\\Repo")).toBe(true);
     expect(isMainCheckoutDirectory("C:\\Repo\\.tower\\worktrees\\wt-1", "C:\\Repo")).toBe(false);
+    expect(isMainCheckoutDirectory("C:\\Repo\\..\\Repo-other", "C:\\Repo")).toBe(false);
+    expect(isMainCheckoutDirectory("D:\\Repo", "C:\\Repo")).toBe(false);
   });
 
   test("blocks rm commands touching .tower protocol data anywhere", () => {
-    for (const mainCheckout of [true, false]) {
-      expect(detectDestructiveCommand("rm -rf .tower", { mainCheckout })).toBe("tower-rm");
-      expect(detectDestructiveCommand("rm .tower/comms/state.json", { mainCheckout })).toBe("tower-rm");
-      expect(detectDestructiveCommand("rm -rf ./.tower", { mainCheckout })).toBe("tower-rm");
-      expect(detectDestructiveCommand("rm -rf foo/.tower/x", { mainCheckout })).toBe("tower-rm");
-      expect(detectDestructiveCommand('/bin/rm -rf ".tower/comms"', { mainCheckout })).toBe("tower-rm");
-      expect(detectDestructiveCommand("command rm -rf '.tower'", { mainCheckout })).toBe("tower-rm");
-      expect(detectDestructiveCommand("echo hi && rm -rf .tower", { mainCheckout })).toBe("tower-rm");
+    const locations = [
+      { sessionDirectory: "/repo", canonical: "/repo" },
+      { sessionDirectory: "/repo/.tower/worktrees/wt-1", canonical: "/repo" },
+      { sessionDirectory: "/tmp/elsewhere", canonical: "/repo" },
+      { canonical: "/repo" },
+    ];
+    for (const options of locations) {
+      expect(detectDestructiveCommand("rm -rf .tower", options)).toBe("tower-rm");
+      expect(detectDestructiveCommand("rm .tower/comms/state.json", options)).toBe("tower-rm");
+      expect(detectDestructiveCommand("rm -rf ./.tower", options)).toBe("tower-rm");
+      expect(detectDestructiveCommand("rm -rf foo/.tower/x", options)).toBe("tower-rm");
+      expect(detectDestructiveCommand('/bin/rm -rf ".tower/comms"', options)).toBe("tower-rm");
+      expect(detectDestructiveCommand("command rm -rf '.tower'", options)).toBe("tower-rm");
+      expect(detectDestructiveCommand("echo hi && rm -rf .tower", options)).toBe("tower-rm");
+      expect(detectDestructiveCommand("rm -rf .TOWER", options)).toBe("tower-rm");
+      expect(detectDestructiveCommand("rm -rf .tower\\comms", options)).toBe("tower-rm");
+      expect(detectDestructiveCommand("rm -rf C:\\Repo\\.TOWER\\comms", options)).toBe("tower-rm");
     }
-    expect(detectDestructiveCommand("rm -rf ./src", { mainCheckout: true })).toBeNull();
-    expect(detectDestructiveCommand("rm -rf ./src", { mainCheckout: false })).toBeNull();
+    expect(detectDestructiveCommand("rm -rf ./src", { sessionDirectory: "/repo", canonical: "/repo" })).toBeNull();
+    expect(
+      detectDestructiveCommand("rm -rf ./src", {
+        sessionDirectory: "/repo/.tower/worktrees/wt-1",
+        canonical: "/repo",
+      }),
+    ).toBeNull();
   });
 
-  test("blocks git reset --hard only in the main checkout", () => {
-    expect(detectDestructiveCommand("git reset --hard", { mainCheckout: true })).toBe("git-reset-hard");
-    expect(detectDestructiveCommand("git reset --hard", { mainCheckout: false })).toBeNull();
-    expect(detectDestructiveCommand("git -C . reset --hard HEAD~1", { mainCheckout: true })).toBe(
-      "git-reset-hard",
-    );
-    expect(detectDestructiveCommand("git -C . reset --hard HEAD~1", { mainCheckout: false })).toBeNull();
-    expect(detectDestructiveCommand("git reset --soft HEAD~1", { mainCheckout: true })).toBeNull();
-    expect(detectDestructiveCommand("git reset --mixed HEAD~1", { mainCheckout: true })).toBeNull();
-    expect(detectDestructiveCommand("echo hi && git reset --hard", { mainCheckout: true })).toBe(
-      "git-reset-hard",
-    );
+  test("blocks git reset --hard only for effective targets in the main checkout", () => {
+    const main = { sessionDirectory: "/repo", canonical: "/repo" };
+    const worktree = { sessionDirectory: "/repo/.tower/worktrees/wt-1", canonical: "/repo" };
+
+    expect(detectDestructiveCommand("git reset --hard", main)).toBe("git-reset-hard");
+    expect(detectDestructiveCommand("git reset --hard", worktree)).toBeNull();
+    expect(detectDestructiveCommand("git -C . reset --hard HEAD~1", main)).toBe("git-reset-hard");
+    expect(detectDestructiveCommand("git reset --soft HEAD~1", main)).toBeNull();
+    expect(detectDestructiveCommand("git reset --mixed HEAD~1", main)).toBeNull();
+    expect(detectDestructiveCommand("echo hi && git reset --hard", main)).toBe("git-reset-hard");
+    expect(detectDestructiveCommand("git reset --hard", { canonical: "/repo" })).toBeNull();
+
+    expect(detectDestructiveCommand("git -C /repo reset --hard", worktree)).toBe("git-reset-hard");
+    expect(detectDestructiveCommand("git -C ../../.. reset --hard", worktree)).toBe("git-reset-hard");
+    expect(detectDestructiveCommand("cd ../../.. && git reset --hard", worktree)).toBe("git-reset-hard");
+    expect(detectDestructiveCommand("cd /repo && git reset --hard", worktree)).toBe("git-reset-hard");
+    expect(
+      detectDestructiveCommand("git --work-tree=/repo reset --hard", worktree),
+    ).toBe("git-reset-hard");
+    expect(
+      detectDestructiveCommand("git --work-tree ../../.. reset --hard", worktree),
+    ).toBe("git-reset-hard");
+
+    expect(detectDestructiveCommand("git -C .tower/worktrees/wt-1 reset --hard", main)).toBeNull();
+    expect(
+      detectDestructiveCommand("git --work-tree=.tower/worktrees/wt-1 reset --hard", main),
+    ).toBeNull();
+    expect(detectDestructiveCommand("cd /repo-other && git reset --hard", worktree)).toBeNull();
   });
 
-  test("blocks git clean with force and x flags only in the main checkout", () => {
-    expect(detectDestructiveCommand("git clean -fdx", { mainCheckout: true })).toBe("git-clean");
-    expect(detectDestructiveCommand("git clean -xf", { mainCheckout: true })).toBe("git-clean");
-    expect(detectDestructiveCommand("git clean -f -x", { mainCheckout: true })).toBe("git-clean");
-    expect(detectDestructiveCommand("git clean -fdx", { mainCheckout: false })).toBeNull();
-    expect(detectDestructiveCommand("git clean -fd", { mainCheckout: true })).toBeNull();
-    expect(detectDestructiveCommand("git clean -n", { mainCheckout: true })).toBeNull();
-    expect(detectDestructiveCommand("git clean -nfdx", { mainCheckout: true })).toBeNull();
+  test("blocks git clean with force and x flags only for main checkout targets", () => {
+    const main = { sessionDirectory: "/repo", canonical: "/repo" };
+    const worktree = { sessionDirectory: "/repo/.tower/worktrees/wt-1", canonical: "/repo" };
+
+    expect(detectDestructiveCommand("git clean -fdx", main)).toBe("git-clean");
+    expect(detectDestructiveCommand("git clean -xf", main)).toBe("git-clean");
+    expect(detectDestructiveCommand("git clean -f -x", main)).toBe("git-clean");
+    expect(detectDestructiveCommand("git clean -fdx", worktree)).toBeNull();
+    expect(detectDestructiveCommand("git clean -fd", main)).toBeNull();
+    expect(detectDestructiveCommand("git clean -n", main)).toBeNull();
+    expect(detectDestructiveCommand("git clean -nfdx", main)).toBeNull();
+    expect(detectDestructiveCommand("git -C ../../.. clean -fdx", worktree)).toBe("git-clean");
+    expect(detectDestructiveCommand("cd ../../.. && git clean -fdx", worktree)).toBe("git-clean");
+    expect(detectDestructiveCommand("git -C .tower/worktrees/wt-1 clean -fdx", main)).toBeNull();
+
+    expect(detectDestructiveCommand("git clean -f -x -e*.n", main)).toBe("git-clean");
+    expect(detectDestructiveCommand("git clean -f -x -e *.n", main)).toBe("git-clean");
+    expect(detectDestructiveCommand("git clean -f -x --exclude *.n", main)).toBe("git-clean");
+    expect(detectDestructiveCommand("git clean -f -x --exclude=*.n", main)).toBe("git-clean");
+    expect(detectDestructiveCommand("git clean -f -e*.x", main)).toBeNull();
+    expect(detectDestructiveCommand("git clean -f --exclude *.x", main)).toBeNull();
   });
 });

@@ -616,6 +616,24 @@ describe("mission service", () => {
     expect(completed).toMatchObject({ ok: false, reason: "tip-moved" });
   });
 
+  test("survey complete refuses when the mission branch is missing", async () => {
+    const { service, git } = await harness();
+    await service.plan({
+      missions: [{ id: "s1", title: "read alpha", kind: "survey", scope: ["src/alpha.ts"], tasks: ["inspect"] }],
+    });
+    const spawned = await service.spawn({ missionID: "s1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    git.branches.delete("feat/read-alpha");
+
+    const completed = await service.complete({
+      sessionID: spawned.data.sessionID,
+      missionID: "s1",
+      summary: "done",
+      tasksDone: ["t1"],
+    });
+    expect(completed).toMatchObject({ ok: false, reason: "branch-missing" });
+  });
+
   test("worker briefing stays project-generic", async () => {
     const { service, store } = await harness();
     await plan(service);
@@ -760,6 +778,79 @@ describe("mission service", () => {
     expect(frontier.data.ready).toEqual(["alpha", "beta"]);
     expect(frontier.data.spawned.map((entry) => entry.missionID)).toEqual(["alpha"]);
     expect(frontier.data.skipped).toEqual([{ missionID: "beta", reason: "max-running" }]);
+  });
+
+  test("concurrent spawn requests in one service are serialized under maxRunning", async () => {
+    const { service, store, worktree, sessions } = await harness({ maxRunning: 1 });
+    await plan(service);
+
+    const results = await Promise.all([
+      service.spawn({ missionID: "t1" }),
+      service.spawn({ missionID: "t2" }),
+    ]);
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+    expect(results.find((result) => !result.ok)).toMatchObject({ ok: false, reason: "max-running" });
+    expect(worktree.created).toHaveLength(1);
+    expect(sessions.created).toHaveLength(1);
+    const missions = await store.listMissions();
+    expect(missions.filter((mission) => mission.status === "active")).toHaveLength(1);
+  });
+
+  test("concurrent spawn requests across service instances recheck the cap and clean up the loser", async () => {
+    const { service, store, git, worktree, sessions } = await harness({ maxRunning: 1 });
+    await plan(service);
+    const other = createMissionService({
+      store,
+      git,
+      worktree,
+      sessions,
+      notifyTower: async () => undefined,
+      maxRunning: 1,
+    });
+    const originalCreate = worktree.create.bind(worktree);
+    let arrivals = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolveBarrier) => {
+      releaseBarrier = resolveBarrier;
+    });
+    worktree.create = async (input) => {
+      arrivals += 1;
+      if (arrivals === 2) releaseBarrier();
+      await barrier;
+      return originalCreate(input);
+    };
+
+    const results = await Promise.all([
+      service.spawn({ missionID: "t1" }),
+      other.spawn({ missionID: "t2" }),
+    ]);
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+    expect(results.find((result) => !result.ok)).toMatchObject({ ok: false, reason: "max-running" });
+    expect(worktree.created).toHaveLength(2);
+    expect(worktree.removed).toHaveLength(1);
+    expect(sessions.created).toHaveLength(2);
+    expect(sessions.interrupted).toHaveLength(1);
+    const missions = await store.listMissions();
+    expect(missions.filter((mission) => mission.status === "active")).toHaveLength(1);
+    const state = await store.readState();
+    expect(
+      Object.values(state?.roster ?? {}).filter((entry) => entry.role === "worker" && entry.status === "active"),
+    ).toHaveLength(1);
+  });
+
+  test("concurrent spawn and spawnFrontier never exceed maxRunning", async () => {
+    const { service, store, worktree, sessions } = await harness({ ticketGraph: true, maxRunning: 1 });
+    const items = [
+      { id: "alpha", title: "Alpha", acceptance: ["alpha works"], scope: ["src/alpha.ts"] },
+      { id: "beta", title: "Beta", acceptance: ["beta works"], scope: ["src/beta.ts"] },
+    ];
+    expect((await service.planItems({ items, apply: true })).ok).toBe(true);
+
+    await Promise.all([service.spawn({ missionID: "alpha" }), service.spawnFrontier({})]);
+    expect(worktree.created).toHaveLength(1);
+    expect(sessions.created).toHaveLength(1);
+    const missions = await store.listMissions();
+    expect(missions.filter((mission) => mission.status === "active")).toHaveLength(1);
   });
 
   test("spawn requires the base checkout when the main tree is dirty", async () => {

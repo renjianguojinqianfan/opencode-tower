@@ -785,6 +785,162 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     return advance;
   }
 
+  let spawnQueue: Promise<void> = Promise.resolve();
+  async function withSpawnLock<T>(run: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const previous = spawnQueue;
+    spawnQueue = new Promise<void>((resolveQueue) => {
+      release = resolveQueue;
+    });
+    await previous;
+    try {
+      return await run();
+    } finally {
+      release();
+    }
+  }
+
+  async function cleanupSpawnArtifacts(directory: string, sessionID?: string): Promise<void> {
+    if (sessionID && sessions.interrupt) {
+      await sessions.interrupt(sessionID).catch(() => undefined);
+    }
+    if (directory) {
+      await worktree.remove({ directory, force: true }).catch(() => undefined);
+    }
+  }
+
+  async function spawnMission(input: {
+    missionID: string;
+    model?: SessionModel;
+  }): Promise<ServiceResult<{ mission: Mission; sessionID: string; worktree: string }>> {
+    const state = await readState();
+    if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
+    const mission = await readMission(input.missionID);
+    if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+    if (store.isTerminalMission(mission.status)) return fail("terminal-mission", `Mission ${mission.id} is ${mission.status}.`);
+    if (mission.status === "active") return fail("already-active", `Mission ${mission.id} is already active.`);
+    if (mission.status === "completed") return fail("already-completed", `Mission ${mission.id} is already completed.`);
+    if (mission.status !== "planned" && mission.status !== "blocked" && mission.status !== "paused") {
+      return fail("not-planned", `Mission ${mission.id} is ${mission.status}.`);
+    }
+    const missions = (await store.listMissions()) as Mission[];
+    if (spawnRequiresDeps) {
+      const unmerged = unmergedDependencies(mission, missions);
+      if (unmerged.length > 0) {
+        return fail("deps-unmerged", `Mission ${mission.id} has unmerged dependencies: ${unmerged.join(", ")}.`);
+      }
+    }
+    if (ticketGraph) {
+      const active = missions.filter((entry) => entry.id !== mission.id && entry.status === "active");
+      if (activeScopeConflict(mission, active)) {
+        return fail(
+          "scope-busy",
+          `Mission ${mission.id} overlaps active mission(s): ${active.map((entry) => entry.id).join(", ")}.`,
+        );
+      }
+    }
+    const activeCount = missions.filter((entry) => entry.id !== mission.id && entry.status === "active").length;
+    if (activeCount >= maxRunning) {
+      return fail(
+        "max-running",
+        `Concurrency limit reached: ${activeCount} active mission(s), maxRunning=${maxRunning}.`,
+      );
+    }
+    const mainBranch = await git.currentBranch();
+    if (mainBranch !== state.base && (await git.dirtyFiles(store.canonical)).length > 0) {
+      return fail(
+        "base-mismatch",
+        `The main checkout is dirty and on ${mainBranch ?? "detached"}; switch to ${state.base} before spawning.`,
+      );
+    }
+    if (await git.branchExists(mission.branch)) return fail("branch-exists", `Branch already exists: ${mission.branch}`);
+
+    let directory = "";
+    try {
+      const created = await worktree.create({ name: mission.slug, ref: mission.base });
+      directory = created.directory;
+      if (!(await git.isRegisteredWorktree(directory))) {
+        await worktree.remove({ directory, force: true }).catch(() => undefined);
+        return fail("worktree-unregistered", `Created directory is not a registered git worktree: ${directory}`);
+      }
+      await git.switchNewBranch(directory, mission.branch);
+      await worktree.refresh();
+      if ((await git.currentBranch(directory)) !== mission.branch) {
+        await worktree.remove({ directory, force: true }).catch(() => undefined);
+        return fail("branch-missing", `Worktree is not on ${mission.branch}.`);
+      }
+    } catch (error) {
+      if (directory) await worktree.remove({ directory, force: true }).catch(() => undefined);
+      return fail("worktree-failed", error instanceof Error ? error.message : String(error));
+    }
+
+    let sessionID: string;
+    try {
+      sessionID = await sessions.create({
+        agent,
+        model: options.workerModel ?? input.model ?? options.model,
+        directory,
+        title: `Tower ${mission.id}: ${mission.title}`,
+        permissions: WORKER_PERMISSIONS,
+      });
+    } catch (error) {
+      await worktree.remove({ directory, force: true }).catch(() => undefined);
+      return fail("session-failed", error instanceof Error ? error.message : String(error));
+    }
+
+    const timestamp = now();
+    const updated: Mission = {
+      ...mission,
+      status: "active",
+      worktree: directory,
+      owner: sessionID,
+      updatedAt: timestamp,
+    };
+    try {
+      await store.transaction(
+        async (tx) => {
+          let activeNow = 0;
+          for (const missionID of tx.state.missions) {
+            if (missionID === mission.id) continue;
+            const current = (await tx.readMission(missionID)) as Mission | undefined;
+            if (current?.status === "active") activeNow += 1;
+          }
+          if (activeNow >= maxRunning) {
+            throw new Error(
+              `max-running: Concurrency limit reached: ${activeNow} active mission(s), maxRunning=${maxRunning}.`,
+            );
+          }
+          await tx.writeMission(updated);
+          tx.state.roster[sessionID] = { role: "worker", mission: mission.id, status: "active" };
+        },
+        { type: "mission-spawned", missionID: mission.id, sessionID, worktree: directory, branch: mission.branch },
+      );
+    } catch (error) {
+      await cleanupSpawnArtifacts(directory, sessionID);
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.startsWith("max-running:")) {
+        return fail("max-running", message.slice("max-running:".length).trim());
+      }
+      return fail("store-error", message);
+    }
+
+    try {
+      await sessions.prompt({ sessionID, text: workerBrief(updated) });
+    } catch (error) {
+      return fail(
+        "prompt-failed",
+        `Worker session ${sessionID} was created but the briefing failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    await noteProgress();
+    return {
+      ok: true,
+      message: `Spawned ${mission.id} on ${mission.branch} in ${directory}.`,
+      data: { mission: updated, sessionID, worktree: directory },
+    };
+  }
+
   const service: MissionService = {
     async importItems(input) {
       if (!options.importWorkItems) return fail("importer-disabled", "The optional work item importer is disabled.");
@@ -1003,112 +1159,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     },
 
     async spawn(input) {
-      const state = await readState();
-      if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
-      const mission = await readMission(input.missionID);
-      if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
-      if (store.isTerminalMission(mission.status)) return fail("terminal-mission", `Mission ${mission.id} is ${mission.status}.`);
-      if (mission.status === "active") return fail("already-active", `Mission ${mission.id} is already active.`);
-      if (mission.status === "completed") return fail("already-completed", `Mission ${mission.id} is already completed.`);
-      if (mission.status !== "planned" && mission.status !== "blocked" && mission.status !== "paused") {
-        return fail("not-planned", `Mission ${mission.id} is ${mission.status}.`);
-      }
-      const missions = (await store.listMissions()) as Mission[];
-      if (spawnRequiresDeps) {
-        const unmerged = unmergedDependencies(mission, missions);
-        if (unmerged.length > 0) {
-          return fail("deps-unmerged", `Mission ${mission.id} has unmerged dependencies: ${unmerged.join(", ")}.`);
-        }
-      }
-      if (ticketGraph) {
-        const active = missions.filter((entry) => entry.id !== mission.id && entry.status === "active");
-        if (activeScopeConflict(mission, active)) {
-          return fail(
-            "scope-busy",
-            `Mission ${mission.id} overlaps active mission(s): ${active.map((entry) => entry.id).join(", ")}.`,
-          );
-        }
-      }
-      const activeCount = missions.filter((entry) => entry.id !== mission.id && entry.status === "active").length;
-      if (activeCount >= maxRunning) {
-        return fail(
-          "max-running",
-          `Concurrency limit reached: ${activeCount} active mission(s), maxRunning=${maxRunning}.`,
-        );
-      }
-      const mainBranch = await git.currentBranch();
-      if (mainBranch !== state.base && (await git.dirtyFiles(store.canonical)).length > 0) {
-        return fail(
-          "base-mismatch",
-          `The main checkout is dirty and on ${mainBranch ?? "detached"}; switch to ${state.base} before spawning.`,
-        );
-      }
-      if (await git.branchExists(mission.branch)) return fail("branch-exists", `Branch already exists: ${mission.branch}`);
-
-      let directory = "";
-      try {
-        const created = await worktree.create({ name: mission.slug, ref: mission.base });
-        directory = created.directory;
-        if (!(await git.isRegisteredWorktree(directory))) {
-          await worktree.remove({ directory, force: true }).catch(() => undefined);
-          return fail("worktree-unregistered", `Created directory is not a registered git worktree: ${directory}`);
-        }
-        await git.switchNewBranch(directory, mission.branch);
-        await worktree.refresh();
-        if ((await git.currentBranch(directory)) !== mission.branch) {
-          await worktree.remove({ directory, force: true }).catch(() => undefined);
-          return fail("branch-missing", `Worktree is not on ${mission.branch}.`);
-        }
-      } catch (error) {
-        if (directory) await worktree.remove({ directory, force: true }).catch(() => undefined);
-        return fail("worktree-failed", error instanceof Error ? error.message : String(error));
-      }
-
-      let sessionID: string;
-      try {
-        sessionID = await sessions.create({
-          agent,
-          model: options.workerModel ?? input.model ?? options.model,
-          directory,
-          title: `Tower ${mission.id}: ${mission.title}`,
-          permissions: WORKER_PERMISSIONS,
-        });
-      } catch (error) {
-        await worktree.remove({ directory, force: true }).catch(() => undefined);
-        return fail("session-failed", error instanceof Error ? error.message : String(error));
-      }
-
-      const timestamp = now();
-      const updated: Mission = {
-        ...mission,
-        status: "active",
-        worktree: directory,
-        owner: sessionID,
-        updatedAt: timestamp,
-      };
-      await store.transaction(
-        async (tx) => {
-          await tx.writeMission(updated);
-          tx.state.roster[sessionID] = { role: "worker", mission: mission.id, status: "active" };
-        },
-        { type: "mission-spawned", missionID: mission.id, sessionID, worktree: directory, branch: mission.branch },
-      );
-
-      try {
-        await sessions.prompt({ sessionID, text: workerBrief(updated) });
-      } catch (error) {
-        return fail(
-          "prompt-failed",
-          `Worker session ${sessionID} was created but the briefing failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-
-      await noteProgress();
-      return {
-        ok: true,
-        message: `Spawned ${mission.id} on ${mission.branch} in ${directory}.`,
-        data: { mission: updated, sessionID, worktree: directory },
-      };
+      return withSpawnLock(() => spawnMission(input));
     },
 
     async spawnFrontier(input) {
@@ -1168,8 +1219,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       const tip = await git.head(mission.worktree);
       if (mission.kind === "survey") {
         const diff = await surveyDiff(mission);
+        if (!diff.exists) {
+          return fail("branch-missing", `Mission ${mission.id} branch ${mission.branch} does not exist.`);
+        }
         if (diff.changed.length > 0) return surveyChangeFailure(mission, diff.changed);
-        if (diff.exists && diff.tip && tip !== diff.tip) {
+        if (diff.tip && tip !== diff.tip) {
           return fail(
             "tip-moved",
             `Mission ${mission.id} worktree HEAD ${tip} does not match branch ${mission.branch} at ${diff.tip}.`,

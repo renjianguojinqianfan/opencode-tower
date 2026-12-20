@@ -135,7 +135,7 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
 
 先用 `TowerPlanItems { items }` 做全量校验和纯预览（不写状态，也不枚举 mission 或检查 git branch），再用 `{ items, apply: true }` 原子落成 mission，随后调用 `TowerSpawnFrontier`。缺 scope、未知依赖、重复 ID 或环都会整体拒绝；Tower 不推断 scope。可选本地 JSON/markdown importer 支持目录加 `pattern` 导入、跨文件 deps 和逐项来源映射；`to-tickets` 的 `#`/`##`、`**Blocked by:**`、`**Status:**` 与 `- [ ]` 格式可直接读取，但票文件没有 scope，必须在 `TowerPlanItems` 输入中显式传 `scopeMap`。它不依赖 skill 或 tracker 配置，配置与格式见 [docs/work-item-importer.md](docs/work-item-importer.md)。
 
-兼容性上，原有 build 模式的 deps 默认只 gate `TowerMerge`；`spawnRequiresDeps: true` 才让 deps gate `TowerSpawn`，ticket-graph 模式默认打开它，并让 deps gate `TowerSpawnFrontier`，因此下游必须等上游 merged 或 abandoned 才能启动。`autoSpawn` 默认 false；merge 后是否自动开启新 frontier 由该选项控制。`workItemPattern` 可作为目录导入的默认 pattern；`reviewerTimeoutMs` 控制 review retry 超时，默认 `300000`ms。`reconcile` 默认 true（设为 false 关闭自动唤醒巡检）；`reconcileIntervalMs` 默认 `60000`，最小按 `1000`ms 保护。`maxRunning` 限制同时处于 `active` 的 mission 数量（默认 `4`，必须是正整数；非法值忽略并打印 `[tower]` warning）：`TowerSpawn` 超限返回 `max-running`，`TowerSpawnFrontier` 和 `autoSpawn` 把剩余 ready mission 记入 `skipped`（reason `max-running`）；`paused`/`blocked`/`completed`/`merged`/`abandoned` 不占名额。
+兼容性上，原有 build 模式的 deps 默认只 gate `TowerMerge`；`spawnRequiresDeps: true` 才让 deps gate `TowerSpawn`，ticket-graph 模式默认打开它，并让 deps gate `TowerSpawnFrontier`，因此下游必须等上游 merged 或 abandoned 才能启动。`autoSpawn` 默认 false；merge 后是否自动开启新 frontier 由该选项控制。`workItemPattern` 可作为目录导入的默认 pattern；`reviewerTimeoutMs` 控制 review retry 超时，默认 `300000`ms。`reconcile` 默认 true（设为 false 关闭自动唤醒巡检）；`reconcileIntervalMs` 默认 `60000`，最小按 `1000`ms 保护。`maxRunning` 限制同时处于 `active` 的 mission 数量（默认 `4`，必须是正整数；非法值忽略并打印 `[tower]` warning）：`TowerSpawn` 超限返回 `max-running`，`TowerSpawnFrontier` 和 `autoSpawn` 把剩余 ready mission 记入 `skipped`（reason `max-running`）；spawn 决策按 service 串行化并在写 active 的事务内复核上限，失败时清理已创建的 worktree/session；`paused`/`blocked`/`completed`/`merged`/`abandoned` 不占名额。
 
 插件 options 还支持按角色指定模型（`variant` 可选）：
 
@@ -153,7 +153,7 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
 }
 ```
 
-`workerModel` 用于 worker spawn；`reviewerModel` 同时用于普通 reviewer 与 final reviewer。配置后分别优先于 owner 传入的模型；省略 `workerModel` 时 worker 继承 Tower 当前模型，省略 `reviewerModel` 时 reviewer 继承 Tower 当前模型。对象形状非法、`providerID`/`id` 为空字符串或 `variant` 非字符串时该选项会被忽略并打印 `[tower]` warning；`agent` 仍固定为 `general`。
+`workerModel` 用于 worker spawn；`reviewerModel` 同时用于普通 reviewer 与 final reviewer。配置后分别优先于 owner 传入的模型；省略 `workerModel` 时 worker 继承 Tower 当前模型，省略 `reviewerModel` 时 reviewer 继承 Tower 当前模型。对象形状非法、`providerID`/`id` 为空字符串或 `variant` 非字符串时该选项会被忽略并打印 `[tower]` warning；`providerID`/`id`/`variant` 都会 trim，纯空白 `variant` 视为未提供；`agent` 仍固定为 `general`。
 
 最终集成审查在所有模式下可用，不依赖 `ticketGraph` 开关：所有 mission 进入 `merged` / `abandoned` 终态后，调用 `TowerFinalize { target: "目标分支" }`。这里的 base 是集成分支；Tower 会要求集成 checkout 干净、在记录的 base 上且 HEAD 与 base tip 一致，target 分支存在且其 tip 是 base tip 的祖先。fresh 只读 reviewer 通过专用 `TowerFinalReview` 工具提交 `clean` / `hold`，`TowerStatus` 持久化并显示 `finalReview`、findings 与关票状态。
 
@@ -196,7 +196,7 @@ Tower 的协议状态在项目根目录的 `.tower/comms/`：
 
 - 一个 workspace 只能有一个 Tower owner；只能由用户通过 `/tower on` 开启，agent 不能自行进入。
 - worker/reviewer session 通过 session 级 `deny` 限制 controller 工具；工具内部还会再次校验 owner。`TowerSend` / `TowerFinding` 是共享工具，active roster 的 tower/worker/reviewer（含 final reviewer）都可用，service 层再次校验 roster。
-- mission reviewer 只能使用 `TowerReview`（deny `TowerFinalReview`）；final reviewer 只能使用 `TowerFinalReview`（deny `TowerReview`）；两者都 deny `edit`（edit 工具不可用）和 controller/worker 工具，但保留 `TowerSend` / `TowerFinding`；shell 仍可执行命令（guards 拦截 merge/rebase，并在 Tower 开启时 best-effort 拦截删除 `.tower`、主 checkout 的 `git reset --hard` 与 `git clean -f -x`），worktree 不是安全边界。
+- mission reviewer 只能使用 `TowerReview`（deny `TowerFinalReview`）；final reviewer 只能使用 `TowerFinalReview`（deny `TowerReview`）；两者都 deny `edit`（edit 工具不可用）和 controller/worker 工具，但保留 `TowerSend` / `TowerFinding`；shell 仍可执行命令（guards 拦截 merge/rebase，并在 Tower 开启时 best-effort 拦截删除 `.tower`、按 `cd`/`git -C`/`--work-tree` 解析后的主 checkout `git reset --hard` 与 `git clean -f -x`），worktree 不是安全边界。
 - worktree 只隔离写入，不是安全沙箱。
 - `TowerMerge` 要求主 checkout 在记录的 base 上，并拒绝覆盖未提交的 base 文件。
 - reviewer 的 `edit` 工具被禁用；worker 不能 merge/rebase，除非正在处理 Tower 交还的冲突。
@@ -212,7 +212,7 @@ bun run test:tui-smoke
 bun run test:ticket-graph-smoke
 ```
 
-当前单测/集成测试是 **339 pass / 0 fail / 27 files / 1827 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
+当前单测/集成测试是 **343 pass / 0 fail / 27 files / 1907 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
 
 ## 发布（维护者）
 

@@ -32,14 +32,14 @@
 - 扩展：`src/work-item.ts` + `src/graph.ts`（WorkItem 校验、frontier/blocked/wave）；`src/importer.ts` + `src/ticket-close.ts` + `src/closeout.ts`（本地 JSON/markdown 导入、关票、final 报告）；`src/scope.ts`、`src/liveness.ts`（纯函数）。
 - UI：`src/tui.tsx`（`session.panel` slot、prompt footer、`Ctrl+Shift+T`；只读）。
 - 文档：`GLOSSARY.md`（术语，命名/写文档前先读）、`docs/ticket-graph.md`、`docs/work-item-importer.md` + `docs/examples/`、`README.md`。
-- 测试/夹具：`test/`（`bun test`，339 个 / 27 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
+- 测试/夹具：`test/`（`bun test`，343 个 / 27 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
 
 ## 4. 常用命令
 
 ```bash
 bun install
 bun run typecheck                  # tsc --noEmit
-bun test                           # 339 pass / 27 files，约 50s
+bun test                           # 343 pass / 27 files，约 50s
 bun test test/mission.test.ts      # 单文件
 bun test -t "merge refuses"        # 单用例
 bun run test:tui-smoke             # 假 context 加载 TUI part，检查 slot/keymap
@@ -92,8 +92,8 @@ OPENCODE_SERVER=http://127.0.0.1:4099 OPENCODE_PASSWORD=<password> \
 - review 历史按 round 写 `reviews/history/<missionID>-r<round>.json`（同 round 覆盖幂等），损坏文件跳过/备份；reviewer brief 只带最近最多 5 轮，`retryReview` 保持旧调用兼容。
 - 精简 inbox：`TowerSend` 仅 active roster 成员可发，消息落 `.tower/comms/inbox/<id>.json`，写 `inbox-sent` 日志并 best-effort 通知 owner；`TowerMission action:"inbox"`/`"inbox-ack"` 由 owner 读取/确认（`messageID` 需安全文件名格式）；`TowerFinding` 落 `.tower/comms/findings/<id>.json` 并写 `finding-recorded` 日志，不写 inbox、不通知。没有跨 workspace/广播/线程/自动唤醒。
 - 损坏的 `state.json` / mission / review 文件会改名备份为 `*.corrupt-<timestamp>` 并跳过；state 备份失败且原文件仍在会抛 `tower-state-corrupt-unbacked` 而不恢复/覆盖；state 丢失/损坏恢复只回退 `mode:"off"` + mission 索引，base/owner/roster 仍丢失；死/过期锁通过 `<lock>.reap` 独占认领后复核再回收，活 pid 不按 mtime 回收，无法解析 pid/陈旧 reap 回退 mtime 30s；pid 复用仍可能误判为活锁。
-- 插件 options 实际只读：`ticketGraph`、`autoSpawn`、`spawnRequiresDeps`、`reviewerTimeoutMs`、`maxRunning`、`workItemImporter`、`workItemSource`、`workItemPattern`、`workerModel`、`reviewerModel`、`reconcile`、`reconcileIntervalMs`（`src/index.ts`）；`maxRunning` 必须是正整数（默认 4），非法值忽略并打 `[tower]` warning；`workerModel`/`reviewerModel` 接受 `{ providerID, id, variant? }`，非法值忽略并打 `[tower]` warning；`agent`/`model` 未暴露（`agent` 固定 `general`；未配置角色模型时回退 owner 当前 model）。
-- `guards.ts` 拦截 `shell` 工具里的 `git merge|rebase` 字符串（Tower 开启且角色/租约不符时），并 best-effort 拦截破坏性命令：任意目录 `rm` 删除 `.tower`（`tower-rm`）、主 checkout（非 `.tower/worktrees/` 槽）的 `git reset --hard`（`git-reset-hard`）与 `git clean -f -x`（`git-clean`）；session 目录查询失败时按非主 checkout 处理（只拦 `tower-rm`）。不防 `git reset --soft`、删除非 `.tower` 路径的 `rm`，也不解析任意破坏性 shell 脚本；worktree 不是安全边界。
+- 插件 options 实际只读：`ticketGraph`、`autoSpawn`、`spawnRequiresDeps`、`reviewerTimeoutMs`、`maxRunning`、`workItemImporter`、`workItemSource`、`workItemPattern`、`workerModel`、`reviewerModel`、`reconcile`、`reconcileIntervalMs`（`src/index.ts`）；`maxRunning` 必须是正整数（默认 4），非法值忽略并打 `[tower]` warning；`workerModel`/`reviewerModel` 接受 `{ providerID, id, variant? }`（trim 后返回，纯空白 `variant` 视为未提供），非法值忽略并打 `[tower]` warning；`agent`/`model` 未暴露（`agent` 固定 `general`；未配置角色模型时回退 owner 当前 model）。
+- `guards.ts` 拦截 `shell` 工具里的 `git merge|rebase` 字符串（Tower 开启且角色/租约不符时），并 best-effort 拦截破坏性命令：任意目录 `rm` 删除 `.tower`（大小写不敏感，`tower-rm`）；`git reset --hard`（`git-reset-hard`）与 `git clean -f -x`（`git-clean`）按命令段追踪 `cd`、解析 `git -C`/`--work-tree` 后的有效目标目录，仅当目标在 canonical 主 checkout 且不在 `.tower/worktrees/` 槽时拦截；`git clean` 的 `-e`/`--exclude` pattern 不参与 flag 解析。session 目录查询失败时按非主 checkout 处理（只拦 `tower-rm`）。不防 `git reset --soft`、删除非 `.tower` 路径的 `rm`，也不解析任意破坏性 shell 脚本；worktree 不是安全边界。
 - 与 Kimi Tower 的差距（artifact、完整 inbox/findings 路由、并发/限流、bashGuard 等）尚无落盘文档；对齐前先读 `E:\code\kimi-code\packages\agent-core-v2\src\features\tower\`。
 
 ## 7. 行为边界

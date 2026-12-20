@@ -6,7 +6,6 @@ import {
   detectDestructiveCommand,
   isConflictResolutionCommand,
   isForbiddenWorkerGitCommand,
-  isMainCheckoutDirectory,
   manualGitRefusal,
 } from "./guards";
 import { gitLeaseActive } from "./lease";
@@ -53,9 +52,9 @@ export function parseSessionModelOption(name: string, value: unknown): SessionMo
   }
   const providerID = record.providerID.trim();
   const id = record.id.trim();
-  const variant = record.variant !== undefined ? record.variant.trim() : undefined;
-  return variant !== undefined
-    ? { providerID, id, variant }
+  const trimmedVariant = record.variant !== undefined ? record.variant.trim() : "";
+  return trimmedVariant !== ""
+    ? { providerID, id, variant: trimmedVariant }
     : { providerID, id };
 }
 
@@ -399,8 +398,10 @@ export default Plugin.define({
       }
       // Unknown session directory is treated conservatively: only .tower deletion is
       // blocked so a worktree worker is never refused by mistake.
-      const mainCheckout = directory !== undefined && isMainCheckoutDirectory(directory, canonical);
-      const destructive = detectDestructiveCommand(command, { mainCheckout });
+      const destructive = detectDestructiveCommand(command, {
+        ...(directory !== undefined ? { sessionDirectory: directory } : {}),
+        canonical: store.canonical,
+      });
       if (destructive === "tower-rm") {
         throw new Error("Tower refused (tower-rm): do not delete .tower protocol data.");
       }
