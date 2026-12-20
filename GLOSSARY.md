@@ -45,7 +45,7 @@ _避免_：worker
 _避免_：task、job
 
 **Mission kind**：
-`build`（代码 diff + 独立 review）、`survey`（只读）或 `artifact`（人工验收）。当前只实现 build。
+`build`（代码 diff + 独立 review）、`survey`（只读、零改动、merge noop）或 `artifact`（人工验收）。当前实现 build 与 survey，artifact 未实现。
 _避免_：type
 
 **Base**：

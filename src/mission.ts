@@ -12,7 +12,9 @@ import {
   sameReviewBinding,
 } from "./store";
 import { TowerStore } from "./store";
-import { slugify, TicketGraphPlanner, type WorkItem, type WorkItemMissionPlan } from "./work-item";
+import { slugify, TicketGraphPlanner, type MissionKind, type WorkItem, type WorkItemMissionPlan } from "./work-item";
+
+export type { MissionKind } from "./work-item";
 import {
   missionGraphState,
   missionFrontier,
@@ -44,7 +46,7 @@ export interface Mission extends MissionFile {
   id: string;
   title: string;
   slug: string;
-  kind: "build";
+  kind: MissionKind;
   base: string;
   scope: string[];
   deps: string[];
@@ -106,6 +108,7 @@ export interface FinalizeResult {
 export interface MissionPlanInput {
   id: string;
   title: string;
+  kind?: MissionKind;
   scope: string[];
   deps?: string[];
   tasks?: Array<string | { id: string; text: string }>;
@@ -261,6 +264,21 @@ function briefHeader(mission: Mission): string {
 }
 
 export function workerBrief(mission: Mission): string {
+  if (mission.kind === "survey") {
+    return [
+      "You are the Tower worker for this read-only survey mission.",
+      briefHeader(mission),
+      "",
+      "Rules:",
+      "- This is a read-only survey: investigate and report only.",
+      "- Do not modify, create, or delete any files, and do not create commits; the mission branch must stay identical to base.",
+      "- Work inside the mission worktree and stay inside the listed scope.",
+      "- Do not spawn subagents and do not ask the user questions.",
+      "- Do not merge or rebase; only Tower does that.",
+      "- Use the project's existing read-only toolchain; do not install dependencies.",
+      `- When finished, call TowerComplete with missionID="${mission.id}", a summary of your findings, and tasksDone listing every task id.`,
+    ].join("\n");
+  }
   return [
     "You are the Tower worker for this mission.",
     briefHeader(mission),
@@ -424,7 +442,12 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
   const { closeFinalTickets, closedTicketPaths, finalizeData } = createCloseout({ store, closeTicket, now });
 
   async function readMission(id: string): Promise<Mission | undefined> {
-    return (await store.readMission(id)) as Mission | undefined;
+    const raw = await store.readMission(id);
+    if (!raw) return undefined;
+    return {
+      ...raw,
+      kind: raw.kind === "survey" ? "survey" : "build",
+    } as Mission;
   }
 
   async function readState(): Promise<TowerState | undefined> {
@@ -442,6 +465,31 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     if (!roster || roster.role !== "worker" || roster.status !== "active") return false;
     const inspection = await inspectSession(mission.owner).catch(() => undefined);
     return inspection?.running ?? true;
+  }
+
+  async function surveyDiff(mission: Mission): Promise<{
+    exists: boolean;
+    baseTip: string;
+    tip?: string;
+    changed: string[];
+  }> {
+    const baseTip = await git.branchTip(mission.base);
+    if (!(await git.branchExists(mission.branch))) {
+      return { exists: false, baseTip, changed: [] };
+    }
+    const tip = await git.branchTip(mission.branch);
+    if (tip === baseTip) {
+      return { exists: true, baseTip, tip, changed: [] };
+    }
+    const changed = (await git.changedFiles(baseTip, tip)).map(normalizeRepoPath);
+    return { exists: true, baseTip, tip, changed };
+  }
+
+  function surveyChangeFailure(mission: Mission, changed: string[]): { ok: false; reason: string; message: string } {
+    return fail(
+      "read-only-survey",
+      `Mission ${mission.id} is a read-only survey but branch ${mission.branch} has ${changed.length} changed file(s) vs ${mission.base}: ${changed.slice(0, 5).join(", ")}.`,
+    );
   }
 
   async function handOffToWorker(mission: Mission, text: string): Promise<void> {
@@ -681,6 +729,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (!MISSION_ID_PATTERN.test(entry.id)) return fail("invalid-id", `Invalid mission id: ${entry.id}`);
         if (seen.has(entry.id) || existingById.has(entry.id)) return fail("duplicate-id", `Mission id already exists: ${entry.id}`);
         if (!/^[\x20-\x7E]+$/.test(entry.title)) return fail("title-not-ascii", `Mission title must be ASCII: ${entry.title}`);
+        if (entry.kind !== undefined && entry.kind !== "build" && entry.kind !== "survey") {
+          return fail("invalid-kind", `Mission ${entry.id} kind must be "build" or "survey".`);
+        }
 
         const scope = normalizeScope(entry.scope);
         const scopeError = validateScope(scope);
@@ -719,7 +770,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           id: entry.id,
           title: entry.title,
           slug,
-          kind: "build",
+          kind: entry.kind ?? "build",
           base: state.base,
           scope,
           deps,
@@ -909,7 +960,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       const done = new Set(input.tasksDone ?? []);
       const open = mission.tasks.filter((task) => !task.done && !done.has(task.id));
       if (open.length > 0) return fail("open-tasks", `Incomplete tasks: ${open.map((task) => task.id).join(", ")}.`);
-      if (!(await git.hasCommitsSince(mission.base, mission.worktree))) {
+      if (mission.kind === "survey") {
+        const diff = await surveyDiff(mission);
+        if (diff.changed.length > 0) return surveyChangeFailure(mission, diff.changed);
+      } else if (!(await git.hasCommitsSince(mission.base, mission.worktree))) {
         return fail("no-commits", `No commits since ${mission.base}.`);
       }
       if (!input.summary.trim()) return fail("no-report", "A completion summary is required.");
@@ -941,6 +995,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
       const mission = await readMission(input.missionID);
       if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+      if (mission.kind === "survey") {
+        return fail("not-reviewable", `Mission ${mission.id} is a read-only survey and does not need a review.`);
+      }
       if (mission.status !== "completed") return fail("not-completed", `Mission ${mission.id} is ${mission.status}.`);
       if (!mission.completionTip) return fail("no-tip", `Mission ${mission.id} has no completion tip.`);
       const existingReview = await store.readReview(mission.id);
@@ -1117,6 +1174,45 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (!dep || (dep.status !== "merged" && dep.status !== "abandoned")) {
           return fail("deps-unmerged", `Dependency ${depID} is ${dep?.status ?? "missing"}.`);
         }
+      }
+
+      if (mission.kind === "survey") {
+        const branchExists = await git.branchExists(mission.branch);
+        let mergedTip = await git.branchTip(state.base);
+        if (branchExists) {
+          const branchOwners = ((await store.listMissions()) as Mission[]).filter(
+            (candidate) => candidate.id !== mission.id && candidate.branch === mission.branch,
+          );
+          if (branchOwners.length > 0) {
+            return fail(
+              "branch-owned",
+              `Branch ${mission.branch} is also owned by ${branchOwners.map((owner) => `${owner.id}(${owner.status})`).join(", ")}.`,
+            );
+          }
+          const diff = await surveyDiff(mission);
+          if (diff.changed.length > 0) return surveyChangeFailure(mission, diff.changed);
+          mergedTip = diff.tip ?? mergedTip;
+        }
+        const updated: Mission = {
+          ...mission,
+          status: "merged",
+          mergedAt: now(),
+          mergedTip,
+          updatedAt: now(),
+        };
+        await store.transaction(
+          async (tx) => {
+            await tx.writeMission(updated);
+            tx.state.roster[mission.owner!] = { ...worker!, status: "released" };
+          },
+          { type: "mission-merged", missionID: mission.id, branch: mission.branch, mergedTip, noop: true },
+        );
+        const advance = await advanceAfterMerge(mission.id, input.model);
+        return {
+          ok: true,
+          message: `Survey ${mission.id} merged as noop without touching ${state.base}; newly ready=${advance.newlyReady.length}, spawned=${advance.spawned.length}.`,
+          data: { mission: updated, mergedTip, ...advance },
+        };
       }
 
       if (!(await git.branchExists(mission.branch))) return fail("branch-missing", `Branch ${mission.branch} does not exist.`);
@@ -1320,6 +1416,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
       const mission = await readMission(input.missionID);
       if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+      if (mission.kind === "survey") {
+        return fail("not-rebasable", `Mission ${mission.id} is a read-only survey and cannot be rebased.`);
+      }
       if (mission.base !== state.base) {
         return fail("base-mismatch", `Mission base ${mission.base} does not match Tower base ${state.base}.`);
       }

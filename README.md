@@ -2,18 +2,18 @@
 
 Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 session 把目标拆成多个 mission，worker 在独立 git worktree 中执行，独立 reviewer 审查后，Tower 通过门禁把分支合并回本地 base。
 
-本仓库是 Tower 的独立插件实现。当前只做 **build mission**，不包含 artifact / survey。
+本仓库是 Tower 的独立插件实现。当前支持 **build mission** 与只读 **survey mission**，不包含 artifact。
 
 ## 现在能做什么
 
 - `/tower on` 把当前 session 设为该 workspace 的 Tower 主控。
-- `TowerPlan` 把目标拆成 build mission：`id`/`title`/`scope` 必填，`deps`/`tasks`/`context` 可选；scope 支持文件、目录和 glob，重叠 scope 自动加 merge dep。
-- 可选的 ticket-graph 模式直接接收中性 `WorkItem` 图（`id/title/deps/acceptance/scope/context`），先全量预览，再原子落成 mission；默认关闭。
+- `TowerPlan` 把目标拆成 mission：`id`/`title`/`scope` 必填，`kind` 可选 `"build"`（默认）或 `"survey"`（只读调研），`deps`/`tasks`/`context` 可选；scope 支持文件、目录和 glob，重叠 scope 自动加 merge dep。
+- 可选的 ticket-graph 模式直接接收中性 `WorkItem` 图（`id/title/kind?/deps/acceptance/scope/context`），先全量预览，再原子落成 mission；默认关闭。
 - `TowerSpawnFrontier` 只启动依赖已满足且没有 active scope 冲突的任务；`TowerStatus` 与 TUI 显示 frontier、blocked reason 和 wave。
 - `TowerSpawn` 为每个 mission 创建 worktree + branch，并在其中启动 worker session；ticket-graph 模式下，scope 与 active mission 重叠时拒绝为 `scope-busy`。
-- worker 完成后调用 `TowerComplete`；Tower 再启动一个只读 reviewer session，审查指定 tip。
-- `TowerMerge` 按顺序检查：mission 状态、tasks/blockers、worker 是否仍在跑、依赖、branch 归属、base 是否落后、review（必须 clean 且 merge 已批准、tip 匹配）、scope，以及主 checkout 中会被覆盖的未提交改动；合并前拒绝进行中的 merge（`repo-busy`），按评估时固定的 completion tip 执行 `git merge --no-ff`：非冲突失败返回 `merge-failed` 且不标 blocked/handoff，冲突 abort 后校验 HEAD/merge 状态/dirty 文件（校验失败返回 `recovery-required`），合并后校验失败或分支前进返回 `recovery-required`/`tip-moved` 而不误标 `merged`。
-- `TowerRebase` 处理 stale base；冲突时 abort，把 mission 标为 `blocked`，交还 worker 解决。
+- worker 完成后调用 `TowerComplete`；build mission 要求有提交，survey mission 只读、要求相对 base 零改动（跳过 `no-commits`，有改动返回 `read-only-survey`）。build mission 再由 Tower 启动一个只读 reviewer session，审查指定 tip。
+- `TowerMerge` 对 build mission 按顺序检查：mission 状态、tasks/blockers、worker 是否仍在跑、依赖、branch 归属、base 是否落后、review（必须 clean 且 merge 已批准、tip 匹配）、scope，以及主 checkout 中会被覆盖的未提交改动；合并前拒绝进行中的 merge（`repo-busy`），按评估时固定的 completion tip 执行 `git merge --no-ff`：非冲突失败返回 `merge-failed` 且不标 blocked/handoff，冲突 abort 后校验 HEAD/merge 状态/dirty 文件（校验失败返回 `recovery-required`），合并后校验失败或分支前进返回 `recovery-required`/`tip-moved` 而不误标 `merged`。survey mission 不需要 review，不调用 `git merge`、不检查 stale-base/out-of-scope/base-dirty，校验零改动后直接标 `merged`（日志 `noop: true`）。
+- `TowerRebase` 处理 build mission 的 stale base；冲突时 abort，把 mission 标为 `blocked`，交还 worker 解决；survey mission 拒绝（`not-rebasable`）。
 - `/tower teardown`（对应 `TowerTeardown`）删除可移除的 worktree；branch 和 `.tower/comms` 保留。
 - `TowerMission action:"resume"` 可在 worker 卡住或 server 重启后恢复原 session，不重复派发。
 
@@ -34,7 +34,7 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 - 多个任务必须改同一批文件；scope 重叠会自动加 merge dep，最终接近串行。
 - 需要频繁人工审批、密钥、生产操作或安全敏感变更。
 - 需要 worker 反复提问；worker/reviewer 被禁止使用 `question`。
-- 生成 artifact 或只读调研；这两类当前未实现。
+- 生成 artifact；这类当前未实现。
 
 ## 环境要求与兼容性
 
@@ -97,7 +97,7 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 review clean 才 merge；遇到 stale-base 先 rebase。
 ```
 
-主控会调用 `TowerPlan` 和 `TowerSpawn`。worker 只负责在 scope 内实现、测试、提交并调用 `TowerComplete`；reviewer 只读，通过 `TowerReview` 返回 `clean`、`hold` 或 `fix-then-merge`；只有 clean、`merge` 已批准且 tip 匹配时才允许合并。
+主控会调用 `TowerPlan` 和 `TowerSpawn`。worker 只负责在 scope 内实现、测试、提交并调用 `TowerComplete`；build mission 的 reviewer 只读，通过 `TowerReview` 返回 `clean`、`hold` 或 `fix-then-merge`；只有 clean、`merge` 已批准且 tip 匹配时才允许合并。survey mission 的 worker 只读调研并在零改动分支上调用 `TowerComplete`，`TowerMerge` 直接 noop 标记 merged，不需要 review。
 
 ### 可选 ticket-graph 模式
 
@@ -187,7 +187,7 @@ bun run test:tui-smoke
 bun run test:ticket-graph-smoke
 ```
 
-当前单测/集成测试是 **241 pass / 0 fail / 23 files / 1147 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
+当前单测/集成测试是 **250 pass / 0 fail / 23 files / 1189 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
 
 ## 发布（维护者）
 
@@ -204,7 +204,7 @@ npm 侧使用 GitHub Actions Trusted Publishing（OIDC），不需要在仓库�
 
 ## 已知边界
 
-- 只有 build mission；artifact / survey 未实现。
+- 只有 build 与 survey mission；artifact 未实现。
 - worker/reviewer 继承 Tower 当前模型；没有按角色选模型或 model pool。
 - 没有 inbox / findings 工具；`TowerMission action:"steer"` 通过 `delivery:"steer"` 注入当前 worker/reviewer 的下一步执行。
 - TUI 面板只读；没有 GUI part。

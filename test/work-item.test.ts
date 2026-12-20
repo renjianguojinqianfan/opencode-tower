@@ -53,6 +53,23 @@ describe("TicketGraphPlanner", () => {
     });
   });
 
+  test("defaults kind to build and accepts survey", () => {
+    const build = planner.preview([item()], { base: "main" });
+    expect(build.ok).toBe(true);
+    if (!build.ok) return;
+    expect(build.data.missions[0]?.kind).toBe("build");
+
+    const survey = planner.preview([item({ kind: "survey" })], { base: "main" });
+    expect(survey.ok).toBe(true);
+    if (!survey.ok) return;
+    expect(survey.data.missions[0]?.kind).toBe("survey");
+  });
+
+  test("rejects invalid kind", () => {
+    expect(reason([item({ kind: "artifact" as never })])).toBe("invalid-kind");
+    expect(reason([item({ kind: 42 as never })])).toBe("invalid-kind");
+  });
+
   test("rejects duplicate IDs", () => expect(reason([item(), item()])).toBe("duplicate-id"));
   test("rejects unknown dependencies", () => expect(reason([item({ deps: ["missing"] })])).toBe("unknown-dep"));
   test("rejects self dependencies", () => expect(reason([item({ deps: ["a"] })])).toBe("self-dep"));

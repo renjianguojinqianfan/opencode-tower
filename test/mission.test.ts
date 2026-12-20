@@ -323,6 +323,185 @@ describe("mission service", () => {
     expect(finalReviewerActions.has("edit")).toBe(true);
   });
 
+  test("plans a survey mission, persists kind, and rejects invalid kind", async () => {
+    const { store, service } = await harness();
+    const result = await service.plan({
+      missions: [
+        {
+          id: "s1",
+          title: "survey alpha",
+          kind: "survey",
+          scope: ["src/alpha.ts"],
+          tasks: ["read alpha"],
+          context: "report how alpha works",
+        },
+      ],
+    });
+    expect(result.ok).toBe(true);
+    expect(await store.readMission("s1")).toMatchObject({ status: "planned", kind: "survey" });
+
+    const invalid = await service.plan({
+      missions: [{ id: "s2", title: "bad kind", kind: "artifact" as never, scope: ["src/beta.ts"] }],
+    });
+    expect(invalid).toMatchObject({ ok: false, reason: "invalid-kind" });
+  });
+
+  test("planItems carries kind and rejects invalid-kind", async () => {
+    const { store, service } = await harness({ ticketGraph: true });
+    const items = [
+      { id: "s1", title: "survey alpha", kind: "survey" as const, acceptance: ["report"], scope: ["src/alpha.ts"] },
+    ];
+    const preview = await service.planItems({ items });
+    expect(preview.ok).toBe(true);
+    if (!preview.ok || !preview.data) return;
+    expect(preview.data.missions[0]?.kind).toBe("survey");
+
+    const invalid = await service.planItems({
+      items: [{ id: "s2", title: "bad", kind: "artifact" as never, acceptance: ["x"], scope: ["src/beta.ts"] }],
+    });
+    expect(invalid).toMatchObject({ ok: false, reason: "invalid-kind" });
+
+    const applied = await service.planItems({ items, apply: true });
+    expect(applied.ok).toBe(true);
+    expect(await store.readMission("s1")).toMatchObject({ kind: "survey" });
+  });
+
+  test("old mission data without kind defaults to build on read", async () => {
+    const { store, service } = await harness();
+    await plan(service);
+    const mission = (await store.readMission("t1")) as Mission;
+    await store.transaction(async (tx) => {
+      const { kind: _kind, ...legacy } = mission;
+      await tx.writeMission(legacy);
+    });
+    const status = await service.mission({ missionID: "t1" });
+    expect(status.ok).toBe(true);
+    if (!status.ok) return;
+    expect((status.data as { mission: Mission }).mission.kind).toBe("build");
+  });
+
+  test("survey spawns with a read-only brief, completes with zero changes, and merges as a noop", async () => {
+    const { store, service, git, sessions } = await harness();
+    const planned = await service.plan({
+      missions: [
+        {
+          id: "s1",
+          title: "read alpha",
+          kind: "survey",
+          scope: ["src/alpha.ts"],
+          tasks: ["inspect alpha"],
+        },
+      ],
+    });
+    if (!planned.ok) throw new Error(planned.message);
+    const spawned = await service.spawn({ missionID: "s1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const brief = sessions.prompts.find((prompt) => prompt.sessionID === spawned.data!.sessionID)?.text ?? "";
+    expect(brief).toContain("read-only survey");
+    expect(brief).toContain("Do not modify");
+    expect(brief).toContain("TowerComplete");
+
+    const completed = await service.complete({
+      sessionID: spawned.data.sessionID,
+      missionID: "s1",
+      summary: "alpha reads from the registry",
+      tasksDone: ["t1"],
+    });
+    expect(completed.ok).toBe(true);
+
+    const merged = await service.merge({ missionID: "s1" });
+    expect(merged.ok).toBe(true);
+    expect(git.merged).toBe(false);
+    expect(git.mergeCalls).toHaveLength(0);
+    expect(await store.readReview("s1")).toBeUndefined();
+    const mission = (await store.readMission("s1")) as Mission;
+    expect(mission.status).toBe("merged");
+    expect(mission.mergedAt).toBeTruthy();
+    expect(mission.mergedTip).toBe("tip:feat/read-alpha");
+    const log = await readFile(store.paths.log, "utf8");
+    expect(log).toContain('"noop":true');
+  });
+
+  test("survey merge also succeeds when the branch is already missing", async () => {
+    const { store, service, git } = await harness();
+    await service.plan({
+      missions: [{ id: "s1", title: "read alpha", kind: "survey", scope: ["src/alpha.ts"], tasks: ["inspect"] }],
+    });
+    const spawned = await service.spawn({ missionID: "s1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const completed = await service.complete({
+      sessionID: spawned.data.sessionID,
+      missionID: "s1",
+      summary: "done",
+      tasksDone: ["t1"],
+    });
+    if (!completed.ok) throw new Error(completed.message);
+    git.branches.delete("feat/read-alpha");
+
+    const merged = await service.merge({ missionID: "s1" });
+    expect(merged.ok).toBe(true);
+    expect(git.merged).toBe(false);
+    const mission = (await store.readMission("s1")) as Mission;
+    expect(mission.status).toBe("merged");
+    expect(mission.mergedTip).toBe("base-tip");
+  });
+
+  test("survey rejects file changes at complete and merge, and refuses review and rebase", async () => {
+    const { service, git } = await harness();
+    await service.plan({
+      missions: [{ id: "s1", title: "read alpha", kind: "survey", scope: ["src/alpha.ts"], tasks: ["inspect"] }],
+    });
+    const spawned = await service.spawn({ missionID: "s1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+
+    git.changed = ["src/alpha.ts"];
+    expect(
+      await service.complete({
+        sessionID: spawned.data.sessionID,
+        missionID: "s1",
+        summary: "changed a file",
+        tasksDone: ["t1"],
+      }),
+    ).toMatchObject({ ok: false, reason: "read-only-survey" });
+
+    git.changed = [];
+    const completed = await service.complete({
+      sessionID: spawned.data.sessionID,
+      missionID: "s1",
+      summary: "done",
+      tasksDone: ["t1"],
+    });
+    if (!completed.ok) throw new Error(completed.message);
+
+    git.changed = ["src/alpha.ts"];
+    expect(await service.merge({ missionID: "s1" })).toMatchObject({ ok: false, reason: "read-only-survey" });
+    expect(await service.requestReview({ missionID: "s1" })).toMatchObject({ ok: false, reason: "not-reviewable" });
+    expect(await service.rebase({ missionID: "s1" })).toMatchObject({ ok: false, reason: "not-rebasable" });
+    expect(git.merged).toBe(false);
+  });
+
+  test("survey rejects a branch tip equal to base even when changedFiles would report changes", async () => {
+    const { service, git } = await harness();
+    await service.plan({
+      missions: [{ id: "s1", title: "read alpha", kind: "survey", scope: ["src/alpha.ts"], tasks: ["inspect"] }],
+    });
+    const spawned = await service.spawn({ missionID: "s1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    git.branchTips.set("feat/read-alpha", "base-tip");
+    git.changed = ["src/alpha.ts"];
+
+    const completed = await service.complete({
+      sessionID: spawned.data.sessionID,
+      missionID: "s1",
+      summary: "done",
+      tasksDone: ["t1"],
+    });
+    expect(completed.ok).toBe(true);
+    const merged = await service.merge({ missionID: "s1" });
+    expect(merged.ok).toBe(true);
+    expect(git.merged).toBe(false);
+  });
+
   test("worker briefing stays project-generic", async () => {
     const { service, store } = await harness();
     await plan(service);

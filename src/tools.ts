@@ -40,6 +40,7 @@ const MISSION_INPUT = {
   properties: {
     id: { type: "string" },
     title: { type: "string" },
+    kind: { type: "string", enum: ["build", "survey"] },
     scope: { type: "array", items: { type: "string" } },
     deps: { type: "array", items: { type: "string" } },
     tasks: {
@@ -67,6 +68,7 @@ const WORK_ITEM_INPUT = {
   properties: {
     id: { type: "string" },
     title: { type: "string" },
+    kind: { type: "string", enum: ["build", "survey"] },
     deps: { type: "array", items: { type: "string" } },
     acceptance: { type: "array", items: { type: "string" } },
     scope: { type: "array", items: { type: "string" } },
@@ -86,7 +88,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerPlan",
       description:
-        "Tower controller only. Create build missions with scope, tasks, and deps. Overlapping scopes get an automatic merge dep.",
+        "Tower controller only. Create build or survey missions with scope, tasks, and deps. Survey missions are read-only and merge as a noop. Overlapping scopes get an automatic merge dep.",
       input: {
         type: "object",
         properties: {
@@ -209,7 +211,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerMerge",
       description:
-        "Tower controller only. Merge a completed, clean-reviewed mission into the base with --no-ff after all gates pass.",
+        "Tower controller only. Merge a completed, clean-reviewed build mission into the base with --no-ff after all gates pass; survey missions merge as a noop without review or git merge.",
       input: {
         type: "object",
         properties: { missionID: { type: "string" } },
@@ -297,7 +299,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerComplete",
       description:
-        "Worker only. Report a clean, committed worktree and mark every task done. Tower is woken automatically.",
+        "Worker only. Report a clean, committed worktree (or zero-diff survey branch) and mark every task done. Tower is woken automatically.",
       input: {
         type: "object",
         properties: {
