@@ -396,15 +396,21 @@ describe("mission service", () => {
     expect(workerActions.has("TowerReview")).toBe(true);
     expect(workerActions.has("TowerFinalReview")).toBe(true);
     expect(workerActions.has("TowerComplete")).toBe(false);
+    expect(workerActions.has("TowerSend")).toBe(false);
+    expect(workerActions.has("TowerFinding")).toBe(false);
     expect(reviewerActions.has("TowerMission")).toBe(true);
     expect(reviewerActions.has("TowerComplete")).toBe(true);
     expect(reviewerActions.has("TowerFinalReview")).toBe(true);
     expect(reviewerActions.has("TowerReview")).toBe(false);
+    expect(reviewerActions.has("TowerSend")).toBe(false);
+    expect(reviewerActions.has("TowerFinding")).toBe(false);
     expect(reviewerActions.has("edit")).toBe(true);
     expect(finalReviewerActions.has("TowerMission")).toBe(true);
     expect(finalReviewerActions.has("TowerComplete")).toBe(true);
     expect(finalReviewerActions.has("TowerReview")).toBe(true);
     expect(finalReviewerActions.has("TowerFinalReview")).toBe(false);
+    expect(finalReviewerActions.has("TowerSend")).toBe(false);
+    expect(finalReviewerActions.has("TowerFinding")).toBe(false);
     expect(finalReviewerActions.has("edit")).toBe(true);
   });
 
@@ -2823,5 +2829,175 @@ describe("mission service", () => {
     if (!submitted.ok || !submitted.data) return;
     expect(submitted.data.finalReview.findings).toEqual(["legacy note", finding]);
     expect(submitted.data.report.findings).toEqual(["legacy note", finding]);
+  });
+
+  test("TowerSend writes an inbox message, logs it, and notifies the owner for an active worker", async () => {
+    const { service, store, notifications } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const workerID = spawned.data.sessionID;
+
+    const sent = await service.sendMessage({
+      sessionID: workerID,
+      subject: "Need input",
+      body: "Found an API mismatch",
+    });
+    expect(sent.ok).toBe(true);
+    if (!sent.ok) return;
+    const id = sent.data!.id;
+    const inbox = await store.listInbox();
+    expect(inbox).toHaveLength(1);
+    expect(inbox[0]).toMatchObject({
+      id,
+      from: workerID,
+      fromRole: "worker",
+      missionID: "t1",
+      subject: "Need input",
+      body: "Found an API mismatch",
+      read: false,
+    });
+    expect(notifications.at(-1)).toBe(
+      `Inbox message from worker ${workerID}: Need input\nFound an API mismatch`,
+    );
+    expect(await readFile(store.paths.log, "utf8")).toContain("inbox-sent");
+  });
+
+  test("TowerSend allows tower, reviewer, and final reviewer roster entries and validates input", async () => {
+    const { service, store, failNotify } = await harness();
+    await store.updateState((state) => {
+      state.roster["ses_reviewer"] = { role: "reviewer", mission: "m1", status: "active" };
+      state.roster["ses_final"] = { role: "reviewer", mission: null, status: "active" };
+      state.roster["ses_released"] = { role: "worker", mission: "m1", status: "released" };
+    });
+    failNotify("notify down");
+    expect((await service.sendMessage({ sessionID: "ses_tower", subject: "note", body: "from tower" })).ok).toBe(true);
+    expect((await service.sendMessage({ sessionID: "ses_reviewer", subject: "r", body: "b" })).ok).toBe(true);
+    expect((await service.sendMessage({ sessionID: "ses_final", subject: "f", body: "b" })).ok).toBe(true);
+    const messages = await store.listInbox();
+    expect(messages.map((message) => message.fromRole)).toEqual(["tower", "reviewer", "reviewer"]);
+    expect(messages[1]?.missionID).toBe("m1");
+    expect(messages[2]?.missionID).toBeUndefined();
+
+    expect(await service.sendMessage({ sessionID: "ses_unknown", subject: "s", body: "b" })).toMatchObject({
+      ok: false,
+      reason: "not-roster",
+    });
+    expect(await service.sendMessage({ sessionID: "ses_released", subject: "s", body: "b" })).toMatchObject({
+      ok: false,
+      reason: "not-roster",
+    });
+    expect(await service.sendMessage({ sessionID: "ses_tower", subject: "   ", body: "b" })).toMatchObject({
+      ok: false,
+      reason: "invalid-input",
+    });
+    expect(await service.sendMessage({ sessionID: "ses_tower", subject: "s", body: "" })).toMatchObject({
+      ok: false,
+      reason: "invalid-input",
+    });
+    await store.updateState((state) => {
+      state.mode = "off";
+    });
+    expect(await service.sendMessage({ sessionID: "ses_tower", subject: "s", body: "b" })).toMatchObject({
+      ok: false,
+      reason: "mode-off",
+    });
+  });
+
+  test("TowerMission inbox lists messages, acks them, and validates messageID and text", async () => {
+    const { service, store } = await harness();
+    const first = await service.sendMessage({ sessionID: "ses_tower", subject: "first", body: "one" });
+    const second = await service.sendMessage({ sessionID: "ses_tower", subject: "second", body: "two" });
+    if (!first.ok || !second.ok) throw new Error("send failed");
+    const firstID = first.data!.id;
+    const secondID = second.data!.id;
+
+    const listed = await service.mission({ action: "inbox" });
+    expect(listed.ok).toBe(true);
+    if (!listed.ok) return;
+    expect(listed.data).toMatchObject({ unread: 2, total: 2 });
+    const data = listed.data as { messages: Array<{ id: string }> };
+    expect(data.messages.map((message) => message.id)).toEqual([firstID, secondID]);
+
+    const acked = await service.mission({ action: "inbox-ack", messageID: firstID });
+    expect(acked).toMatchObject({ ok: true, data: { id: firstID, unread: 1 } });
+    expect((await store.listInbox()).find((message) => message.id === firstID)?.read).toBe(true);
+    const after = await service.mission({ action: "inbox" });
+    expect(after.ok && (after.data as { unread: number }).unread).toBe(1);
+
+    expect(await service.mission({ action: "inbox-ack", messageID: "missing-id" })).toMatchObject({
+      ok: false,
+      reason: "not-found",
+    });
+    expect(await service.mission({ action: "inbox-ack" })).toMatchObject({
+      ok: false,
+      reason: "missing-message",
+    });
+    expect(await service.mission({ action: "inbox-ack", messageID: "../bad" })).toMatchObject({
+      ok: false,
+      reason: "invalid-input",
+    });
+    expect(await service.mission({ action: "inbox", text: "hello" })).toMatchObject({
+      ok: false,
+      reason: "invalid-input",
+    });
+  });
+
+  test("TowerFinding records structured findings, logs them, and rejects invalid or non-roster input", async () => {
+    const { service, store, notifications } = await harness();
+    const finding = {
+      type: "vuln" as const,
+      title: "Path traversal",
+      severity: "high",
+      summary: "unsafe join",
+      location: "src/store.ts",
+      details: "ids are not validated",
+      suggestedFix: "validate ids",
+    };
+    const recorded = await service.recordFinding({ sessionID: "ses_tower", finding });
+    expect(recorded.ok).toBe(true);
+    if (!recorded.ok) return;
+    const id = recorded.data!.id;
+    const stored = await store.listFindings();
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ id, from: "ses_tower", fromRole: "tower", ...finding });
+    expect(await store.listInbox()).toEqual([]);
+    expect(notifications).toEqual([]);
+    expect(await readFile(store.paths.log, "utf8")).toContain("finding-recorded");
+
+    await store.updateState((state) => {
+      state.roster["ses_worker"] = { role: "worker", mission: "m1", status: "active" };
+    });
+    const workerFinding = await service.recordFinding({ sessionID: "ses_worker", finding });
+    expect(workerFinding.ok).toBe(true);
+    if (!workerFinding.ok) return;
+    expect((await store.listFindings()).find((entry) => entry.id === workerFinding.data!.id)).toMatchObject({
+      from: "ses_worker",
+      fromRole: "worker",
+      missionID: "m1",
+    });
+
+    expect(
+      await service.recordFinding({
+        sessionID: "ses_tower",
+        finding: { type: "nope", title: "x", details: "d" } as never,
+      }),
+    ).toMatchObject({ ok: false, reason: "invalid-findings" });
+    expect(
+      await service.recordFinding({
+        sessionID: "ses_tower",
+        finding: { type: "bug", title: "x", details: "d", extra: true } as never,
+      }),
+    ).toMatchObject({ ok: false, reason: "invalid-findings" });
+    expect(
+      await service.recordFinding({
+        sessionID: "ses_tower",
+        finding: { type: "bug", title: "x", details: "   " },
+      }),
+    ).toMatchObject({ ok: false, reason: "invalid-input" });
+    expect(await service.recordFinding({ sessionID: "ses_unknown", finding })).toMatchObject({
+      ok: false,
+      reason: "not-roster",
+    });
   });
 });

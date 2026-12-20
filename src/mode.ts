@@ -45,6 +45,7 @@ export interface TowerStatus {
   nextWave?: number | null;
   counts?: { ready: number; active: number; blocked: number; merged: number };
   finalReview?: FinalReviewRecord | null;
+  inboxUnread?: number;
   roster: Record<string, RosterEntry>;
   recoveredAt?: string;
   runtimeWarning?: string;
@@ -207,6 +208,7 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
       const state = await store.readState();
       const missions: MissionFile[] = await store.listMissions();
       const reviews = await Promise.all(missions.map((mission) => store.readReview(mission.id)));
+      const inboxUnread = (await store.listInbox()).filter((message) => !message.read).length;
       const graphMissions: GraphMission[] = missions.map((mission, index) => ({
         id: mission.id,
         status: mission.status,
@@ -259,6 +261,7 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
         }),
         roster: state?.roster ?? {},
         recoveredAt: state?.recoveredAt,
+        ...(inboxUnread > 0 ? { inboxUnread } : {}),
         ...(deathWarnings.length > 0 ? { deathWarnings } : {}),
         ...(options.versionWarning ? { runtimeWarning: options.versionWarning } : {}),
         commsDir: store.paths.comms,

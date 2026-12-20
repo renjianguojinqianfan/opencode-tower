@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, open, readFile, readdir, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { shouldRetryLockOpen, TowerStore } from "../src/store";
+import { shouldRetryLockOpen, TowerStore, type InboxMessage, type StoredFinding } from "../src/store";
 
 const dirs: string[] = [];
 
@@ -313,6 +313,74 @@ describe("TowerStore", () => {
     const history = await store.listReviewHistory("m1");
     expect(history.map((review) => review.round)).toEqual([1]);
     expect(await store.listReviewHistory("m2")).toEqual([]);
+  });
+
+  test("writeInbox, listInbox, and markInboxRead round-trip and skip corrupt entries", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir);
+    const first: InboxMessage = {
+      id: "m-1",
+      from: "ses_worker",
+      fromRole: "worker",
+      missionID: "m1",
+      subject: "first",
+      body: "body one",
+      sentAt: "2026-01-01T00:00:02.000Z",
+      read: false,
+    };
+    const second: InboxMessage = {
+      id: "m-2",
+      from: "ses_tower",
+      fromRole: "tower",
+      subject: "second",
+      body: "body two",
+      sentAt: "2026-01-01T00:00:01.000Z",
+      read: false,
+    };
+    await store.writeInbox(first);
+    await store.writeInbox(second);
+    await mkdir(store.paths.inbox, { recursive: true });
+    await writeFile(join(store.paths.inbox, "corrupt.json"), "{broken", "utf8");
+    await writeFile(join(store.paths.inbox, "bad.json"), JSON.stringify({ id: "bad" }), "utf8");
+
+    const inbox = await store.listInbox();
+    expect(inbox.map((message) => message.id)).toEqual(["m-2", "m-1"]);
+    expect(await store.markInboxRead("m-1")).toBe(true);
+    expect((await store.listInbox()).find((message) => message.id === "m-1")?.read).toBe(true);
+    expect(await store.markInboxRead("m-1")).toBe(true);
+    expect(await store.markInboxRead("missing")).toBe(false);
+    expect(await store.markInboxRead("../escape")).toBe(false);
+    await expect(store.writeInbox({ ...first, id: "../escape" })).rejects.toThrow("invalid inbox id");
+  });
+
+  test("writeFinding and listFindings persist structured findings and skip corrupt entries", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir);
+    const finding: StoredFinding = {
+      id: "f-1",
+      from: "ses_worker",
+      fromRole: "worker",
+      missionID: "m1",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      type: "bug",
+      title: "Broken edge",
+      severity: "high",
+      summary: "null deref",
+      location: "src/a.ts",
+      details: "deref when x is null",
+      suggestedFix: "guard x",
+    };
+    await store.writeFinding(finding);
+    await mkdir(store.paths.findings, { recursive: true });
+    await writeFile(join(store.paths.findings, "corrupt.json"), "{broken", "utf8");
+    await writeFile(
+      join(store.paths.findings, "invalid.json"),
+      JSON.stringify({ id: "f-2", from: "ses_worker", fromRole: "worker", createdAt: "2026-01-01T00:00:00.000Z" }),
+      "utf8",
+    );
+
+    expect(await store.listFindings()).toEqual([finding]);
+    await expect(store.writeFinding({ ...finding, id: "../escape" })).rejects.toThrow("invalid finding id");
   });
 
   test("refuses to recover corrupt state when backup fails and the source remains", async () => {

@@ -1,14 +1,18 @@
-import { formatFinding, validateFindings, type ReviewFinding } from "./findings";
+import { randomBytes } from "node:crypto";
+import { formatFinding, validateFinding, validateFindings, type Finding, type ReviewFinding } from "./findings";
 import { isValidBranchName, type GitPort } from "./git";
 import { basename } from "node:path";
 import { classifyWakeFailure, parseRetryAfterMs, wakeBackoffDelayMs } from "./backoff";
 import { TOWER_TOOLS } from "./roles";
 import {
   MISSION_ID_PATTERN,
+  SAFE_ID_PATTERN,
   type FinalReviewRecord,
+  type InboxMessage,
   type MissionFile,
   type ReviewBinding,
   type ReviewFile,
+  type StoredFinding,
   type TowerAutoWakeState,
   type TowerState,
   type TowerTransaction,
@@ -449,7 +453,9 @@ export type MissionAction =
   | "abandon"
   | "pause"
   | "retry-review"
-  | "transcript";
+  | "transcript"
+  | "inbox"
+  | "inbox-ack";
 
 export const MAX_AUTO_WAKES = 8;
 export const AUTO_WAKE_COOLDOWN_MS = 300_000;
@@ -515,8 +521,11 @@ export interface MissionService {
     missionID?: string;
     action?: MissionAction;
     text?: string;
+    messageID?: string;
     model?: SessionModel;
   }): Promise<ServiceResult>;
+  sendMessage(input: { sessionID: string; subject: string; body: string }): Promise<ServiceResult<{ id: string }>>;
+  recordFinding(input: { sessionID: string; finding: Finding }): Promise<ServiceResult<{ id: string }>>;
   resume(input: { missionID: string }): Promise<ServiceResult>;
   abandon(input: { missionID: string }): Promise<ServiceResult<{ mission: Mission }>>;
   pause(input: { missionID: string }): Promise<ServiceResult<{ mission: Mission }>>;
@@ -560,6 +569,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
 
   async function readState(): Promise<TowerState | undefined> {
     return store.readState();
+  }
+
+  function newRecordID(): string {
+    return `${Date.now()}-${randomBytes(4).toString("hex")}`;
   }
 
   async function inspectSession(sessionID: string): Promise<SessionInspection | undefined> {
@@ -1186,6 +1199,87 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       await notifyTower(`Mission ${mission.id} completed at ${tip}: ${updated.completionReport}`);
       await noteProgress();
       return { ok: true, message: `Mission ${mission.id} completed at ${tip}.`, data: { mission: updated, tip } };
+    },
+
+    async sendMessage(input) {
+      if (typeof input.subject !== "string" || input.subject.trim() === "") {
+        return fail("invalid-input", "A non-empty subject is required.");
+      }
+      if (typeof input.body !== "string" || input.body.trim() === "") {
+        return fail("invalid-input", "A non-empty body is required.");
+      }
+      const state = await readState();
+      if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
+      const entry = state.roster[input.sessionID];
+      if (!entry || entry.status !== "active") {
+        return fail("not-roster", `Session ${input.sessionID} is not an active Tower roster member.`);
+      }
+      const id = newRecordID();
+      const message: InboxMessage = {
+        id,
+        from: input.sessionID,
+        fromRole: entry.role,
+        ...(entry.mission ? { missionID: entry.mission } : {}),
+        subject: input.subject.trim(),
+        body: input.body.trim(),
+        sentAt: now(),
+        read: false,
+      };
+      await store.writeInbox(message);
+      await store.appendLog({
+        type: "inbox-sent",
+        id,
+        from: input.sessionID,
+        fromRole: entry.role,
+        ...(message.missionID ? { missionID: message.missionID } : {}),
+        subject: message.subject,
+      });
+      await notifyTower(
+        `Inbox message from ${entry.role} ${input.sessionID}: ${message.subject}\n${message.body}`,
+      ).catch(() => undefined);
+      return {
+        ok: true,
+        message: `Sent inbox message ${id} from ${entry.role} ${input.sessionID}.`,
+        data: { id },
+      };
+    },
+
+    async recordFinding(input) {
+      const validated = validateFinding(input.finding);
+      if (typeof validated === "string") return fail("invalid-findings", validated);
+      if (typeof validated.details !== "string" || validated.details.trim() === "") {
+        return fail("invalid-input", "details is required and must be a non-empty string.");
+      }
+      const state = await readState();
+      if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
+      const entry = state.roster[input.sessionID];
+      if (!entry || entry.status !== "active") {
+        return fail("not-roster", `Session ${input.sessionID} is not an active Tower roster member.`);
+      }
+      const id = newRecordID();
+      const record: StoredFinding = {
+        id,
+        from: input.sessionID,
+        fromRole: entry.role,
+        ...(entry.mission ? { missionID: entry.mission } : {}),
+        createdAt: now(),
+        ...validated,
+      };
+      await store.writeFinding(record);
+      await store.appendLog({
+        type: "finding-recorded",
+        id,
+        from: input.sessionID,
+        fromRole: entry.role,
+        ...(record.missionID ? { missionID: record.missionID } : {}),
+        findingType: validated.type,
+        title: validated.title,
+      });
+      return {
+        ok: true,
+        message: `Recorded ${validated.type} finding ${id} from ${entry.role} ${input.sessionID}: ${validated.title}`,
+        data: { id },
+      };
     },
 
     async requestReview(input) {
@@ -2070,6 +2164,8 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         "pause",
         "retry-review",
         "transcript",
+        "inbox",
+        "inbox-ack",
       ];
       if (action !== undefined && !validActions.includes(action)) {
         return fail("invalid-action", `Unknown mission action: ${String(action)}.`);
@@ -2098,6 +2194,30 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           ok: true,
           message: `Transcript for ${mission.id} (${mission.owner}): ${lines.length} line(s).`,
           data: { missionID: mission.id, sessionID: mission.owner, lines },
+        };
+      }
+      if (action === "inbox") {
+        const messages = await store.listInbox();
+        const unread = messages.filter((message) => !message.read).length;
+        return {
+          ok: true,
+          message: `${messages.length} inbox message(s), ${unread} unread.`,
+          data: { unread, total: messages.length, messages },
+        };
+      }
+      if (action === "inbox-ack") {
+        const messageID = input.messageID?.trim() ?? "";
+        if (messageID === "") return fail("missing-message", "messageID is required for action inbox-ack.");
+        if (!SAFE_ID_PATTERN.test(messageID)) {
+          return fail("invalid-input", `Invalid messageID: ${messageID}`);
+        }
+        const found = await store.markInboxRead(messageID);
+        if (!found) return fail("not-found", `Inbox message not found: ${messageID}`);
+        const unread = (await store.listInbox()).filter((message) => !message.read).length;
+        return {
+          ok: true,
+          message: `Acknowledged inbox message ${messageID}; ${unread} unread remain.`,
+          data: { id: messageID, unread },
         };
       }
       if (action === "review" || action === "resume" || action === "pause" || action === "abandon" || action === "retry-review") {

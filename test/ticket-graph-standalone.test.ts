@@ -218,6 +218,7 @@ test("context hook exposes only the role-appropriate Tower tool", async () => {
     await store.updateState((state) => {
       state.roster["ses_final"] = { role: "reviewer", mission: null, status: "active" };
       state.roster["ses_review"] = { role: "reviewer", mission: "m1", status: "active" };
+      state.roster["ses_worker"] = { role: "worker", mission: "m1", status: "active" };
       state.finalReview = {
         target: "target",
         targetTip: "target-tip",
@@ -233,13 +234,62 @@ test("context hook exposes only the role-appropriate Tower tool", async () => {
     const allTools = [...ALL_TOWER_TOOLS, "subagent", "question"];
 
     const finalReviewer = await loaded.context("ses_final", allTools);
-    expect(Object.keys(finalReviewer.tools).sort()).toEqual(["TowerFinalReview"]);
+    expect(Object.keys(finalReviewer.tools).sort()).toEqual([
+      "TowerFinalReview",
+      "TowerFinding",
+      "TowerSend",
+    ]);
 
     const reviewer = await loaded.context("ses_review", allTools);
-    expect(Object.keys(reviewer.tools).sort()).toEqual(["TowerReview"]);
+    expect(Object.keys(reviewer.tools).sort()).toEqual(["TowerFinding", "TowerReview", "TowerSend"]);
+
+    const worker = await loaded.context("ses_worker", allTools);
+    expect(Object.keys(worker.tools).sort()).toEqual(["TowerComplete", "TowerFinding", "TowerSend"]);
 
     const outsider = await loaded.context("ses_outsider", allTools);
     expect(Object.keys(outsider.tools).sort()).toEqual(["question", "subagent"]);
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("TowerSend and TowerFinding work for active roster workers without owner access", async () => {
+  const loaded = await load();
+  try {
+    const store = new TowerStore(loaded.dir);
+    await store.updateState((state) => {
+      state.roster["ses_worker"] = { role: "worker", mission: "m1", status: "active" };
+    });
+    const sent = await loaded.tools.get("TowerSend")!.execute(
+      { subject: "Need input", body: "please check" },
+      { sessionID: "ses_worker" },
+    );
+    expect(sent.content).toContain("Sent inbox message");
+    expect((await store.listInbox())[0]).toMatchObject({
+      from: "ses_worker",
+      fromRole: "worker",
+      missionID: "m1",
+      subject: "Need input",
+      body: "please check",
+      read: false,
+    });
+    expect(loaded.syntheticTexts.at(-1)).toContain(
+      "Inbox message from worker ses_worker: Need input\nplease check",
+    );
+
+    const finding = await loaded.tools.get("TowerFinding")!.execute(
+      { type: "bug", title: "Broken", details: "details here" },
+      { sessionID: "ses_worker" },
+    );
+    expect(finding.content).toContain("Recorded bug finding");
+    expect((await store.listFindings())[0]).toMatchObject({
+      from: "ses_worker",
+      fromRole: "worker",
+      missionID: "m1",
+      type: "bug",
+      title: "Broken",
+      details: "details here",
+    });
   } finally {
     await loaded.cleanup();
   }

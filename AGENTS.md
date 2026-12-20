@@ -5,7 +5,7 @@
 ## 1. 快照
 
 - **是什么**：OpenCode V2 插件（TypeScript ESM 包），不是 Kimi 内部 feature，也不是 opencode 源码子包。
-- **目标与现状**：main session 作控制塔，worker 在独立 git worktree + branch 执行，独立 reviewer 审查后由 Tower 通过门禁合并回本地 base。**当前实现 build 与只读 survey mission**（artifact 未实现）；final review + 关票对所有模式可用（只对 ticket-backed mission 关票），另有可选 ticket-graph 模式（WorkItem → mission、frontier/wave）、死亡诊断、worker transcript 查询、reconcile 自动唤醒 + wake backoff 和只读 TUI 面板。
+- **目标与现状**：main session 作控制塔，worker 在独立 git worktree + branch 执行，独立 reviewer 审查后由 Tower 通过门禁合并回本地 base。**当前实现 build 与只读 survey mission**（artifact 未实现）；final review + 关票对所有模式可用（只对 ticket-backed mission 关票），另有可选 ticket-graph 模式（WorkItem → mission、frontier/wave）、结构化 findings（review/final review/`TowerFinding`）、review 历史归档（每轮完成 review 存 `reviews/history/`，reviewer brief 带最近 5 轮）、精简 inbox（`TowerSend` + `TowerMission action:"inbox"/"inbox-ack"`）、死亡诊断、worker transcript 查询、reconcile 自动唤醒 + wake backoff 和只读 TUI 面板。
 - **事实源**：OpenCode 文档 <https://opencode.ai/docs/build/plugins> 与 `@opencode/plugin@2.6.4` 类型；Kimi 行为参考 `E:\code\kimi-code\docs\zh\guides\tower.md` 和 `packages/agent-core-v2/src/features/tower/`（只读）。
 - **环境**：Windows + bash；本机 `opencode --version` 为 v2.6.3（2026-12-18 查）；依赖/类型按 `@opencode/plugin@2.6.4`（`package.json` `^2.6.4`，node_modules 实装 2.6.4）；Bun / Node 可用。
 
@@ -27,19 +27,19 @@
 
 ## 3. 目录与文件
 
-- 入口：`src/index.ts`（`Plugin.define`，装配 13 个 `Tower*` 工具、`/tower` 命令、context hook、shell guard、lifecycle 事件）；`src/tools.ts` + `src/roles.ts`（工具 schema、owner/roster 校验、角色白名单）；`src/mode.ts` + `src/command.ts`（`/tower on|off|status|teardown|<base>`）。
-- 核心：`src/mission.ts`（最大文件 ~2.2k 行，状态机与门禁：plan/spawn/complete/review/merge/rebase/teardown/status/finalize/reconcile/noteWakeFailure）；`src/store.ts`（`.tower/comms` 锁、原子写、事务回滚、state 恢复）；`src/git.ts` + `src/lease.ts` + `src/guards.ts`（git 端口、merge/rebase 租约、手工 git 拦截）；`src/backoff.ts`（wake failure 分类与退避纯函数）、`src/transcript.ts`（transcript 格式化纯函数）。
+- 入口：`src/index.ts`（`Plugin.define`，装配 15 个 `Tower*` 工具、`/tower` 命令、context hook、shell guard、lifecycle 事件）；`src/tools.ts` + `src/roles.ts`（工具 schema、owner/roster 校验、角色白名单；`TowerSend`/`TowerFinding` 为 tower/worker/reviewer/final reviewer 共享工具）；`src/mode.ts` + `src/command.ts`（`/tower on|off|status|teardown|<base>`，status 在 `inboxUnread > 0` 时显示 `inbox: N unread`）。
+- 核心：`src/mission.ts`（最大文件 ~2.2k 行，状态机与门禁：plan/spawn/complete/review/merge/rebase/teardown/status/finalize/reconcile/noteWakeFailure/sendMessage/recordFinding/inbox 动作）；`src/store.ts`（`.tower/comms` 锁、原子写、事务回滚、state 恢复、review 历史 `reviews/history/`、`inbox/`、`findings/`）；`src/findings.ts`（结构化 `Finding` 类型、`validateFinding`、`validateFindings`、`formatFinding`）；`src/git.ts` + `src/lease.ts` + `src/guards.ts`（git 端口、merge/rebase 租约、手工 git 拦截）；`src/backoff.ts`（wake failure 分类与退避纯函数）、`src/transcript.ts`（transcript 格式化纯函数）。
 - 扩展：`src/work-item.ts` + `src/graph.ts`（WorkItem 校验、frontier/blocked/wave）；`src/importer.ts` + `src/ticket-close.ts` + `src/closeout.ts`（本地 JSON/markdown 导入、关票、final 报告）；`src/scope.ts`、`src/liveness.ts`（纯函数）。
 - UI：`src/tui.tsx`（`session.panel` slot、prompt footer、`Ctrl+Shift+T`；只读）。
 - 文档：`GLOSSARY.md`（术语，命名/写文档前先读）、`docs/ticket-graph.md`、`docs/work-item-importer.md` + `docs/examples/`、`README.md`。
-- 测试/夹具：`test/`（`bun test`，318 个 / 26 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
+- 测试/夹具：`test/`（`bun test`，339 个 / 27 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
 
 ## 4. 常用命令
 
 ```bash
 bun install
 bun run typecheck                  # tsc --noEmit
-bun test                           # 318 pass / 26 files，约 50s
+bun test                           # 339 pass / 27 files，约 50s
 bun test test/mission.test.ts      # 单文件
 bun test -t "merge refuses"        # 单用例
 bun run test:tui-smoke             # 假 context 加载 TUI part，检查 slot/keymap
@@ -88,10 +88,13 @@ OPENCODE_SERVER=http://127.0.0.1:4099 OPENCODE_PASSWORD=<password> \
 
 - 只实现 build 与 survey；artifact 未实现（无类型、无门禁，README 已声明）。
 - review waiver 只覆盖 Tower 发起的无冲突 rebase；冲突解决、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不会豁免重审。
+- 结构化 findings 只在 review/final review/`TowerFinding` 接受 `{type,title,severity?,summary?,location?,details?,suggestedFix?}`（旧 string 仍兼容），未知 type/缺 title/额外字段返回 `invalid-findings`；`TowerFinding` 另要求非空 `details`（否则 `invalid-input`）。
+- review 历史按 round 写 `reviews/history/<missionID>-r<round>.json`（同 round 覆盖幂等），损坏文件跳过/备份；reviewer brief 只带最近最多 5 轮，`retryReview` 保持旧调用兼容。
+- 精简 inbox：`TowerSend` 仅 active roster 成员可发，消息落 `.tower/comms/inbox/<id>.json`，写 `inbox-sent` 日志并 best-effort 通知 owner；`TowerMission action:"inbox"`/`"inbox-ack"` 由 owner 读取/确认（`messageID` 需安全文件名格式）；`TowerFinding` 落 `.tower/comms/findings/<id>.json` 并写 `finding-recorded` 日志，不写 inbox、不通知。没有跨 workspace/广播/线程/自动唤醒。
 - 损坏的 `state.json` / mission / review 文件会改名备份为 `*.corrupt-<timestamp>` 并跳过；state 备份失败且原文件仍在会抛 `tower-state-corrupt-unbacked` 而不恢复/覆盖；state 丢失/损坏恢复只回退 `mode:"off"` + mission 索引，base/owner/roster 仍丢失；死/过期锁通过 `<lock>.reap` 独占认领后复核再回收，活 pid 不按 mtime 回收，无法解析 pid/陈旧 reap 回退 mtime 30s；pid 复用仍可能误判为活锁。
 - 插件 options 实际只读：`ticketGraph`、`autoSpawn`、`spawnRequiresDeps`、`reviewerTimeoutMs`、`maxRunning`、`workItemImporter`、`workItemSource`、`workItemPattern`、`workerModel`、`reviewerModel`、`reconcile`、`reconcileIntervalMs`（`src/index.ts`）；`maxRunning` 必须是正整数（默认 4），非法值忽略并打 `[tower]` warning；`workerModel`/`reviewerModel` 接受 `{ providerID, id, variant? }`，非法值忽略并打 `[tower]` warning；`agent`/`model` 未暴露（`agent` 固定 `general`；未配置角色模型时回退 owner 当前 model）。
 - `guards.ts` 拦截 `shell` 工具里的 `git merge|rebase` 字符串（Tower 开启且角色/租约不符时），并 best-effort 拦截破坏性命令：任意目录 `rm` 删除 `.tower`（`tower-rm`）、主 checkout（非 `.tower/worktrees/` 槽）的 `git reset --hard`（`git-reset-hard`）与 `git clean -f -x`（`git-clean`）；session 目录查询失败时按非主 checkout 处理（只拦 `tower-rm`）。不防 `git reset --soft`、删除非 `.tower` 路径的 `rm`，也不解析任意破坏性 shell 脚本；worktree 不是安全边界。
-- 与 Kimi Tower 的差距（artifact、inbox/findings、并发/限流、bashGuard 等）尚无落盘文档；对齐前先读 `E:\code\kimi-code\packages\agent-core-v2\src\features\tower\`。
+- 与 Kimi Tower 的差距（artifact、完整 inbox/findings 路由、并发/限流、bashGuard 等）尚无落盘文档；对齐前先读 `E:\code\kimi-code\packages\agent-core-v2\src\features\tower\`。
 
 ## 7. 行为边界
 

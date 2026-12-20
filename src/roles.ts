@@ -13,22 +13,25 @@ export const TOWER_TOOLS = [
   "TowerStatus",
 ] as const;
 
-export const WORKER_TOOLS = ["TowerComplete"] as const;
-export const REVIEWER_TOOLS = ["TowerReview"] as const;
-export const FINAL_REVIEWER_TOOLS = ["TowerFinalReview"] as const;
+export const SHARED_TOOLS = ["TowerSend", "TowerFinding"] as const;
+
+export const WORKER_TOOLS = ["TowerComplete", ...SHARED_TOOLS] as const;
+export const REVIEWER_TOOLS = ["TowerReview", ...SHARED_TOOLS] as const;
+export const FINAL_REVIEWER_TOOLS = ["TowerFinalReview", ...SHARED_TOOLS] as const;
 
 export const ALL_TOWER_TOOLS = [
   ...TOWER_TOOLS,
-  ...WORKER_TOOLS,
-  ...REVIEWER_TOOLS,
-  ...FINAL_REVIEWER_TOOLS,
+  ...SHARED_TOOLS,
+  "TowerComplete",
+  "TowerReview",
+  "TowerFinalReview",
 ] as const;
 
 export function allowedTools(
   role: TowerRole | null,
   options?: { finalReviewer?: boolean },
 ): ReadonlySet<string> {
-  if (role === "tower") return new Set(TOWER_TOOLS);
+  if (role === "tower") return new Set([...TOWER_TOOLS, ...SHARED_TOOLS]);
   if (role === "worker") return new Set(WORKER_TOOLS);
   if (role === "reviewer") return new Set(options?.finalReviewer ? FINAL_REVIEWER_TOOLS : REVIEWER_TOOLS);
   return new Set();

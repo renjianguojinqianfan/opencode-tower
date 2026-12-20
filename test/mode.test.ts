@@ -248,6 +248,37 @@ describe("Tower mode", () => {
     expect(status.missions.map((mission) => mission.id)).toEqual(["m1"]);
   });
 
+  test("status reports inboxUnread only while unread inbox messages exist", async () => {
+    const { store, mode } = await harness();
+    await mode.enable({ sessionID: "ses_owner" });
+    expect((await mode.status()).inboxUnread).toBeUndefined();
+    await store.writeInbox({
+      id: "msg-1",
+      from: "ses_worker",
+      fromRole: "worker",
+      missionID: "m1",
+      subject: "s",
+      body: "b",
+      sentAt: "2026-01-01T00:00:00.000Z",
+      read: false,
+    });
+    await store.writeInbox({
+      id: "msg-2",
+      from: "ses_worker",
+      fromRole: "worker",
+      missionID: "m1",
+      subject: "s2",
+      body: "b2",
+      sentAt: "2026-01-01T00:00:01.000Z",
+      read: false,
+    });
+    expect((await mode.status()).inboxUnread).toBe(2);
+    await store.markInboxRead("msg-1");
+    expect((await mode.status()).inboxUnread).toBe(1);
+    await store.markInboxRead("msg-2");
+    expect((await mode.status()).inboxUnread).toBeUndefined();
+  });
+
   test("status exposes runtimeWarning when versionWarning is configured", async () => {
     const warning = "OpenCode 2.7.0 is outside the tested 2.6.x range (tested with 2.6.3); Tower may misbehave.";
     const { mode } = await harness({ versionWarning: warning });

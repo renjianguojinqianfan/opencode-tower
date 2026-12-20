@@ -1,5 +1,5 @@
 import type { Plugin } from "@opencode/plugin";
-import type { ReviewFinding } from "./findings";
+import type { Finding, ReviewFinding } from "./findings";
 import type { MissionService, ServiceResult, SessionModel } from "./mission";
 import type { WorkItem } from "./work-item";
 import type { WorkItemScopeMap } from "./importer";
@@ -99,6 +99,11 @@ const FINDINGS_INPUT = {
   items: {
     oneOf: [{ type: "string" }, FINDING_INPUT],
   },
+} as const;
+
+const TOWER_FINDING_INPUT = {
+  ...FINDING_INPUT,
+  required: ["type", "title", "details"],
 } as const;
 
 export async function registerTowerTools(
@@ -203,16 +208,28 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerMission",
       description:
-        "Tower controller only. Inspect, review, steer, pause, resume, abandon, retry a timed-out review, or read the worker transcript for a mission.",
+        "Tower controller only. Inspect, review, steer, pause, resume, abandon, retry a timed-out review, read the worker transcript, or read/acknowledge inbox messages for a mission.",
       input: {
         type: "object",
         properties: {
           missionID: { type: "string" },
           action: {
             type: "string",
-            enum: ["status", "review", "steer", "resume", "abandon", "pause", "retry-review", "transcript"],
+            enum: [
+              "status",
+              "review",
+              "steer",
+              "resume",
+              "abandon",
+              "pause",
+              "retry-review",
+              "transcript",
+              "inbox",
+              "inbox-ack",
+            ],
           },
           text: { type: "string" },
+          messageID: { type: "string" },
         },
         additionalProperties: false,
       },
@@ -222,8 +239,19 @@ export async function registerTowerTools(
           await mission.mission({
             ...(input as {
               missionID?: string;
-              action?: "status" | "review" | "steer" | "resume" | "abandon" | "pause" | "retry-review" | "transcript";
+              action?:
+                | "status"
+                | "review"
+                | "steer"
+                | "resume"
+                | "abandon"
+                | "pause"
+                | "retry-review"
+                | "transcript"
+                | "inbox"
+                | "inbox-ack";
               text?: string;
+              messageID?: string;
             }),
             model: await ownerModel(ctx, context.sessionID),
           }),
@@ -395,6 +423,44 @@ export async function registerTowerTools(
               ...(input as { status: "clean" | "hold"; summary?: string; findings?: ReviewFinding[] }),
             }),
           ),
+        );
+      },
+    });
+
+    editor.add({
+      name: "TowerSend",
+      description:
+        "Roster tower/worker/reviewer only. Send an inbox message to the Tower controller; the controller reads it with TowerMission action \"inbox\".",
+      input: {
+        type: "object",
+        properties: {
+          subject: { type: "string" },
+          body: { type: "string" },
+        },
+        required: ["subject", "body"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        return toResult(
+          await mission.sendMessage({
+            sessionID: context.sessionID,
+            ...(input as { subject: string; body: string }),
+          }),
+        );
+      },
+    });
+
+    editor.add({
+      name: "TowerFinding",
+      description:
+        "Roster tower/worker/reviewer only. Record a structured finding under .tower/comms/findings without sending an inbox message or notifying the controller.",
+      input: TOWER_FINDING_INPUT,
+      execute: async (input, context) => {
+        return toResult(
+          await mission.recordFinding({
+            sessionID: context.sessionID,
+            finding: input as Finding,
+          }),
         );
       },
     });

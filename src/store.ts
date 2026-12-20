@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, open, readFile, readdir, rename, stat, truncate, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { basename, join } from "node:path";
-import type { ReviewFinding } from "./findings";
+import { validateFinding, type Finding, type ReviewFinding } from "./findings";
 import type { TowerRole } from "./roles";
 
 export type TowerModeState = "on" | "off";
@@ -91,6 +91,27 @@ export interface ReviewFile {
   [key: string]: unknown;
 }
 
+export interface InboxMessage {
+  id: string;
+  from: string;
+  fromRole: string;
+  missionID?: string;
+  subject: string;
+  body: string;
+  sentAt: string;
+  read: boolean;
+  [key: string]: unknown;
+}
+
+export interface StoredFinding extends Finding {
+  id: string;
+  from: string;
+  fromRole: string;
+  missionID?: string;
+  createdAt: string;
+  [key: string]: unknown;
+}
+
 export interface TowerTransaction {
   state: TowerState;
   readMission(id: string): Promise<MissionFile | undefined>;
@@ -105,12 +126,15 @@ export interface TowerPaths {
   missions: string;
   reviews: string;
   reviewHistory: string;
+  inbox: string;
+  findings: string;
   log: string;
   lock: string;
 }
 
 const TERMINAL_MISSION_STATUSES = new Set(["merged", "abandoned"]);
 export const MISSION_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+export const SAFE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 function emptyState(): TowerState {
   return {
@@ -166,6 +190,29 @@ function isValidReviewShape(value: unknown): value is ReviewFile {
   if (value.missionID !== undefined && typeof value.missionID !== "string") return false;
   if (value.findings !== undefined && !Array.isArray(value.findings)) return false;
   return true;
+}
+
+function isValidInboxShape(value: unknown): value is InboxMessage {
+  if (!isPlainObject(value)) return false;
+  if (typeof value.id !== "string" || !SAFE_ID_PATTERN.test(value.id)) return false;
+  if (typeof value.from !== "string" || typeof value.fromRole !== "string") return false;
+  if (value.missionID !== undefined && typeof value.missionID !== "string") return false;
+  if (typeof value.subject !== "string" || typeof value.body !== "string") return false;
+  if (typeof value.sentAt !== "string" || typeof value.read !== "boolean") return false;
+  return true;
+}
+
+function isValidStoredFindingShape(value: unknown): value is StoredFinding {
+  if (!isPlainObject(value)) return false;
+  if (typeof value.id !== "string" || !SAFE_ID_PATTERN.test(value.id)) return false;
+  if (typeof value.from !== "string" || typeof value.fromRole !== "string") return false;
+  if (value.missionID !== undefined && typeof value.missionID !== "string") return false;
+  if (typeof value.createdAt !== "string") return false;
+  const finding: Record<string, unknown> = {};
+  for (const key of ["type", "title", "severity", "summary", "location", "details", "suggestedFix"]) {
+    if (value[key] !== undefined) finding[key] = value[key];
+  }
+  return typeof validateFinding(finding) !== "string";
 }
 
 type JsonFileRead =
@@ -251,6 +298,8 @@ export class TowerStore {
       missions: join(comms, "missions"),
       reviews,
       reviewHistory: join(reviews, "history"),
+      inbox: join(comms, "inbox"),
+      findings: join(comms, "findings"),
       log: join(comms, "log.jsonl"),
       lock: join(comms, "lock"),
     };
@@ -463,6 +512,77 @@ export class TowerStore {
       }
     }
     return history.sort((a, b) => a.round - b.round);
+  }
+
+  async writeInbox(message: InboxMessage): Promise<void> {
+    if (!SAFE_ID_PATTERN.test(message.id)) throw new Error(`invalid inbox id: ${message.id}`);
+    await mkdir(this.paths.inbox, { recursive: true });
+    await writeJsonAtomic(join(this.paths.inbox, `${message.id}.json`), message);
+  }
+
+  async listInbox(): Promise<InboxMessage[]> {
+    let names: string[];
+    try {
+      names = await readdir(this.paths.inbox);
+    } catch (error) {
+      if (isErrno(error, "ENOENT")) return [];
+      throw error;
+    }
+    const messages: InboxMessage[] = [];
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      try {
+        const result = await readJsonFile(join(this.paths.inbox, name));
+        if (result.kind === "ok" && isValidInboxShape(result.value)) messages.push(result.value);
+      } catch {
+        // Inbox is best-effort; skip unreadable or corrupt entries.
+      }
+    }
+    return messages.sort(
+      (a, b) => a.sentAt.localeCompare(b.sentAt) || a.id.localeCompare(b.id),
+    );
+  }
+
+  async markInboxRead(id: string): Promise<boolean> {
+    if (!SAFE_ID_PATTERN.test(id)) return false;
+    const target = join(this.paths.inbox, `${id}.json`);
+    try {
+      const result = await readJsonFile(target);
+      if (result.kind !== "ok" || !isValidInboxShape(result.value) || result.value.id !== id) return false;
+      if (!result.value.read) await writeJsonAtomic(target, { ...result.value, read: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async writeFinding(record: StoredFinding): Promise<void> {
+    if (!SAFE_ID_PATTERN.test(record.id)) throw new Error(`invalid finding id: ${record.id}`);
+    await mkdir(this.paths.findings, { recursive: true });
+    await writeJsonAtomic(join(this.paths.findings, `${record.id}.json`), record);
+  }
+
+  async listFindings(): Promise<StoredFinding[]> {
+    let names: string[];
+    try {
+      names = await readdir(this.paths.findings);
+    } catch (error) {
+      if (isErrno(error, "ENOENT")) return [];
+      throw error;
+    }
+    const findings: StoredFinding[] = [];
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      try {
+        const result = await readJsonFile(join(this.paths.findings, name));
+        if (result.kind === "ok" && isValidStoredFindingShape(result.value)) findings.push(result.value);
+      } catch {
+        // Recorded findings are best-effort; skip unreadable or corrupt entries.
+      }
+    }
+    return findings.sort(
+      (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
+    );
   }
 
   async listMissions(): Promise<MissionFile[]> {

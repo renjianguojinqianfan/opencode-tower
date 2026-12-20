@@ -112,3 +112,21 @@ _避免_：auto-resume
 owner 自动唤醒后的执行因 provider overload 或 quota 失败时，按指数退避推迟下一次自动唤醒。
 _避免_：retry delay
 
+### Findings、历史与 Inbox
+
+**Finding（结构化 finding）**：
+review、final review 或 `TowerFinding` 记录的结构化问题，字段为 `type`（`bug` / `improve` / `vuln` / `idea`）、`title` 及可选 `severity` / `summary` / `location` / `details` / `suggestedFix`；旧字符串 finding 仍兼容，展示时用 `formatFinding`。
+_避免_：note、comment
+
+**Review history（review 历史）**：
+每轮完成 review 的归档文件 `.tower/comms/reviews/history/<missionID>-r<round>.json`；下一轮 reviewer brief 带最近最多 5 轮。
+_避免_：review log、audit trail
+
+**Inbox**：
+`.tower/comms/inbox/*.json` 中由 active roster 成员通过 `TowerSend` 发给 Tower controller 的消息；controller 用 `TowerMission action:"inbox"` 读取、`action:"inbox-ack"` 确认。
+_避免_：chat、mailbox
+
+**Recorded finding**：
+`TowerFinding` 写入 `.tower/comms/findings/*.json` 的结构化 finding 记录；不写 inbox、不通知 controller。
+_避免_：inbox message、review finding
+

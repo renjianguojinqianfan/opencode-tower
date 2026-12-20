@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ALL_TOWER_TOOLS } from "../src/roles";
 import { TowerStore } from "../src/store";
 import { registerTowerTools, requireTowerOwner } from "../src/tools";
 
@@ -82,5 +83,32 @@ describe("Tower tool schemas", () => {
         },
       ]);
     }
+  });
+
+  test("registers all 15 Tower tools including TowerSend and TowerFinding", async () => {
+    const tower = await store();
+    const tools = new Map<string, { input: Record<string, unknown> }>();
+    await registerTowerTools(
+      {
+        session: { get: async () => ({ model: undefined }) },
+        tool: {
+          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
+            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+        },
+      } as never,
+      { mission: {} as never, store: tower },
+    );
+
+    expect(tools.size).toBe(15);
+    for (const name of ALL_TOWER_TOOLS) expect(tools.has(name)).toBe(true);
+    const sendInput = tools.get("TowerSend")!.input as { required: string[]; additionalProperties: boolean };
+    expect(sendInput.required).toEqual(["subject", "body"]);
+    expect(sendInput.additionalProperties).toBe(false);
+    const findingInput = tools.get("TowerFinding")!.input as {
+      required: string[];
+      additionalProperties: boolean;
+    };
+    expect(findingInput.required).toEqual(["type", "title", "details"]);
+    expect(findingInput.additionalProperties).toBe(false);
   });
 });

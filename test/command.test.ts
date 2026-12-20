@@ -77,6 +77,20 @@ describe("/tower command", () => {
     expect(text).not.toContain("warning:");
   });
 
+  test("status shows an inbox line only when unread messages exist", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const withUnread = await runTowerCommand(
+      fakeMode(calls, { ok: true, message: "ok" }, { inboxUnread: 2 }),
+      "ses_owner",
+      "status",
+    );
+    expect(withUnread).toContain("inbox: 2 unread");
+    expect(withUnread.indexOf("inbox: 2 unread")).toBeLessThan(withUnread.indexOf("```json"));
+    expect(withUnread).toContain('"inboxUnread": 2');
+    const noUnread = await runTowerCommand(fakeMode(calls), "ses_owner", "status");
+    expect(noUnread).not.toContain("inbox:");
+  });
+
   test("status shows the runtime warning line before the JSON block", async () => {
     const calls: Array<[string, unknown]> = [];
     const warning = "OpenCode 2.7.0 is outside the tested 2.6.x range (tested with 2.6.3); Tower may misbehave.";
