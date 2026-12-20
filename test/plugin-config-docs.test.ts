@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 
 function jsoncBlocks(markdown: string): string[] {
-  return [...markdown.matchAll(/```jsonc\n([\s\S]*?)\n```/g)].map((match) => match[1]!);
+  return [...markdown.replace(/\r\n/g, "\n").matchAll(/```jsonc\n([\s\S]*?)\n```/g)].map((match) => match[1]!);
 }
 
 describe("documented plugin configuration", () => {
