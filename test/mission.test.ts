@@ -2639,4 +2639,94 @@ describe("mission service", () => {
     expect(sessions.created[1]?.model).toEqual(ownerModel);
     expect(sessions.created[2]?.model).toEqual(ownerModel);
   });
+
+  test("structured review findings persist, format in worker steer, and coexist with legacy strings", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const finding = {
+      type: "bug" as const,
+      title: "Broken edge",
+      severity: "high",
+      summary: "null deref",
+      location: "src/alpha.ts:10",
+      details: "deref when x is null",
+      suggestedFix: "guard x",
+    };
+
+    const verdict = await service.review({
+      sessionID: request.data.sessionID,
+      missionID: "t1",
+      status: "hold",
+      summary: "fix edge cases",
+      findings: ["legacy string finding", finding],
+    });
+    expect(verdict.ok).toBe(true);
+    if (!verdict.ok) return;
+    expect(verdict.data!.review.findings).toEqual(["legacy string finding", finding]);
+    expect((await store.readReview("t1"))?.findings).toEqual(["legacy string finding", finding]);
+
+    const steer = sessions.prompts.at(-1)?.text ?? "";
+    expect(steer).toContain("legacy string finding");
+    expect(steer).toContain("[bug/high] Broken edge — null deref (src/alpha.ts:10) deref when x is null suggestedFix: guard x");
+  });
+
+  test("review and final review reject invalid structured findings with invalid-findings", async () => {
+    const { service, store, git } = await harness();
+    const planned = await service.plan({ missions: [PLAN[0]!] });
+    if (!planned.ok) throw new Error(planned.message);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+
+    for (const findings of [
+      [{ type: "nope", title: "x" }],
+      [{ type: "bug" }],
+      [{ type: "bug", title: "x", extra: true }],
+    ]) {
+      const verdict = await service.review({
+        sessionID: request.data.sessionID,
+        missionID: "t1",
+        status: "clean",
+        findings: findings as never,
+      });
+      expect(verdict).toMatchObject({ ok: false, reason: "invalid-findings" });
+      if (!verdict.ok) expect(verdict.message).toContain("findings[0]");
+    }
+    expect((await store.readReview("t1"))?.status).toBe("pending");
+
+    const reviewed = await service.review({
+      sessionID: request.data.sessionID,
+      missionID: "t1",
+      status: "clean",
+    });
+    expect(reviewed.ok).toBe(true);
+    expect((await service.merge({ missionID: "t1" })).ok).toBe(true);
+    git.branchTips.set("main", "merge-tip");
+    git.branches.add("target");
+    git.branchTips.set("target", "target-tip");
+
+    const started = await service.finalize({ target: "target" });
+    if (!started.ok || !started.data) throw new Error(started.message);
+    const reviewerID = started.data.finalReview.reviewerSessionID!;
+    const invalid = await service.submitFinalReview({
+      sessionID: reviewerID,
+      status: "clean",
+      findings: [{ type: "bug", title: "x", extra: true }] as never,
+    });
+    expect(invalid).toMatchObject({ ok: false, reason: "invalid-findings" });
+
+    const finding = { type: "improve" as const, title: "Add regression test", summary: "cover empty input" };
+    const submitted = await service.submitFinalReview({
+      sessionID: reviewerID,
+      status: "clean",
+      findings: ["legacy note", finding],
+    });
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok || !submitted.data) return;
+    expect(submitted.data.finalReview.findings).toEqual(["legacy note", finding]);
+    expect(submitted.data.report.findings).toEqual(["legacy note", finding]);
+  });
 });

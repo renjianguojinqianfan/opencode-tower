@@ -1,3 +1,4 @@
+import { formatFinding, validateFindings, type ReviewFinding } from "./findings";
 import { isValidBranchName, type GitPort } from "./git";
 import { basename } from "node:path";
 import { classifyWakeFailure, parseRetryAfterMs, wakeBackoffDelayMs } from "./backoff";
@@ -102,7 +103,7 @@ export interface TicketCloseAdapter {
 export interface FinalReport extends ReviewBinding {
   status: FinalReviewRecord["status"];
   summary?: string;
-  findings: string[];
+  findings: ReviewFinding[];
   merged: string[];
   abandoned: string[];
   tickets: Array<{ missionID: string; ticketID?: string; status: "closed" | "retained" }>;
@@ -375,12 +376,14 @@ export function finalAcceptance(missions: Mission[]): string[] {
 }
 
 export function finalReviewerBrief(review: FinalReviewRecord, base: string, acceptance: string[]): string {
+  const findings = review.findings.map((finding) => `- ${formatFinding(finding)}`);
   return [
     "You are the independent Tower final reviewer for the integrated result.",
     `Integration base: ${base} at ${review.integrationTip}`,
     `Target branch: ${review.target} at ${review.targetTip}`,
     `Integration diff: git diff ${review.target}..${review.integrationTip}`,
     `Acceptance criteria:\n${acceptance.map((entry) => `- ${entry}`).join("\n") || "- (none)"}`,
+    ...(findings.length > 0 ? [`Findings so far:\n${findings.join("\n")}`] : []),
     "",
     "Rules:",
     "- Review the integrated result, not only the individual mission diffs.",
@@ -478,7 +481,7 @@ export interface MissionService {
     missionID: string;
     status: "clean" | "hold" | "fix-then-merge";
     summary?: string;
-    findings?: string[];
+    findings?: ReviewFinding[];
   }): Promise<ServiceResult<{ mission: Mission; review: ReviewFile }>>;
   merge(input: { missionID: string; model?: SessionModel }): Promise<ServiceResult<MergeResult>>;
   rebase(input: { missionID: string }): Promise<ServiceResult<{ mission: Mission; tip: string }>>;
@@ -502,7 +505,7 @@ export interface MissionService {
     sessionID: string;
     status: "clean" | "hold";
     summary?: string;
-    findings?: string[];
+    findings?: ReviewFinding[];
   }): Promise<ServiceResult<FinalizeResult>>;
   reconcile(): Promise<ServiceResult<ReconcileData>>;
   noteWakeFailure(message: string, retryAfterMs?: number): Promise<void>;
@@ -1252,6 +1255,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (input.status !== "clean" && input.status !== "hold" && input.status !== "fix-then-merge") {
         return fail("invalid-verdict", `Review status must be clean, hold, or fix-then-merge: ${String(input.status)}.`);
       }
+      const validated = validateFindings(input.findings ?? []);
+      if (!validated.ok) return fail("invalid-findings", validated.message);
+      const findings = validated.findings;
       const state = await readState();
       if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
       const mission = await readMission(input.missionID);
@@ -1279,7 +1285,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         ...review,
         status: input.status,
         merge: input.status === "clean" ? "merge" : input.status,
-        findings: input.findings ?? [],
+        findings,
         summary: input.summary,
         completedAt: now(),
       };
@@ -1309,7 +1315,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         try {
           await sessions.prompt({
             sessionID: mission.owner,
-            text: `Reviewer returned ${input.status} for ${mission.id}. Fix the findings, commit, and call TowerComplete again.\nFindings:\n${(input.findings ?? []).join("\n") || "(none)"}`,
+            text: `Reviewer returned ${input.status} for ${mission.id}. Fix the findings, commit, and call TowerComplete again.\nFindings:\n${findings.map(formatFinding).join("\n") || "(none)"}`,
             delivery: "steer",
           });
         } catch (error) {
@@ -2229,6 +2235,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
 
     async submitFinalReview(input) {
       if (input.status !== "clean" && input.status !== "hold") return fail("invalid-verdict", "Final review status must be clean or hold.");
+      const validated = validateFindings(input.findings ?? []);
+      if (!validated.ok) return fail("invalid-findings", validated.message);
+      const findings = validated.findings;
       const state = await readState();
       if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
       const review = state.finalReview;
@@ -2247,7 +2256,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         ...review,
         status: input.status,
         summary: input.summary,
-        findings: input.findings ?? [],
+        findings,
         reviewedAt: now(),
       };
       try {

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TowerStore } from "../src/store";
-import { requireTowerOwner } from "../src/tools";
+import { registerTowerTools, requireTowerOwner } from "../src/tools";
 
 const dirs: string[] = [];
 
@@ -41,5 +41,46 @@ describe("Tower tool ownership", () => {
     });
 
     await expect(requireTowerOwner(tower, "ses_a")).resolves.toBeUndefined();
+  });
+});
+
+describe("Tower tool schemas", () => {
+  test("review and final review findings accept string or structured finding objects", async () => {
+    const tower = await store();
+    const tools = new Map<string, { input: Record<string, unknown> }>();
+    await registerTowerTools(
+      {
+        session: { get: async () => ({ model: undefined }) },
+        tool: {
+          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
+            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+        },
+      } as never,
+      { mission: {} as never, store: tower },
+    );
+
+    for (const name of ["TowerReview", "TowerFinalReview"]) {
+      const input = tools.get(name)!.input as {
+        properties: { findings: { type: string; items: { oneOf: unknown[] } } };
+      };
+      expect(input.properties.findings.type).toBe("array");
+      expect(input.properties.findings.items.oneOf).toEqual([
+        { type: "string" },
+        {
+          type: "object",
+          properties: {
+            type: { type: "string", enum: ["bug", "improve", "vuln", "idea"] },
+            title: { type: "string" },
+            severity: { type: "string" },
+            summary: { type: "string" },
+            location: { type: "string" },
+            details: { type: "string" },
+            suggestedFix: { type: "string" },
+          },
+          required: ["type", "title"],
+          additionalProperties: false,
+        },
+      ]);
+    }
   });
 });

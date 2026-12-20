@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, open, readFile, readdir, rename, stat, truncate, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { basename, join } from "node:path";
+import type { ReviewFinding } from "./findings";
 import type { TowerRole } from "./roles";
 
 export type TowerModeState = "on" | "off";
@@ -24,7 +25,7 @@ export interface FinalReviewRecord {
   integrationTip: string;
   status: "pending" | "clean" | "hold";
   summary?: string;
-  findings: string[];
+  findings: ReviewFinding[];
   reviewerSessionID: string | null;
   requestedAt: string;
   reviewedAt?: string;
@@ -81,7 +82,7 @@ export interface ReviewFile {
   merge: "merge" | "hold" | "fix-then-merge" | null;
   reviewerSessionID: string | null;
   round: number;
-  findings: string[];
+  findings: ReviewFinding[];
   worktree?: string | null;
   summary?: string;
   requestedAt?: string;
