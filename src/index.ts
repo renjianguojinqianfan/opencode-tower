@@ -2,7 +2,13 @@ import { Plugin } from "@opencode/plugin";
 import { resolve } from "node:path";
 import { runTowerCommand } from "./command";
 import { createGitPort } from "./git";
-import { isForbiddenWorkerGitCommand, isConflictResolutionCommand, manualGitRefusal } from "./guards";
+import {
+  detectDestructiveCommand,
+  isConflictResolutionCommand,
+  isForbiddenWorkerGitCommand,
+  isMainCheckoutDirectory,
+  manualGitRefusal,
+} from "./guards";
 import { gitLeaseActive } from "./lease";
 import { createWorkItemImporter } from "./importer";
 import { isSessionRunning } from "./liveness";
@@ -288,6 +294,29 @@ export default Plugin.define({
       const entry = state.roster[event.sessionID];
       const role = entry?.role;
       const command = (event.input as { command?: string } | undefined)?.command ?? "";
+
+      let directory: string | undefined;
+      try {
+        const info = await ctx.session.get({ sessionID: event.sessionID });
+        const candidate = info?.location?.directory;
+        if (typeof candidate === "string" && candidate.length > 0) directory = candidate;
+      } catch {
+        directory = undefined;
+      }
+      // Unknown session directory is treated conservatively: only .tower deletion is
+      // blocked so a worktree worker is never refused by mistake.
+      const mainCheckout = directory !== undefined && isMainCheckoutDirectory(directory, canonical);
+      const destructive = detectDestructiveCommand(command, { mainCheckout });
+      if (destructive === "tower-rm") {
+        throw new Error("Tower refused (tower-rm): do not delete .tower protocol data.");
+      }
+      if (destructive === "git-reset-hard") {
+        throw new Error("Tower refused (git-reset-hard): git reset --hard is blocked in the main checkout while Tower is on.");
+      }
+      if (destructive === "git-clean") {
+        throw new Error("Tower refused (git-clean): git clean -f -x is blocked in the main checkout while Tower is on.");
+      }
+
       if (!isForbiddenWorkerGitCommand(command)) return;
 
       let conflictResolution = false;

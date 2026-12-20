@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import plugin from "../src/index";
 import { ALL_TOWER_TOOLS } from "../src/roles";
 import { TowerStore } from "../src/store";
@@ -11,6 +11,12 @@ type ContextEvent = {
   sessionID: string;
   tools: Record<string, unknown>;
   system: Array<{ type: string; text: string }>;
+};
+
+type ToolBeforeEvent = {
+  tool: string;
+  sessionID: string;
+  input?: { command?: string };
 };
 
 const dirs: string[] = [];
@@ -37,6 +43,8 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
   const tools = new Map<string, { execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }> }>();
   const commands = new Map<string, { execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void> }>();
   const contextHooks: Array<(event: ContextEvent) => Promise<void>> = [];
+  const toolBeforeHooks: Array<(event: ToolBeforeEvent) => Promise<void>> = [];
+  const sessionDirectories = new Map<string, string>();
   const syntheticTexts: string[] = [];
   let contextMessages: unknown[] = [];
   const createdSessions: Array<{
@@ -53,11 +61,16 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
     options,
     tool: {
       transform: async (apply: (editor: { add: (tool: never) => void }) => void) => apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
-      hook: async () => undefined,
+      hook: async (name: string, handler: (event: ToolBeforeEvent) => Promise<void>) => {
+        if (name === "execute.before") toolBeforeHooks.push(handler);
+      },
     },
     command: { transform: async (apply: (editor: { add: (command: never) => void }) => void) => apply({ add: (command) => commands.set((command as { name: string }).name, command as never) }) },
     session: {
-      get: async () => ({ model: undefined }),
+      get: async ({ sessionID }: { sessionID: string }) => ({
+        model: undefined,
+        location: { directory: sessionDirectories.get(sessionID) ?? dir },
+      }),
       create: async (input: {
         agent: string;
         model?: unknown;
@@ -67,7 +80,9 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
       }) => {
         createdSessions.push(input);
         sessionCount += 1;
-        return `ses_created_${sessionCount}`;
+        const id = `ses_created_${sessionCount}`;
+        if (input.location?.directory) sessionDirectories.set(id, input.location.directory);
+        return id;
       },
       prompt: async () => undefined,
       interrupt: async () => undefined,
@@ -80,7 +95,22 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
       },
     },
     event: { subscribe: async function* () {} },
-    worktree: {},
+    worktree: {
+      create: async ({ name, branch }: { name: string; branch: string }) => {
+        const directory = join(dir, ".tower", "worktrees", name);
+        await mkdir(dirname(directory), { recursive: true });
+        execFileSync("git", ["worktree", "add", "--detach", directory, branch], { cwd: dir, stdio: "ignore" });
+        return { directory };
+      },
+      refresh: async () => undefined,
+      list: async () => [],
+      remove: async ({ directory, force }: { directory: string; force?: boolean }) => {
+        execFileSync("git", ["worktree", "remove", ...(force ? ["--force"] : []), directory], {
+          cwd: dir,
+          stdio: "ignore",
+        });
+      },
+    },
   };
   expect("skill" in context).toBe(false);
   const cleanup = await plugin.setup(context as never);
@@ -94,6 +124,10 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
     for (const hook of contextHooks) await hook(event);
     return event;
   };
+  const executeShell = async (sessionID: string, command: string): Promise<void> => {
+    const event: ToolBeforeEvent = { tool: "shell", sessionID, input: { command } };
+    for (const hook of toolBeforeHooks) await hook(event);
+  };
   return {
     dir,
     tools,
@@ -101,12 +135,40 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
     syntheticTexts,
     createdSessions,
     context: runContext,
+    executeShell,
+    setSessionDirectory: (sessionID: string, directory: string) => {
+      sessionDirectories.set(sessionID, directory);
+    },
     setContextMessages: (messages: unknown[]) => {
       contextMessages = messages;
     },
     cleanup: typeof cleanup === "function" ? cleanup : () => undefined,
   };
 }
+
+test("execute.before blocks destructive shell commands while Tower is on", async () => {
+  const loaded = await load();
+  try {
+    await expect(loaded.executeShell("ses_tower", "git reset --hard")).rejects.toThrow(
+      "Tower refused (git-reset-hard)",
+    );
+    await expect(loaded.executeShell("ses_tower", "git clean -fdx")).rejects.toThrow(
+      "Tower refused (git-clean)",
+    );
+    await expect(loaded.executeShell("ses_tower", "echo hi && rm -rf .tower")).rejects.toThrow(
+      "Tower refused (tower-rm)",
+    );
+
+    loaded.setSessionDirectory("ses_worker", join(loaded.dir, ".tower", "worktrees", "wt-1"));
+    await loaded.executeShell("ses_worker", "git reset --hard");
+    await loaded.executeShell("ses_worker", "git clean -fdx");
+    await expect(loaded.executeShell("ses_worker", "rm -rf .tower")).rejects.toThrow(
+      "Tower refused (tower-rm)",
+    );
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
 
 test("server plugin loads with zero skills and keeps manual TowerPlan available", async () => {
   const loaded = await load();

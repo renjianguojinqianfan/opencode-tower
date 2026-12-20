@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import type { TowerRole } from "./roles";
 
 export function isForbiddenWorkerGitCommand(command: string): boolean {
@@ -20,6 +21,178 @@ export function isConflictResolutionCommand(command: string, base: string): bool
     const positional = args.filter((arg) => !arg.startsWith("-"));
     return positional.length === 1 && positional[0] === base;
   });
+}
+
+export type DestructiveCommandKind = "tower-rm" | "git-reset-hard" | "git-clean";
+
+function normalizeComparablePath(path: string): string {
+  const unifiedInput = path.replace(/\\/g, "/");
+  if (process.platform !== "win32" && /^[A-Za-z]:\//.test(unifiedInput)) {
+    return unifiedInput.replace(/\/+$/, "").toLowerCase();
+  }
+  const resolved = resolve(path).replace(/\\/g, "/").replace(/\/+$/, "");
+  const caseInsensitive = process.platform === "win32" || /^[A-Za-z]:\//.test(resolved);
+  return caseInsensitive ? resolved.toLowerCase() : resolved;
+}
+
+export function isMainCheckoutDirectory(directory: string, canonical: string): boolean {
+  const dir = normalizeComparablePath(directory);
+  const root = normalizeComparablePath(canonical);
+  if (dir === root) return true;
+  return !dir.startsWith(`${root}/.tower/worktrees/`);
+}
+
+function splitCommandSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  for (const ch of command) {
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ";" || ch === "&" || ch === "|" || ch === "\n") {
+      if (current.trim()) segments.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) segments.push(current.trim());
+  return segments;
+}
+
+function tokenizeSegment(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let started = false;
+  for (const ch of segment) {
+    if (quote) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      started = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      started = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (started) tokens.push(current);
+      current = "";
+      started = false;
+      continue;
+    }
+    current += ch;
+    started = true;
+  }
+  if (started) tokens.push(current);
+  return tokens;
+}
+
+function commandTokenIndex(tokens: string[]): number {
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
+      index += 1;
+      continue;
+    }
+    if (token === "command" || token === "sudo" || token === "env") {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return index;
+}
+
+function tokenBasename(token: string): string {
+  const base = token.replace(/\\/g, "/").split("/").at(-1) ?? token;
+  return base.toLowerCase().replace(/\.exe$/, "");
+}
+
+function isTowerRmCommand(tokens: string[]): boolean {
+  const index = commandTokenIndex(tokens);
+  const command = tokens[index];
+  if (!command || tokenBasename(command) !== "rm") return false;
+  return tokens.slice(index + 1).some((arg) => {
+    if (arg.startsWith("-")) return false;
+    return arg.replace(/\\/g, "/").split("/").includes(".tower");
+  });
+}
+
+function gitInvocation(tokens: string[]): { subcommand: string; args: string[] } | null {
+  const index = commandTokenIndex(tokens);
+  const command = tokens[index];
+  if (!command || tokenBasename(command) !== "git") return null;
+  let cursor = index + 1;
+  while (cursor < tokens.length) {
+    const token = tokens[cursor]!;
+    if (token === "-C" || token === "-c" || token === "--git-dir" || token === "--work-tree" || token === "--namespace") {
+      cursor += 2;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      cursor += 1;
+      continue;
+    }
+    return { subcommand: token.toLowerCase(), args: tokens.slice(cursor + 1) };
+  }
+  return null;
+}
+
+function isGitResetHard(tokens: string[]): boolean {
+  const invocation = gitInvocation(tokens);
+  if (!invocation || invocation.subcommand !== "reset") return false;
+  return invocation.args.includes("--hard");
+}
+
+function isGitCleanForceWithIncludes(tokens: string[]): boolean {
+  const invocation = gitInvocation(tokens);
+  if (!invocation || invocation.subcommand !== "clean") return false;
+  let force = false;
+  let includes = false;
+  let dryRun = false;
+  for (const arg of invocation.args) {
+    if (arg === "--force") {
+      force = true;
+      continue;
+    }
+    if (arg === "--dry-run" || arg === "--interactive") {
+      dryRun = true;
+      continue;
+    }
+    if (!arg.startsWith("-") || arg.startsWith("--")) continue;
+    const flags = arg.slice(1);
+    if (flags.includes("n")) dryRun = true;
+    if (flags.includes("f")) force = true;
+    if (flags.includes("x") || flags.includes("X")) includes = true;
+  }
+  return force && includes && !dryRun;
+}
+
+export function detectDestructiveCommand(
+  command: string,
+  options: { mainCheckout: boolean },
+): DestructiveCommandKind | null {
+  for (const segment of splitCommandSegments(command)) {
+    const tokens = tokenizeSegment(segment);
+    if (tokens.length === 0) continue;
+    if (isTowerRmCommand(tokens)) return "tower-rm";
+    if (!options.mainCheckout) continue;
+    if (isGitResetHard(tokens)) return "git-reset-hard";
+    if (isGitCleanForceWithIncludes(tokens)) return "git-clean";
+  }
+  return null;
 }
 
 export type ManualGitRefusal = "worker-merge" | "manual-git";
