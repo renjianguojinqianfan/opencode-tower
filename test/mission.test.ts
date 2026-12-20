@@ -34,6 +34,7 @@ class FakeGit implements GitPort {
   mergeConflict = false;
   rebaseConflict = false;
   merged = false;
+  rebaseCount = 0;
   abortedMerges = 0;
   abortedRebases = 0;
   abortMergeError: Error | null = null;
@@ -105,7 +106,11 @@ class FakeGit implements GitPort {
 
   async rebase(cwd: string, _onto: string): Promise<void> {
     if (this.rebaseConflict) throw new Error("conflict");
-    this.heads.set(cwd, "rebase-tip");
+    this.rebaseCount += 1;
+    const tip = this.rebaseCount === 1 ? "rebase-tip" : `rebase-tip-${this.rebaseCount}`;
+    this.heads.set(cwd, tip);
+    const branch = this.current.get(cwd) ?? "main";
+    this.branchTips.set(branch, tip);
   }
 
   async abortRebase(): Promise<void> {
@@ -1418,7 +1423,7 @@ describe("mission service", () => {
     expect(updated.blockers.join(" ")).not.toContain("merge-conflict");
   });
 
-  test("rebase invalidates the old review and records the new tip", async () => {
+  test("rebase records a waiver and keeps the old clean review valid for merge", async () => {
     const { service, store, git } = await harness();
     await plan(service);
     const { spawned } = await reviewedMission(service, store, git);
@@ -1429,8 +1434,120 @@ describe("mission service", () => {
     const mission = (await store.readMission("t1")) as Mission;
     expect(mission.completionTip).toBe("rebase-tip");
     expect(mission.lastRebaseAt).toBeTruthy();
-    expect(await store.readReview("t1")).toMatchObject({ status: "hold", merge: "hold" });
+    expect(mission.rebaseWaivers).toEqual([{ fromCommit: "tip:t1", toCommit: "rebase-tip" }]);
+    expect(await store.readReview("t1")).toMatchObject({ status: "clean", merge: "merge", tip: "tip:t1" });
     expect(spawned.worktree).toBeTruthy();
+
+    git.ancestor = true;
+    const merged = await service.merge({ missionID: "t1" });
+    expect(merged.ok).toBe(true);
+    expect(git.merged).toBe(true);
+    expect(git.mergeCalls).toHaveLength(1);
+    expect((await store.readMission("t1"))?.status).toBe("merged");
+    expect(await readFile(store.paths.log, "utf8")).toContain('"review_waived":"yes"');
+  });
+
+  test("chained clean rebases waive the review across A to B to C", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+
+    git.ancestor = false;
+    expect((await service.rebase({ missionID: "t1" })).ok).toBe(true);
+    git.ancestor = false;
+    expect((await service.rebase({ missionID: "t1" })).ok).toBe(true);
+
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.completionTip).toBe("rebase-tip-2");
+    expect(mission.rebaseWaivers).toEqual([
+      { fromCommit: "tip:t1", toCommit: "rebase-tip" },
+      { fromCommit: "rebase-tip", toCommit: "rebase-tip-2" },
+    ]);
+    expect(await store.readReview("t1")).toMatchObject({ status: "clean", merge: "merge", tip: "tip:t1" });
+
+    git.ancestor = true;
+    const merged = await service.merge({ missionID: "t1" });
+    expect(merged.ok).toBe(true);
+    expect(git.merged).toBe(true);
+  });
+
+  test("a new worker commit after rebase still requires a fresh review", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+    git.ancestor = false;
+    const rebased = await service.rebase({ missionID: "t1" });
+    if (!rebased.ok) throw new Error(rebased.message);
+
+    const mission = (await store.readMission("t1")) as Mission;
+    await store.transaction(async (tx) => {
+      await tx.writeMission({ ...mission, status: "active" });
+    });
+    git.commits.add(spawned.worktree);
+    git.heads.set(spawned.worktree, "new-tip");
+    git.branchTips.set("feat/alpha-feature", "new-tip");
+    const completed = await service.complete({
+      sessionID: spawned.sessionID,
+      missionID: "t1",
+      summary: "follow-up commit",
+      tasksDone: mission.tasks.map((task) => task.id),
+    });
+    expect(completed.ok).toBe(true);
+
+    git.ancestor = true;
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "tip-moved" });
+    expect(git.merged).toBe(false);
+  });
+
+  test("a conflicting rebase records no waiver and the old clean review is not reused", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+    git.ancestor = false;
+    git.rebaseConflict = true;
+
+    expect(await service.rebase({ missionID: "t1" })).toMatchObject({ ok: false, reason: "rebase-conflict" });
+    expect(git.abortedRebases).toBe(1);
+    let mission = (await store.readMission("t1")) as Mission;
+    expect(mission.status).toBe("blocked");
+    expect(mission.rebaseWaivers ?? []).toEqual([]);
+    expect(mission.completionTip).toBe("tip:t1");
+    expect(await store.readReview("t1")).toMatchObject({ status: "clean", merge: "merge", tip: "tip:t1" });
+
+    // The worker resolves the conflict with a manual rebase and commits a new tip.
+    git.rebaseConflict = false;
+    git.commits.add(spawned.worktree);
+    git.heads.set(spawned.worktree, "resolved-tip");
+    git.branchTips.set("feat/alpha-feature", "resolved-tip");
+    const completed = await service.complete({
+      sessionID: spawned.sessionID,
+      missionID: "t1",
+      summary: "resolved conflict",
+      tasksDone: mission.tasks.map((task) => task.id),
+    });
+    expect(completed.ok).toBe(true);
+    mission = (await store.readMission("t1")) as Mission;
+    expect(mission.status).toBe("completed");
+    expect(mission.rebaseWaivers ?? []).toEqual([]);
+    expect(mission.completionTip).toBe("resolved-tip");
+
+    git.ancestor = true;
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "tip-moved" });
+    expect(git.merged).toBe(false);
+  });
+
+  test("a manual branch tip change without a waiver is still tip-moved", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    git.branchTips.set("feat/alpha-feature", "manual-tip");
+    const mission = (await store.readMission("t1")) as Mission;
+    await store.transaction(async (tx) => {
+      await tx.writeMission({ ...mission, completionTip: "manual-tip" });
+    });
+
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "tip-moved" });
+    expect(git.merged).toBe(false);
   });
 
   test("rebase refuses dirty worktrees and blocks on conflict", async () => {

@@ -22,6 +22,7 @@
 9. **`session.wait` 只保证 idle，不保证成功。** 失败/中断不 throw；不要仅凭 `busy > idle` 判活，`busy` 会跨 server 重启保留。判定见 `src/liveness.ts`：`busy > idle` 且 `busy >=` 本插件实例加载时间；查询失败默认 alive，绝不立即判死。实测 server 重启不会自动 resume 卡在 shell 的 worker，用 `TowerMission action: "resume"`（接受 active/blocked/paused；worker 仍在跑时拒绝）。
 10. **版本对齐。** `@opencode/plugin` 与目标 `opencode` 同步升级；新 API 先查 V2 文档和类型，不靠记忆。
 11. **survey 只读、零改动、merge noop。** `kind:"survey"` 与 build 共用 plan/spawn/complete 状态机，但 `TowerComplete` 跳过 `no-commits` 改为校验相对 base 零改动（`read-only-survey`），`TowerMerge` 不查 review/stale-base/out-of-scope/base-dirty、不执行 `git merge`，直接标 `merged` 并写 `noop:true`；`requestReview` 返回 `not-reviewable`，`TowerRebase` 返回 `not-rebasable`。旧 mission 缺 `kind` 按 `"build"` 处理。
+12. **只有无冲突 rebase 才豁免重审。** `TowerRebase` 成功时追加 `rebaseWaivers` `{fromCommit,toCommit}` 链、更新 `completionTip`，不再把旧 review 置 hold；`TowerMerge` 用 `reviewBindingFor` 判定 `exact-tip` / `clean-rebase-waived` / `stale-tip`，到不了当前 tip 返回 `tip-moved`（日志记 `review_waived:"yes"`）。冲突、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不记 waiver，仍需重新 review。
 
 ## 3. 目录与文件
 
@@ -30,14 +31,14 @@
 - 扩展：`src/work-item.ts` + `src/graph.ts`（WorkItem 校验、frontier/blocked/wave）；`src/importer.ts` + `src/ticket-close.ts` + `src/closeout.ts`（本地 JSON/markdown 导入、关票、final 报告）；`src/scope.ts`、`src/liveness.ts`（纯函数）。
 - UI：`src/tui.tsx`（`session.panel` slot、prompt footer、`Ctrl+Shift+T`；只读）。
 - 文档：`GLOSSARY.md`（术语，命名/写文档前先读）、`docs/ticket-graph.md`、`docs/work-item-importer.md` + `docs/examples/`、`README.md`。
-- 测试/夹具：`test/`（`bun test`，250 个 / 23 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
+- 测试/夹具：`test/`（`bun test`，254 个 / 23 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
 
 ## 4. 常用命令
 
 ```bash
 bun install
 bun run typecheck                  # tsc --noEmit
-bun test                           # 250 pass / 23 files，约 40s
+bun test                           # 254 pass / 23 files，约 40s
 bun test test/mission.test.ts      # 单文件
 bun test -t "merge refuses"        # 单用例
 bun run test:tui-smoke             # 假 context 加载 TUI part，检查 slot/keymap
@@ -85,6 +86,7 @@ OPENCODE_SERVER=http://127.0.0.1:4099 OPENCODE_PASSWORD=<password> \
 ## 6. 已知缺口 / 陷阱（别当成已支持）
 
 - 只实现 build 与 survey；artifact 未实现（无类型、无门禁，README 已声明）。
+- review waiver 只覆盖 Tower 发起的无冲突 rebase；冲突解决、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不会豁免重审。
 - 损坏的 `state.json` / mission / review 文件会改名备份为 `*.corrupt-<timestamp>` 并跳过；state 备份失败且原文件仍在会抛 `tower-state-corrupt-unbacked` 而不恢复/覆盖；state 丢失/损坏恢复只回退 `mode:"off"` + mission 索引，base/owner/roster 仍丢失；死/过期锁通过 `<lock>.reap` 独占认领后复核再回收，活 pid 不按 mtime 回收，无法解析 pid/陈旧 reap 回退 mtime 30s；pid 复用仍可能误判为活锁。
 - 插件 options 实际只读：`ticketGraph`、`autoSpawn`、`spawnRequiresDeps`、`reviewerTimeoutMs`、`workItemImporter`、`workItemSource`、`workItemPattern`（`src/index.ts:97-108`）；`agent`/`model` 未暴露（固定 `general` + owner 当前 model）。
 - `guards.ts` 只拦 `shell` 工具里的 `git merge|rebase` 字符串（Tower 开启且角色/租约不符时），不防 `git reset --hard` / `rm` 等；worktree 不是安全边界。

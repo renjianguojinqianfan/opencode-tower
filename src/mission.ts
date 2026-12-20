@@ -42,6 +42,11 @@ export interface MissionTask {
   done: boolean;
 }
 
+export interface RebaseWaiver {
+  fromCommit: string;
+  toCommit: string;
+}
+
 export interface Mission extends MissionFile {
   id: string;
   title: string;
@@ -66,6 +71,7 @@ export interface Mission extends MissionFile {
   mergedAt?: string;
   mergedTip?: string;
   lastRebaseAt?: string;
+  rebaseWaivers?: RebaseWaiver[];
   teardownAt?: string;
   ticketID?: string;
   ticketStatus?: "open" | "closed";
@@ -202,6 +208,27 @@ function fail(reason: string, message: string): { ok: false; reason: string; mes
 
 export function isConflictBlocker(blocker: string): boolean {
   return blocker.startsWith("merge-conflict:") || blocker.startsWith("rebase-conflict:");
+}
+
+export type ReviewBindingKind = "exact-tip" | "clean-rebase-waived" | "stale-tip";
+
+export function reviewBindingFor(
+  mission: Pick<Mission, "rebaseWaivers">,
+  reviewTip: string,
+  missionTip: string,
+): ReviewBindingKind {
+  if (reviewTip === missionTip) return "exact-tip";
+  const waivers = mission.rebaseWaivers ?? [];
+  let cursor = reviewTip;
+  const visited = new Set([cursor]);
+  for (;;) {
+    const hop = waivers.find((waiver) => waiver.fromCommit === cursor);
+    if (!hop) return "stale-tip";
+    if (hop.toCommit === missionTip) return "clean-rebase-waived";
+    if (visited.has(hop.toCommit)) return "stale-tip";
+    visited.add(hop.toCommit);
+    cursor = hop.toCommit;
+  }
 }
 
 export function needsWorkerConflictResolution(mission: Mission): boolean {
@@ -1239,8 +1266,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       }
       if (review.status !== "clean") return fail("not-clean", `Review is ${review.status}.`);
       if (review.merge !== "merge") return fail("review-not-approved", "Review did not approve a merge.");
-      if (review.tip !== mission.completionTip) return fail("tip-moved", `Review tip ${review.tip} does not match ${mission.completionTip}.`);
       if (missionTip !== mission.completionTip) return fail("tip-moved", `Branch tip ${missionTip} moved after completion.`);
+      const reviewBinding = reviewBindingFor(mission, review.tip, missionTip);
+      if (reviewBinding === "stale-tip") {
+        return fail("tip-moved", `Review tip ${review.tip} does not match ${missionTip}.`);
+      }
 
       const changed = (await git.changedFiles(baseTip, missionTip)).map(normalizeRepoPath);
       const outside = changed.filter((path) => !isInScope(path, mission.scope));
@@ -1401,7 +1431,13 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           await tx.writeMission(updated);
           tx.state.roster[mission.owner!] = { ...worker, status: "released" };
         },
-        { type: "mission-merged", missionID: mission.id, branch: mission.branch, mergedTip },
+        {
+          type: "mission-merged",
+          missionID: mission.id,
+          branch: mission.branch,
+          mergedTip,
+          ...(reviewBinding === "clean-rebase-waived" ? { review_waived: "yes" } : {}),
+        },
       );
       const advance = await advanceAfterMerge(mission.id, input.model);
       return {
@@ -1439,6 +1475,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (await git.isAncestor(baseTip, missionTip)) {
         return { ok: true, message: `Mission ${mission.id} already contains ${state.base}.`, data: { mission, tip: missionTip } };
       }
+      const fromCommit = (await git.branchExists(mission.branch)) ? await git.branchTip(mission.branch) : missionTip;
 
       try {
         await git.rebase(mission.worktree, state.base);
@@ -1464,31 +1501,37 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       }
 
       const newTip = await git.head(mission.worktree);
+      const problems: string[] = [];
+      if (!(await git.isClean(mission.worktree))) problems.push("the worktree is dirty");
+      if ((await git.currentBranch(mission.worktree)) !== mission.branch) {
+        problems.push("the mission branch is not checked out");
+      }
+      if ((await git.branchTip(mission.branch)) !== newTip) {
+        problems.push("the worktree HEAD and mission branch tip differ");
+      }
+      if (problems.length > 0) {
+        return fail(
+          "recovery-required",
+          `Rebase of ${mission.id} finished but postconditions failed (${problems.join("; ")}); no review waiver was recorded.`,
+        );
+      }
+      const rebaseWaivers: RebaseWaiver[] = [...(mission.rebaseWaivers ?? []), { fromCommit, toCommit: newTip }];
       const updated: Mission = {
         ...mission,
         completionTip: newTip,
         lastRebaseAt: now(),
+        rebaseWaivers,
         updatedAt: now(),
       };
       await store.transaction(
         async (tx) => {
-          const currentReview = await tx.readReview(mission.id);
-          if (currentReview) {
-            await tx.writeReview({
-              ...currentReview,
-              status: "hold",
-              merge: "hold",
-              findings: [...currentReview.findings, `review invalidated by rebase: old tip ${currentReview.tip}`],
-              completedAt: now(),
-            });
-          }
           await tx.writeMission(updated);
         },
-        { type: "mission-rebased", missionID: mission.id, tip: newTip },
+        { type: "mission-rebased", missionID: mission.id, fromCommit, toCommit: newTip, tip: newTip },
       );
       return {
         ok: true,
-        message: `Rebased ${mission.branch} onto ${state.base} at ${newTip}; the previous review is invalidated, request a new review.`,
+        message: `Rebased ${mission.branch} onto ${state.base} at ${newTip}; conflict-free rebase waives the previous clean review.`,
         data: { mission: updated, tip: newTip },
       };
     },

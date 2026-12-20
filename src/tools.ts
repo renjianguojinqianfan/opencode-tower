@@ -231,7 +231,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerRebase",
       description:
-        "Tower controller only. Rebase a completed mission branch onto the base when it is stale. A conflict aborts the rebase and blocks the mission; a successful rebase requires a new review.",
+        "Tower controller only. Rebase a completed build mission branch onto the base when it is stale. A conflict aborts the rebase and blocks the mission; a conflict-free rebase records a review waiver so the previous clean review stays valid. Survey missions are refused.",
       input: {
         type: "object",
         properties: { missionID: { type: "string" } },
