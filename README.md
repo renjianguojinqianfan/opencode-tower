@@ -133,9 +133,9 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
 
 兼容性上，原有 build 模式的 deps 默认只 gate `TowerMerge`；`spawnRequiresDeps: true` 才让 deps gate `TowerSpawn`，ticket-graph 模式默认打开它，并让 deps gate `TowerSpawnFrontier`，因此下游必须等上游 merged 或 abandoned 才能启动。`autoSpawn` 默认 false；merge 后是否自动开启新 frontier 由该选项控制。`workItemPattern` 可作为目录导入的默认 pattern；`reviewerTimeoutMs` 控制 review retry 超时，默认 `300000`ms。
 
-所有 mission 进入 `merged` / `abandoned` 终态后，调用 `TowerFinalize { target: "目标分支" }`。这里的 base 是集成分支；Tower 会要求集成 checkout 干净、在记录的 base 上且 HEAD 与 base tip 一致，target 分支存在且其 tip 是 base tip 的祖先。fresh 只读 reviewer 通过专用 `TowerFinalReview` 工具提交 `clean` / `hold`，`TowerStatus` 持久化并显示 `finalReview`、findings 与关票状态。
+最终集成审查在所有模式下可用，不依赖 `ticketGraph` 开关：所有 mission 进入 `merged` / `abandoned` 终态后，调用 `TowerFinalize { target: "目标分支" }`。这里的 base 是集成分支；Tower 会要求集成 checkout 干净、在记录的 base 上且 HEAD 与 base tip 一致，target 分支存在且其 tip 是 base tip 的祖先。fresh 只读 reviewer 通过专用 `TowerFinalReview` 工具提交 `clean` / `hold`，`TowerStatus` 持久化并显示 `finalReview`、findings 与关票状态。
 
-`clean` 会关闭已 merge 的本地 ticket，abandoned 票保留为 `retained`，并返回含 merged/abandoned、各 ticket 结果和最终审查结果的报告。默认在 mission 文件写 `ticketStatus:"closed"`；若票来自项目内 markdown 文件，还会按 id 原子写回 `#`/`##` 票 section 的 `Status:` 或 `**Status:**`，保留原标题级别、字段格式和 CRLF/LF。JSON 来源在 V1 只关闭 mission 元数据。需要接本地 ticket 系统时，向 `createMissionService` 注入 `TicketCloseAdapter`，并遵守确定性 `idempotencyKey`。重复 finalize 不重复 reviewer，并容忍上一次关票写入的 ticket 文件改动；`hold` 不关票；adapter 中途失败时保留 clean verdict，重试只补关未关闭的 ticket。完整语义见 [docs/ticket-graph.md](docs/ticket-graph.md)。
+`clean` 只会关闭来自 ticket 的已 merge mission（带 `ticketID`/`source`/`ticketSource` 的 mission，例如 ticket-graph/WorkItem 或 importer 来源）；普通 build mission 不会被伪造为 `closed`，在报告 `tickets` 中以 `retained` 列出。Abandoned 票保留为 `retained`，并返回含 merged/abandoned、findings、各 ticket 结果和最终审查结果的报告。默认在 ticket-backed mission 文件写 `ticketStatus:"closed"`；若票来自项目内 markdown 文件，还会按 id 原子写回 `#`/`##` 票 section 的 `Status:` 或 `**Status:**`，保留原标题级别、字段格式和 CRLF/LF。JSON 来源在 V1 只关闭 mission 元数据。需要接本地 ticket 系统时，向 `createMissionService` 注入 `TicketCloseAdapter`，并遵守确定性 `idempotencyKey`。重复 finalize 不重复 reviewer，并容忍上一次关票写入的 ticket 文件改动；`hold` 不关票；adapter 中途失败时保留 clean verdict，重试只补关未关闭的 ticket。完整语义见 [docs/ticket-graph.md](docs/ticket-graph.md)。
 
 worker 卡住时：
 

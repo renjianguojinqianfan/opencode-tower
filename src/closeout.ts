@@ -21,6 +21,10 @@ export interface CloseoutOptions {
   now(): string;
 }
 
+function hasTicket(mission: Mission): boolean {
+  return Boolean(mission.ticketID || mission.ticketSource || mission.source);
+}
+
 export function createCloseout(options: CloseoutOptions) {
   const { store, closeTicket, now } = options;
 
@@ -66,7 +70,9 @@ export function createCloseout(options: CloseoutOptions) {
 
   async function closeFinalTickets(review: FinalReviewRecord): Promise<CloseResult<FinalReviewRecord>> {
     if (review.status !== "clean") return fail("final-review-not-clean", "Only a clean final review can close tickets.");
-    const missions = ((await store.listMissions()) as Mission[]).filter((mission) => mission.status === "merged");
+    const missions = ((await store.listMissions()) as Mission[]).filter(
+      (mission) => mission.status === "merged" && hasTicket(mission),
+    );
     for (const mission of missions) {
       const currentState = await store.readState();
       const currentReview = currentState?.finalReview;

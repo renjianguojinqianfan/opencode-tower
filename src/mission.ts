@@ -1948,7 +1948,6 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     },
 
     async finalize(input) {
-      if (!ticketGraph) return fail("ticket-graph-off", "Enable the ticketGraph plugin option before finalizing.");
       const state = await readState();
       if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
       const open = await openMissions();
@@ -2038,7 +2037,6 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     },
 
     async submitFinalReview(input) {
-      if (!ticketGraph) return fail("ticket-graph-off", "Enable the ticketGraph plugin option before submitting a final review.");
       if (input.status !== "clean" && input.status !== "hold") return fail("invalid-verdict", "Final review status must be clean or hold.");
       const state = await readState();
       if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");

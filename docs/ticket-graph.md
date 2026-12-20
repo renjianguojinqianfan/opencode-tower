@@ -39,11 +39,11 @@ Tower 注册 `session.hook("experimental.idle")` 接收 idle 通知，也监听 
 
 ## 最终集成审查
 
-每个 mission 都进入 `merged` 或 `abandoned` 后，调用 `TowerFinalize { target: "<branch>" }`。Tower 检查 canonical integration checkout 干净、在记录的 base 上且正好处于其 tip；还要求 target 分支存在，且其 tip 是 integration base 的祖先。存在 open mission、checkout 脏或分支不对、target 不是祖先时，都会拒绝且不创建 reviewer。
+最终集成审查不依赖 ticket-graph 模式，默认 build 模式与 ticket-graph 模式使用同一套流程。每个 mission 都进入 `merged` 或 `abandoned` 后，调用 `TowerFinalize { target: "<branch>" }`。Tower 检查 canonical integration checkout 干净、在记录的 base 上且正好处于其 tip；还要求 target 分支存在，且其 tip 是 integration base 的祖先。存在 open mission、checkout 脏或分支不对、target 不是祖先时，都会拒绝且不创建 reviewer。
 
 最终 reviewer 是 canonical integration checkout 上的全新只读会话。它用 `git diff <target>..<base>` 对照所有 mission acceptance criteria 审查，并通过仅限 pending reviewer 的 `TowerFinalReview` 工具提交 `clean` 或 `hold`。Tower 不从 prompt 文本推断成功。`TowerStatus` 暴露持久化的 `finalReview`，包括 target/tips、verdict、findings、reviewer 和关票状态。
 
-`clean` verdict 会关闭已 merge mission 的本地票，并返回包含 merged/abandoned mission 和 ticket 结果的报告。Abandoned mission 的票保留，不记为 closed。默认 Tower 在每个 merged mission 上记录 `ticketStatus:"closed"`；如果 mission 来自 canonical 项目 checkout 内的 markdown 文件，还会原子地把该文件匹配的 `# id:` 或 `## id:` section 改为 `Status: closed`，并保留标题级别、字段格式和换行风格。JSON 导入和非 markdown 来源在 V1 只关闭 mission 元数据。本地集成可以向 `createMissionService` 注入 `TicketCloseAdapter`；它接收 `ticketID`、`missionID`、`target`、`integrationTip`、`source` 和确定性的 `idempotencyKey`，并且必须遵守该 key。每个票在自己的事务中关闭。如果 adapter 失败，clean verdict 仍持久化，重试 finalize 只补关未关闭的票。
+`clean` verdict 只会关闭来自 ticket（带 `ticketID`/`source`/`ticketSource`）的已 merge mission 的本地票，并返回包含 merged/abandoned mission、findings 和 ticket 结果的报告。Abandoned mission 的票保留，不记为 closed。普通 build mission 不会走 ticket closeout，也不会被标记 `ticketStatus:"closed"`，在报告 `tickets` 中列为 `retained`。默认 Tower 在每个 ticket-backed merged mission 上记录 `ticketStatus:"closed"`；如果 mission 来自 canonical 项目 checkout 内的 markdown 文件，还会原子地把该文件匹配的 `# id:` 或 `## id:` section 改为 `Status: closed`，并保留标题级别、字段格式和换行风格。JSON 导入和非 markdown 来源在 V1 只关闭 mission 元数据。本地集成可以向 `createMissionService` 注入 `TicketCloseAdapter`；它接收 `ticketID`、`missionID`、`target`、`integrationTip`、`source` 和确定性的 `idempotencyKey`，并且必须遵守该 key。每个票在自己的事务中关闭。如果 adapter 失败，clean verdict 仍持久化，重试 finalize 只补关未关闭的票。
 
 重复 finalize 是幂等的：pending review 复用其 reviewer，已完成的 clean review 只补关未关闭的票，hold review 保持 hold 且不关票。Clean review 容忍它自己的 closeout 写出的 ticket 文件改动；无关的 dirty 文件仍会拒绝 finalize。target 或 integration tip 改变会开始新的 final review，同时保留已关闭的 mission ID。
 

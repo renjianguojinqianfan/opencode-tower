@@ -199,13 +199,35 @@ async function finalize(service: MissionService, target = "target"): Promise<Fin
 }
 
 describe("ticket graph finalize", () => {
-  test("ticket-graph mode is required", async () => {
-    const { service } = await harness({ ticketGraph: false });
+  test("default build mode finalizes and keeps non-ticket missions retained", async () => {
+    const { service, store, sessions } = await harness({ ticketGraph: false });
+    const planned = await service.plan({
+      missions: [{ id: "alpha", title: "Alpha", scope: ["src/alpha.ts"], tasks: ["implement alpha"] }],
+    });
+    expect(planned.ok).toBe(true);
+    await store.transaction(async (tx) => {
+      const alpha = (await tx.readMission("alpha")) as Mission;
+      await tx.writeMission({ ...alpha, status: "merged", mergedTip: "integration-tip" });
+    });
 
-    const result = await service.finalize({ target: "target" });
+    const pending = await finalize(service);
+    expect(pending.finalReview.status).toBe("pending");
+    expect(sessions.created).toHaveLength(1);
+    expect(await store.readMission("alpha")).toMatchObject({ status: "merged" });
+    expect((await store.readMission("alpha"))?.ticketStatus).toBeUndefined();
 
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.reason).toBe("ticket-graph-off");
+    const submitted = await service.submitFinalReview({
+      sessionID: pending.finalReview.reviewerSessionID!,
+      status: "clean",
+    });
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok || !submitted.data) return;
+    expect(submitted.data.finalReview).toMatchObject({ ticketsClosed: true, closedTickets: [] });
+    expect(submitted.data.report).toMatchObject({ merged: ["alpha"], abandoned: [], status: "clean" });
+    expect(submitted.data.report.tickets).toEqual([
+      { missionID: "alpha", ticketID: "alpha", status: "retained" },
+    ]);
+    expect((await store.readMission("alpha"))?.ticketStatus).toBeUndefined();
   });
 
   test("open missions are listed and no reviewer is created", async () => {

@@ -247,7 +247,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerFinalize",
       description:
-        "Tower controller only. Start or resume an idempotent read-only review of the integrated target, close local tickets after a clean verdict, and report the result.",
+        "Tower controller only. Available in any Tower mode once every mission is merged or abandoned. Start or resume an idempotent read-only final review of the integrated target, close local tickets for ticket-backed missions after a clean verdict, and report merged/abandoned missions, findings, and ticket status.",
       input: {
         type: "object",
         properties: { target: { type: "string" } },
@@ -353,7 +353,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerFinalReview",
       description:
-        "Pending final reviewer only. Bind a clean or hold verdict to the exact integrated target and record findings. Tower closes local tickets only after clean.",
+        "Pending final reviewer only. Bind a clean or hold verdict to the exact integrated target and record findings. Tower closes local tickets for ticket-backed missions only after clean; other missions stay retained.",
       input: {
         type: "object",
         properties: {

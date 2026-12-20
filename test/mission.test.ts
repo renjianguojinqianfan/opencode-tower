@@ -1675,4 +1675,118 @@ describe("mission service", () => {
     const gate = data.gates.find((entry) => entry.missionID === "t1");
     expect(gate).toMatchObject({ review: "clean", merge: "merge" });
   });
+
+  test("default build mode finalizes terminal missions and reports merged, abandoned, findings, and retained tickets", async () => {
+    const { service, store, git, sessions, notifications } = await harness();
+    const planned = await service.plan({
+      missions: [
+        { id: "m1", title: "mission one", scope: ["src/one.ts"], tasks: ["implement one"] },
+        { id: "m2", title: "mission two", scope: ["src/two.ts"], tasks: ["implement two"] },
+      ],
+    });
+    expect(planned.ok).toBe(true);
+    await reviewedMission(service, store, git, "m1");
+    const merged = await service.merge({ missionID: "m1" });
+    expect(merged.ok).toBe(true);
+    const abandoned = await service.abandon({ missionID: "m2" });
+    expect(abandoned.ok).toBe(true);
+
+    git.branchTips.set("main", "merge-tip");
+    git.branches.add("target");
+    git.branchTips.set("target", "target-tip");
+
+    const started = await service.finalize({ target: "target" });
+    expect(started.ok).toBe(true);
+    if (!started.ok || !started.data) return;
+    expect(started.data.finalReview).toMatchObject({ status: "pending", target: "target", targetTip: "target-tip", integrationTip: "merge-tip" });
+    expect(started.data.report).toMatchObject({ merged: ["m1"], abandoned: ["m2"] });
+    const finalReviewer = sessions.created.at(-1)!;
+    expect(finalReviewer.directory).toBe(store.canonical);
+    expect(finalReviewer.permissions).toEqual(
+      expect.arrayContaining([
+        { action: "edit", resource: "*", effect: "deny" },
+        { action: "TowerFinalize", resource: "*", effect: "deny" },
+        { action: "TowerReview", resource: "*", effect: "deny" },
+      ]),
+    );
+    expect(sessions.prompts.at(-1)?.text).toContain("git diff target..merge-tip");
+
+    const submitted = await service.submitFinalReview({
+      sessionID: started.data.finalReview.reviewerSessionID!,
+      status: "clean",
+      summary: "integrated cleanly",
+      findings: ["non-blocking note"],
+    });
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok || !submitted.data) return;
+    expect(submitted.data.finalReview).toMatchObject({
+      status: "clean",
+      summary: "integrated cleanly",
+      findings: ["non-blocking note"],
+      ticketsClosed: true,
+      closedTickets: [],
+    });
+    expect(submitted.data.report).toMatchObject({
+      status: "clean",
+      merged: ["m1"],
+      abandoned: ["m2"],
+      findings: ["non-blocking note"],
+    });
+    expect(submitted.data.report.tickets).toEqual([
+      { missionID: "m1", ticketID: "m1", status: "retained" },
+      { missionID: "m2", ticketID: "m2", status: "retained" },
+    ]);
+    expect((await store.readMission("m1"))?.ticketStatus).toBeUndefined();
+    expect((await store.readMission("m2"))?.ticketStatus).toBeUndefined();
+    expect(notifications.at(-1)).toContain("Final review clean");
+  });
+
+  test("default build mode finalize hold keeps tickets and missions retained", async () => {
+    const { service, store, git } = await harness();
+    await service.plan({
+      missions: [{ id: "m1", title: "mission one", scope: ["src/one.ts"], tasks: ["implement one"] }],
+    });
+    await reviewedMission(service, store, git, "m1");
+    expect((await service.merge({ missionID: "m1" })).ok).toBe(true);
+    git.branchTips.set("main", "merge-tip");
+    git.branches.add("target");
+    git.branchTips.set("target", "target-tip");
+
+    const started = await service.finalize({ target: "target" });
+    expect(started.ok).toBe(true);
+    if (!started.ok || !started.data) return;
+    const submitted = await service.submitFinalReview({
+      sessionID: started.data.finalReview.reviewerSessionID!,
+      status: "hold",
+      summary: "regression found",
+      findings: ["integration regression"],
+    });
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok || !submitted.data) return;
+    expect(submitted.data.finalReview).toMatchObject({ status: "hold", ticketsClosed: false, closedTickets: [] });
+    expect(submitted.data.report).toMatchObject({
+      status: "hold",
+      findings: ["integration regression"],
+      merged: ["m1"],
+      tickets: [{ missionID: "m1", ticketID: "m1", status: "retained" }],
+    });
+    expect((await store.readMission("m1"))?.ticketStatus).toBeUndefined();
+  });
+
+  test("finalize refuses open missions and mode-off in default build mode", async () => {
+    const { service, store, sessions } = await harness();
+    await service.plan({
+      missions: [{ id: "m1", title: "mission one", scope: ["src/one.ts"], tasks: ["implement one"] }],
+    });
+
+    const open = await service.finalize({ target: "main" });
+    expect(open).toMatchObject({ ok: false, reason: "open-missions" });
+    if (!open.ok) expect(open.message).toContain("m1 (planned)");
+    expect(sessions.created).toHaveLength(0);
+
+    await store.updateState((state) => {
+      state.mode = "off";
+    });
+    expect(await service.finalize({ target: "main" })).toMatchObject({ ok: false, reason: "mode-off" });
+  });
 });
