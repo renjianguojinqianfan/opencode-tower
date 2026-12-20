@@ -20,6 +20,7 @@ export interface GitPort {
   baseDirtyEntries?(cwd: string): Promise<BaseDirtyEntries>;
   snapshotBaseWip?(cwd: string, baseRef: string, message: string): Promise<string | null>;
   isBlob?(rev: string, path: string): Promise<boolean>;
+  deleteBranch?(name: string): Promise<void>;
   isClean(cwd: string): Promise<boolean>;
   isAncestor(ancestor: string, descendant: string): Promise<boolean>;
   hasCommitsSince(base: string, cwd: string): Promise<boolean>;
@@ -62,7 +63,7 @@ async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promis
 async function listBaseDirty(cwd: string): Promise<BaseDirtyEntries> {
   const { stdout } = await exec(
     "git",
-    ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal"],
+    ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"],
     { cwd, windowsHide: true },
   );
   const paths: string[] = [];
@@ -74,7 +75,7 @@ async function listBaseDirty(cwd: string): Promise<BaseDirtyEntries> {
       .slice(3)
       .replaceAll("\\", "/")
       .replace(/\/+$/, "");
-    if (raw.length === 0 || raw.split("/").includes(TOWER_DIR)) continue;
+    if (raw.length === 0 || raw.split("/").some((segment) => segment.toLowerCase() === TOWER_DIR)) continue;
     if (UNMERGED_CODES.has(code)) unmerged.push(raw);
     else paths.push(raw);
   }
@@ -170,6 +171,11 @@ export function createGitPort(cwd: string): GitPort {
       }
     },
 
+    async deleteBranch(name) {
+      if (!isValidBranchName(name)) throw new Error(`invalid branch name: ${name}`);
+      await git(cwd, ["branch", "-D", name]);
+    },
+
     async isClean(worktree) {
       return (await git(worktree, ["status", "--porcelain", "--untracked-files=normal"])) === "";
     },
@@ -190,26 +196,32 @@ export function createGitPort(cwd: string): GitPort {
     },
 
     async changedFiles(from, to) {
-      const output = await git(cwd, ["diff", "--name-only", `${from}..${to}`]);
-      return output
-        .split(/\r?\n/)
-        .map((line) => line.trim().replaceAll("\\", "/"))
-        .filter(Boolean);
-    },
-
-    async dirtyFiles(worktree) {
-      const { stdout } = await exec("git", ["status", "--porcelain", "--untracked-files=normal"], {
-        cwd: worktree,
+      const { stdout } = await exec("git", ["diff", "--name-only", "-z", `${from}..${to}`], {
+        cwd,
         windowsHide: true,
       });
       return stdout
-        .split(/\r?\n/)
-        .filter(Boolean)
-        .map((line) => {
-          const path = line.slice(3).trim();
-          const renamed = path.includes(" -> ") ? path.split(" -> ").at(-1)! : path;
-          return renamed.replace(/^"|"$/g, "").replaceAll("\\", "/");
-        });
+        .split("\0")
+        .filter((path) => path.length > 0)
+        .map((path) => path.replaceAll("\\", "/"));
+    },
+
+    async dirtyFiles(worktree) {
+      const { stdout } = await exec(
+        "git",
+        ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal"],
+        {
+          cwd: worktree,
+          windowsHide: true,
+        },
+      );
+      const paths: string[] = [];
+      for (const record of stdout.split("\0")) {
+        if (record.length < 4) continue;
+        const path = record.slice(3).replaceAll("\\", "/");
+        if (path.length > 0) paths.push(path);
+      }
+      return paths;
     },
 
     async mergeNoFf(worktree, ref, message) {

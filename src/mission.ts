@@ -381,7 +381,7 @@ export function workerBrief(mission: Mission): string {
           ]
         : []),
       "- This is a read-only survey: investigate and report only.",
-      "- Do not modify, create, or delete any files, and do not create commits; the mission branch must stay identical to base.",
+      "- Do not modify, create, or delete any files, and do not create commits; the mission branch must stay identical to its starting point.",
       "- Work inside the mission worktree and stay inside the listed scope.",
       "- Do not spawn subagents and do not ask the user questions.",
       "- Do not merge or rebase; only Tower does that.",
@@ -721,7 +721,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
   function surveyChangeFailure(mission: Mission, changed: string[]): { ok: false; reason: string; message: string } {
     return fail(
       "read-only-survey",
-      `Mission ${mission.id} is a read-only survey but branch ${mission.branch} has ${changed.length} changed file(s) vs ${mission.base}: ${changed.slice(0, 5).join(", ")}.`,
+      `Mission ${mission.id} is a read-only survey but branch ${mission.branch} has ${changed.length} changed file(s) vs its diff base (base or spawnBase snapshot): ${changed.slice(0, 5).join(", ")}.`,
     );
   }
 
@@ -921,6 +921,12 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     }
   }
 
+  async function removeCreatedBranch(branch: string): Promise<void> {
+    if (!git.deleteBranch) return;
+    if (!(await git.branchExists(branch).catch(() => false))) return;
+    await git.deleteBranch(branch).catch(() => undefined);
+  }
+
   async function spawnMission(input: {
     missionID: string;
     model?: SessionModel;
@@ -1001,6 +1007,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     }
 
     let directory = "";
+    let branchCreated = false;
     try {
       const created = await worktree.create({ name: mission.slug, ref: mission.base });
       directory = created.directory;
@@ -1008,6 +1015,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         await worktree.remove({ directory, force: true }).catch(() => undefined);
         return fail("worktree-unregistered", `Created directory is not a registered git worktree: ${directory}`);
       }
+      branchCreated = true;
       if (spawnBase) {
         await git.switchNewBranch(directory, mission.branch, spawnBase);
       } else {
@@ -1016,10 +1024,12 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       await worktree.refresh();
       if ((await git.currentBranch(directory)) !== mission.branch) {
         await worktree.remove({ directory, force: true }).catch(() => undefined);
+        await removeCreatedBranch(mission.branch);
         return fail("branch-missing", `Worktree is not on ${mission.branch}.`);
       }
     } catch (error) {
       if (directory) await worktree.remove({ directory, force: true }).catch(() => undefined);
+      if (branchCreated) await removeCreatedBranch(mission.branch);
       return fail("worktree-failed", error instanceof Error ? error.message : String(error));
     }
 
@@ -1034,6 +1044,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       });
     } catch (error) {
       await worktree.remove({ directory, force: true }).catch(() => undefined);
+      if (branchCreated) await removeCreatedBranch(mission.branch);
       return fail("session-failed", error instanceof Error ? error.message : String(error));
     }
 
@@ -1080,6 +1091,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       );
     } catch (error) {
       await cleanupSpawnArtifacts(directory, sessionID);
+      if (branchCreated) await removeCreatedBranch(mission.branch);
       const message = error instanceof Error ? error.message : String(error);
       if (message.startsWith("max-running:")) {
         return fail("max-running", message.slice("max-running:".length).trim());
@@ -1437,6 +1449,12 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           return fail("branch-missing", `Mission ${mission.id} branch ${mission.branch} does not exist.`);
         }
         completionTip = await git.branchTip(mission.branch);
+        if (worktreeTip !== completionTip) {
+          return fail(
+            "tip-moved",
+            `Mission ${mission.id} worktree HEAD ${worktreeTip} does not match branch ${mission.branch} at ${completionTip}.`,
+          );
+        }
         const baseTip = await git.branchTip(mission.base);
         const diffBase = await missionDiffBase(mission, baseTip, completionTip);
         artifactChanged = (await git.changedFiles(diffBase, completionTip)).map(normalizeRepoPath);
@@ -2142,7 +2160,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         );
         await handOffToWorker(
           mission,
-          `Rebase conflict for ${mission.id} onto ${state.base}. TowerRebase aborted the rebase. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again.`,
+          mission.kind === "artifact"
+            ? `Rebase conflict for ${mission.id} onto ${state.base}. TowerRebase aborted the rebase. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again with keyArtifacts.`
+            : `Rebase conflict for ${mission.id} onto ${state.base}. TowerRebase aborted the rebase. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again.`,
         );
         return fail("rebase-conflict", `Rebase conflict; rebase was aborted: ${message}`);
       }
@@ -2191,7 +2211,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       return {
         ok: true,
         message: isArtifact
-          ? `Rebased ${mission.branch} onto ${state.base} at ${newTip}; artifact acceptance was cleared and must be recorded again for the new tip.`
+          ? hadAcceptanceRecord
+            ? `Rebased ${mission.branch} onto ${state.base} at ${newTip}; artifact acceptance was cleared and must be recorded again for the new tip.`
+            : `Rebased ${mission.branch} onto ${state.base} at ${newTip}; no artifact acceptance was recorded for the old tip, so accept the new tip before merging.`
           : `Rebased ${mission.branch} onto ${state.base} at ${newTip}; conflict-free rebase waives the previous clean review.`,
         data: { mission: updated, tip: newTip },
       };

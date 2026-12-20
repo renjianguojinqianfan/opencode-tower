@@ -58,6 +58,55 @@ describe("git port", () => {
     expect(await git.dirtyFiles(dir)).toContain("crlf.txt");
   }, 60_000);
 
+  test("changedFiles and dirtyFiles preserve non-ASCII and spaced paths", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    const report = "dist/报告.txt";
+    const spaced = "dist/with space.txt";
+    await mkdir(join(dir, "dist"), { recursive: true });
+    await writeFile(join(dir, report), "报告\n", "utf8");
+    await writeFile(join(dir, spaced), "space\n", "utf8");
+    await exec("git", ["add", "."], { cwd: dir });
+    await exec("git", ["commit", "-m", "non-ascii and spaces"], { cwd: dir });
+
+    const changed = await git.changedFiles("HEAD~1", "HEAD");
+    expect(changed.sort()).toEqual([report, spaced].sort());
+
+    await writeFile(join(dir, report), "changed\n", "utf8");
+    await writeFile(join(dir, "dist/新 文件.txt"), "new\n", "utf8");
+    const dirty = await git.dirtyFiles(dir);
+    expect(dirty.sort()).toEqual([report, "dist/新 文件.txt"].sort());
+  }, 60_000);
+
+  test("changedFiles and dirtyFiles return raw paths containing double quotes", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    const quotePath = 'dist/quote"file.txt';
+    const blobFile = join(dir, ".quote-blob");
+    await writeFile(blobFile, "quoted\n", "utf8");
+    const blob = (await exec("git", ["hash-object", "-w", ".quote-blob"], { cwd: dir })).stdout.trim();
+    await rm(blobFile, { force: true });
+    await exec("git", ["-c", "core.protectNTFS=false", "update-index", "--add", "--cacheinfo", "100644", blob, quotePath], { cwd: dir });
+    const tree = (await exec("git", ["write-tree"], { cwd: dir })).stdout.trim();
+    const parent = (await exec("git", ["rev-parse", "HEAD"], { cwd: dir })).stdout.trim();
+    const commit = (
+      await exec("git", ["commit-tree", tree, "-p", parent, "-m", "quoted path"], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Tower Test",
+          GIT_AUTHOR_EMAIL: "tower@example.invalid",
+          GIT_COMMITTER_NAME: "Tower Test",
+          GIT_COMMITTER_EMAIL: "tower@example.invalid",
+        },
+      })
+    ).stdout.trim();
+    await exec("git", ["update-ref", "refs/heads/quote-tip", commit], { cwd: dir });
+
+    expect(await git.changedFiles(parent, "quote-tip")).toEqual([quotePath]);
+    expect(await git.dirtyFiles(dir)).toContain(quotePath);
+  }, 60_000);
+
   test("creates a new branch and reports commits since base", async () => {
     const dir = await repo();
     const git = createGitPort(dir);
@@ -109,6 +158,30 @@ describe("git port", () => {
     const entries = await git.baseDirtyEntries!(dir);
     expect(entries.unmerged).toEqual([]);
     expect(entries.paths.sort()).toEqual(["README.md", "new file.txt"]);
+  }, 60_000);
+
+  test("baseDirtyEntries filters nested and case-variant .tower directories but keeps foo.tower", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    await mkdir(join(dir, "assets", ".tower"), { recursive: true });
+    await writeFile(join(dir, "assets", ".tower", "nested.txt"), "nested\n", "utf8");
+    await mkdir(join(dir, ".Tower"), { recursive: true });
+    await writeFile(join(dir, ".Tower", "secret.txt"), "secret\n", "utf8");
+    await writeFile(join(dir, "foo.tower"), "keep\n", "utf8");
+
+    const entries = await git.baseDirtyEntries!(dir);
+    expect(entries.unmerged).toEqual([]);
+    expect(entries.paths.sort()).toEqual(["foo.tower"]);
+  }, 60_000);
+
+  test("deleteBranch removes an existing branch and rejects invalid names", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    await git.switchNewBranch(dir, "feat/temp");
+    await exec("git", ["switch", "main"], { cwd: dir });
+    await git.deleteBranch!("feat/temp");
+    expect(await git.branchExists("feat/temp")).toBe(false);
+    await expect(git.deleteBranch!("-bad")).rejects.toThrow();
   }, 60_000);
 
   test("reports unmerged base entries separately from ordinary dirty paths", async () => {

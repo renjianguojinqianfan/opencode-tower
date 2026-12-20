@@ -50,6 +50,7 @@ class FakeGit implements GitPort {
   changedFilesCalls: Array<{ from: string; to: string }> = [];
   isBlobCalls: Array<{ rev: string; path: string }> = [];
   blobs = new Map<string, boolean>();
+  deleteBranchCalls: string[] = [];
   ancestorCalls: Array<{ ancestor: string; descendant: string }> = [];
   ancestorOverride?: (ancestor: string, descendant: string) => boolean | undefined;
   missing = new Set<string>();
@@ -123,6 +124,11 @@ class FakeGit implements GitPort {
   async isBlob(rev: string, path: string): Promise<boolean> {
     this.isBlobCalls.push({ rev, path });
     return this.blobs.get(`${rev}:${path}`) ?? true;
+  }
+
+  async deleteBranch(name: string): Promise<void> {
+    this.deleteBranchCalls.push(name);
+    this.branches.delete(name);
   }
 
   async dirtyFiles(): Promise<string[]> {
@@ -217,6 +223,7 @@ class FakeSessions implements SessionPort {
   transcriptLines: string[] = [];
   transcriptError: string | null = null;
   promptError: string | null = null;
+  createError: string | null = null;
   private count = 0;
 
   async create(input: {
@@ -226,6 +233,7 @@ class FakeSessions implements SessionPort {
     title: string;
     permissions: PermissionRule[];
   }): Promise<string> {
+    if (this.createError) throw new Error(this.createError);
     this.count += 1;
     const id = `ses_${this.count}`;
     this.created.push({
@@ -593,6 +601,8 @@ describe("mission service", () => {
     expect(brief).toContain("Scope (read-only; inspect only)");
     expect(brief).not.toContain("Scope (edit only these paths)");
     expect(brief).toContain("Do not modify");
+    expect(brief).toContain("identical to its starting point");
+    expect(brief).not.toContain("identical to base");
     expect(brief).toContain("TowerComplete");
 
     const completed = await service.complete({
@@ -649,14 +659,14 @@ describe("mission service", () => {
     if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
 
     git.changed = ["src/alpha.ts"];
-    expect(
-      await service.complete({
-        sessionID: spawned.data.sessionID,
-        missionID: "s1",
-        summary: "changed a file",
-        tasksDone: ["t1"],
-      }),
-    ).toMatchObject({ ok: false, reason: "read-only-survey" });
+    const changedComplete = await service.complete({
+      sessionID: spawned.data.sessionID,
+      missionID: "s1",
+      summary: "changed a file",
+      tasksDone: ["t1"],
+    });
+    expect(changedComplete).toMatchObject({ ok: false, reason: "read-only-survey" });
+    if (!changedComplete.ok) expect(changedComplete.message).toContain("diff base");
 
     git.changed = [];
     const completed = await service.complete({
@@ -795,6 +805,13 @@ describe("mission service", () => {
     expect(notBlob).toMatchObject({ ok: false, reason: "invalid-artifacts" });
     if (!notBlob.ok) expect(notBlob.message).toContain("blob");
     git.blobs.set("tip:a1:dist/bundle.txt", true);
+
+    git.heads.set(worktree, "other-tip");
+    expect(await service.complete({ ...base, keyArtifacts: ["dist/bundle.txt"] })).toMatchObject({
+      ok: false,
+      reason: "tip-moved",
+    });
+    git.heads.set(worktree, "tip:a1");
 
     expect((await store.readMission("a1"))?.status).toBe("active");
     const completed = await service.complete({
@@ -1004,6 +1021,7 @@ describe("mission service", () => {
     git.ancestor = false;
     const rebased = await service.rebase({ missionID: "a1" });
     expect(rebased.ok).toBe(true);
+    if (rebased.ok) expect(rebased.message).toContain("was cleared");
     let mission = (await store.readMission("a1")) as Mission;
     expect(mission.completionTip).toBe("rebase-tip");
     expect(mission.acceptance).toBeUndefined();
@@ -1026,6 +1044,23 @@ describe("mission service", () => {
     expect(git.mergeCalls[0]?.ref).toBe("rebase-tip");
     expect((await store.readMission("a1"))?.status).toBe("merged");
     expect(await readFile(store.paths.log, "utf8")).toContain('"kind":"artifact"');
+  });
+
+  test("artifact rebase wording matches acceptance state and conflict handoff mentions keyArtifacts", async () => {
+    const { store, service, git, sessions } = await harness();
+    await service.plan({ missions: [ARTIFACT_MISSION] });
+    await artifactCompleted(service, store, git);
+
+    git.ancestor = false;
+    const rebased = await service.rebase({ missionID: "a1" });
+    expect(rebased.ok).toBe(true);
+    if (rebased.ok) expect(rebased.message).not.toContain("was cleared");
+    expect(await readFile(store.paths.log, "utf8")).toContain('"acceptanceCleared":false');
+
+    git.ancestor = false;
+    git.rebaseConflict = true;
+    expect(await service.rebase({ missionID: "a1" })).toMatchObject({ ok: false, reason: "rebase-conflict" });
+    expect(sessions.prompts.at(-1)?.text).toContain("keyArtifacts");
   });
 
   test("artifact merge requires acceptance even with a clean review, and needs no review after acceptance", async () => {
@@ -1142,6 +1177,33 @@ describe("mission service", () => {
       { from: SPAWN_BASE, to: "tip:a1" },
       { from: "base-tip", to: "tip:a1" },
     ]);
+  });
+
+  test("artifact keyArtifacts and merge gates handle non-ASCII paths", async () => {
+    const { store, service, git } = await harness();
+    await service.plan({ missions: [ARTIFACT_MISSION] });
+    const completed = await artifactCompleted(
+      service,
+      store,
+      git,
+      "a1",
+      ["dist/报告.txt"],
+      ["dist/报告.txt"],
+    );
+    expect(completed.completed.mission.keyArtifacts).toEqual(["dist/报告.txt"]);
+    expect((await service.mission({ missionID: "a1", action: "accept", acceptanceTip: "tip:a1" })).ok).toBe(true);
+
+    git.changed = ["dist/报告.txt", "其他/文件.txt"];
+    const outside = await service.merge({ missionID: "a1" });
+    expect(outside).toMatchObject({ ok: false, reason: "out-of-scope" });
+    if (!outside.ok) expect(outside.message).toContain("其他/文件.txt");
+    git.changed = ["dist/报告.txt"];
+    git.dirty = ["dist/报告.txt"];
+    expect(await service.merge({ missionID: "a1" })).toMatchObject({ ok: false, reason: "base-dirty" });
+    git.dirty = [];
+    const merged = await service.merge({ missionID: "a1" });
+    expect(merged.ok).toBe(true);
+    expect((await store.readMission("a1"))?.status).toBe("merged");
   });
 
   test("worker briefing stays project-generic", async () => {
@@ -1446,6 +1508,45 @@ describe("mission service", () => {
     git.current.set("canonical", "main");
     git.snapshotCommit = "abc1234def567890abc1234def567890abc1234d";
     expect((await service.spawn({ missionID: "t1" })).ok).toBe(true);
+  });
+
+  test("spawn failure cleans up a newly created branch and worktree without touching pre-existing branches", async () => {
+    const { store, service, git, sessions, worktree } = await harness();
+    await plan(service);
+    const originalSwitch = git.switchNewBranch.bind(git);
+    git.switchNewBranch = async (cwd, branch, startPoint) => {
+      await originalSwitch(cwd, branch, startPoint);
+      throw new Error("switch failed after branch creation");
+    };
+    const switchFailed = await service.spawn({ missionID: "t1" });
+    expect(switchFailed).toMatchObject({ ok: false, reason: "worktree-failed" });
+    expect(git.deleteBranchCalls).toEqual(["feat/alpha-feature"]);
+    expect(git.branches.has("feat/alpha-feature")).toBe(false);
+    expect(worktree.removed.length).toBeGreaterThan(0);
+    git.switchNewBranch = originalSwitch;
+
+    sessions.createError = "session failed";
+    const sessionFailed = await service.spawn({ missionID: "t1" });
+    expect(sessionFailed).toMatchObject({ ok: false, reason: "session-failed" });
+    expect(git.deleteBranchCalls).toHaveLength(2);
+    expect(git.branches.has("feat/alpha-feature")).toBe(false);
+    sessions.createError = null;
+
+    const originalTransaction = store.transaction.bind(store);
+    store.transaction = (async () => {
+      throw new Error("store down");
+    }) as never;
+    const txFailed = await service.spawn({ missionID: "t1" });
+    expect(txFailed).toMatchObject({ ok: false, reason: "store-error" });
+    expect(git.deleteBranchCalls).toHaveLength(3);
+    expect(git.branches.has("feat/alpha-feature")).toBe(false);
+    store.transaction = originalTransaction;
+
+    git.branches.add("feat/alpha-feature");
+    const exists = await service.spawn({ missionID: "t1" });
+    expect(exists).toMatchObject({ ok: false, reason: "branch-exists" });
+    expect(git.deleteBranchCalls).toHaveLength(3);
+    expect(git.branches.has("feat/alpha-feature")).toBe(true);
   });
 
   test("complete requires a worker commit beyond the spawn snapshot", async () => {

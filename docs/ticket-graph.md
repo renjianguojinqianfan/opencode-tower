@@ -20,7 +20,7 @@ interface WorkItem {
 
 `id`、`title`、`acceptance` 和非空 `scope` 必填；`kind` 可选（`"build"` / `"survey"` / `"artifact"`），默认 `"build"`。Tower 在预览或应用前校验整张图：ID 必须唯一，依赖必须存在，拒绝自依赖和环，acceptance 不能为空，scope 不能缺失或为空。Tower 从不推断 scope。
 
-Survey mission（`kind: "survey"`）只读：`TowerComplete` 跳过 `no-commits`，要求相对 base 零改动且 worktree HEAD 与 mission branch tip 一致（有改动返回 `read-only-survey`，tip 不一致返回 `tip-moved`）；`TowerMerge` 不查 review/stale-base/out-of-scope/base-dirty、不执行 `git merge`，统一把 `mergedTip` 记为当时的 base tip 并写日志 `noop:true`。Survey 不参与 review（`requestReview` 返回 `not-reviewable`）和 rebase（`TowerRebase` 返回 `not-rebasable`）。
+Survey mission（`kind: "survey"`）只读：`TowerComplete` 跳过 `no-commits`，要求相对 diffBase（base 或 spawnBase snapshot）零改动且 worktree HEAD 与 mission branch tip 一致（有改动返回 `read-only-survey`，tip 不一致返回 `tip-moved`）；`TowerMerge` 不查 review/stale-base/out-of-scope/base-dirty、不执行 `git merge`，统一把 `mergedTip` 记为当时的 base tip 并写日志 `noop:true`。Survey 不参与 review（`requestReview` 返回 `not-reviewable`）和 rebase（`TowerRebase` 返回 `not-rebasable`）。
 
 Artifact mission（`kind: "artifact"`）要求 `TowerComplete` 带非空 `keyArtifacts`（仓库内相对路径，在 scope 内、在 diff 中、tip 上是 blob），由 controller 通过 `TowerMission action:"accept"` 将 `acceptanceTip` 绑定到 `completionTip` 验收整个 tip；merge 不要求 review（独立 review 仅 advisory），新提交或 rebase 后需重新 accept。
 
