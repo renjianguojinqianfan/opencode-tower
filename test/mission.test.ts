@@ -212,6 +212,7 @@ async function harness(options?: {
   model?: SessionModel;
   workerModel?: SessionModel;
   reviewerModel?: SessionModel;
+  maxRunning?: number;
   now?: () => Date;
 }) {
   const dir = await mkdtemp(join(tmpdir(), "tower-mission-"));
@@ -245,6 +246,7 @@ async function harness(options?: {
     ...(options?.model ? { model: options.model } : {}),
     ...(options?.workerModel ? { workerModel: options.workerModel } : {}),
     ...(options?.reviewerModel ? { reviewerModel: options.reviewerModel } : {}),
+    ...(options?.maxRunning !== undefined ? { maxRunning: options.maxRunning } : {}),
   });
 
   return {
@@ -689,6 +691,42 @@ describe("mission service", () => {
     const spawned = await service.spawn({ missionID: "zh" });
     expect(spawned.ok).toBe(true);
     expect(git.branches.has(branch)).toBe(true);
+  });
+
+  test("maxRunning limits concurrent active missions and releases the slot when a mission ends", async () => {
+    const { service, worktree, sessions } = await harness({ maxRunning: 1 });
+    await plan(service);
+
+    const first = await service.spawn({ missionID: "t1" });
+    expect(first.ok).toBe(true);
+    const second = await service.spawn({ missionID: "t2" });
+    expect(second).toMatchObject({ ok: false, reason: "max-running" });
+    expect(worktree.created).toHaveLength(1);
+    expect(sessions.created).toHaveLength(1);
+
+    expect((await service.abandon({ missionID: "t1" })).ok).toBe(true);
+    const afterAbandon = await service.spawn({ missionID: "t2" });
+    expect(afterAbandon.ok).toBe(true);
+
+    expect((await service.pause({ missionID: "t2" })).ok).toBe(true);
+    const afterPause = await service.spawn({ missionID: "t3" });
+    expect(afterPause.ok).toBe(true);
+  });
+
+  test("spawnFrontier stops at maxRunning and reports remaining ready missions as skipped", async () => {
+    const { service } = await harness({ ticketGraph: true, maxRunning: 1 });
+    const items = [
+      { id: "alpha", title: "Alpha", acceptance: ["alpha works"], scope: ["src/alpha.ts"] },
+      { id: "beta", title: "Beta", acceptance: ["beta works"], scope: ["src/beta.ts"] },
+    ];
+    expect((await service.planItems({ items, apply: true })).ok).toBe(true);
+
+    const frontier = await service.spawnFrontier({});
+    expect(frontier.ok).toBe(true);
+    if (!frontier.ok || !frontier.data) return;
+    expect(frontier.data.ready).toEqual(["alpha", "beta"]);
+    expect(frontier.data.spawned.map((entry) => entry.missionID)).toEqual(["alpha"]);
+    expect(frontier.data.skipped).toEqual([{ missionID: "beta", reason: "max-running" }]);
   });
 
   test("spawn requires the base checkout when the main tree is dirty", async () => {

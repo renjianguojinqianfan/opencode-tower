@@ -129,6 +129,18 @@ export default Plugin.define({
 
     const workerModel = parseSessionModelOption("workerModel", ctx.options.workerModel);
     const reviewerModel = parseSessionModelOption("reviewerModel", ctx.options.reviewerModel);
+    let maxRunning = 4;
+    if (ctx.options.maxRunning !== undefined) {
+      if (
+        typeof ctx.options.maxRunning === "number" &&
+        Number.isInteger(ctx.options.maxRunning) &&
+        ctx.options.maxRunning > 0
+      ) {
+        maxRunning = ctx.options.maxRunning;
+      } else {
+        console.warn("[tower] Ignoring invalid maxRunning option: expected a positive integer.");
+      }
+    }
 
     const mission = createMissionService({
       store,
@@ -146,6 +158,7 @@ export default Plugin.define({
         : {}),
       reviewerTimeoutMs:
         typeof ctx.options.reviewerTimeoutMs === "number" ? ctx.options.reviewerTimeoutMs : undefined,
+      maxRunning,
       ...(ctx.options.workItemImporter === true
         ? { importWorkItems: createWorkItemImporter(canonical) }
         : {}),

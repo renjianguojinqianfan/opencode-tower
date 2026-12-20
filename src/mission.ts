@@ -176,6 +176,7 @@ export interface MissionServiceOptions {
   autoSpawn?: boolean;
   spawnRequiresDeps?: boolean;
   reviewerTimeoutMs?: number;
+  maxRunning?: number;
   importWorkItems?: WorkItemImporter;
   workItemSource?: string;
   workItemPattern?: string;
@@ -498,6 +499,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
   const autoSpawn = options.autoSpawn ?? false;
   const spawnRequiresDeps = options.spawnRequiresDeps ?? ticketGraph;
   const reviewerTimeoutMs = options.reviewerTimeoutMs ?? 300_000;
+  const maxRunning =
+    typeof options.maxRunning === "number" && Number.isInteger(options.maxRunning) && options.maxRunning > 0
+      ? options.maxRunning
+      : 4;
   const closeTicket = options.closeTicket ?? createLocalTicketCloseAdapter(store.canonical);
   const { closeFinalTickets, closedTicketPaths, finalizeData } = createCloseout({ store, closeTicket, now });
 
@@ -706,6 +711,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         continue;
       }
       if (!autoSpawn) continue;
+      if (active.length >= maxRunning) {
+        advance.skipped.push({ missionID: mission.id, reason: "max-running" });
+        continue;
+      }
       const outcome = await launchMission(mission, active, model);
       if ("spawned" in outcome) advance.spawned.push(outcome.spawned);
       else advance.skipped.push(outcome.skipped);
@@ -945,23 +954,28 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (mission.status !== "planned" && mission.status !== "blocked" && mission.status !== "paused") {
         return fail("not-planned", `Mission ${mission.id} is ${mission.status}.`);
       }
-      if (spawnRequiresDeps || ticketGraph) {
-        const missions = (await store.listMissions()) as Mission[];
-        if (spawnRequiresDeps) {
-          const unmerged = unmergedDependencies(mission, missions);
-          if (unmerged.length > 0) {
-            return fail("deps-unmerged", `Mission ${mission.id} has unmerged dependencies: ${unmerged.join(", ")}.`);
-          }
+      const missions = (await store.listMissions()) as Mission[];
+      if (spawnRequiresDeps) {
+        const unmerged = unmergedDependencies(mission, missions);
+        if (unmerged.length > 0) {
+          return fail("deps-unmerged", `Mission ${mission.id} has unmerged dependencies: ${unmerged.join(", ")}.`);
         }
-        if (ticketGraph) {
-          const active = missions.filter((entry) => entry.id !== mission.id && entry.status === "active");
-          if (activeScopeConflict(mission, active)) {
-            return fail(
-              "scope-busy",
-              `Mission ${mission.id} overlaps active mission(s): ${active.map((entry) => entry.id).join(", ")}.`,
-            );
-          }
+      }
+      if (ticketGraph) {
+        const active = missions.filter((entry) => entry.id !== mission.id && entry.status === "active");
+        if (activeScopeConflict(mission, active)) {
+          return fail(
+            "scope-busy",
+            `Mission ${mission.id} overlaps active mission(s): ${active.map((entry) => entry.id).join(", ")}.`,
+          );
         }
+      }
+      const activeCount = missions.filter((entry) => entry.id !== mission.id && entry.status === "active").length;
+      if (activeCount >= maxRunning) {
+        return fail(
+          "max-running",
+          `Concurrency limit reached: ${activeCount} active mission(s), maxRunning=${maxRunning}.`,
+        );
       }
       const mainBranch = await git.currentBranch();
       if (mainBranch !== state.base && (await git.dirtyFiles(store.canonical)).length > 0) {
@@ -1060,6 +1074,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           continue;
         }
         data.ready.push(mission.id);
+        if (active.length >= maxRunning) {
+          data.skipped.push({ missionID: mission.id, reason: "max-running" });
+          continue;
+        }
         const outcome = await launchMission(mission, active, input.model);
         if ("spawned" in outcome) data.spawned.push(outcome.spawned);
         else data.skipped.push(outcome.skipped);

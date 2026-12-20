@@ -113,7 +113,7 @@ class AdvanceSessions implements SessionPort {
   }
 }
 
-async function harness(autoSpawn = false, ticketGraph = true) {
+async function harness(autoSpawn = false, ticketGraph = true, maxRunning?: number) {
   const dir = await mkdtemp(join(tmpdir(), "tower auto advance "));
   dirs.push(dir);
   const store = new TowerStore(dir);
@@ -137,6 +137,7 @@ async function harness(autoSpawn = false, ticketGraph = true) {
     },
     ticketGraph,
     autoSpawn,
+    ...(maxRunning !== undefined ? { maxRunning } : {}),
   });
   return { store, git, worktree, sessions, notifications, service };
 }
@@ -233,6 +234,23 @@ describe("ticket graph merge auto-advance", () => {
     expect(merged.data.spawned).toEqual([]);
     expect(merged.data.skipped).toEqual([{ missionID: "beta", reason: "scope-busy" }]);
     expect(sessions.created.filter((entry) => entry.title.startsWith("Tower beta"))).toHaveLength(0);
+  });
+
+  test("autoSpawn skips newly ready missions when maxRunning is reached", async () => {
+    const { service, git, sessions } = await harness(true, true, 1);
+    await plan(service);
+    await completeAndReview(service, git, "alpha");
+    expect((await service.spawn({ missionID: "independent" })).ok).toBe(true);
+    const sessionsBefore = sessions.created.length;
+
+    const merged = await service.merge({ missionID: "alpha" });
+
+    expect(merged.ok).toBe(true);
+    if (!merged.ok || !merged.data) return;
+    expect(merged.data.newlyReady.map((entry) => entry.id)).toEqual(["beta"]);
+    expect(merged.data.spawned).toEqual([]);
+    expect(merged.data.skipped).toEqual([{ missionID: "beta", reason: "max-running" }]);
+    expect(sessions.created).toHaveLength(sessionsBefore);
   });
 
   test("a failed merge gate never advances or spawns", async () => {

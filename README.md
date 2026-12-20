@@ -10,7 +10,7 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 - `TowerPlan` 把目标拆成 mission：`id`/`title`/`scope` 必填，`kind` 可选 `"build"`（默认）或 `"survey"`（只读调研），`deps`/`tasks`/`context` 可选；scope 支持文件、目录和 glob，重叠 scope 自动加 merge dep。
 - 可选的 ticket-graph 模式直接接收中性 `WorkItem` 图（`id/title/kind?/deps/acceptance/scope/context`），先全量预览，再原子落成 mission；默认关闭。
 - `TowerSpawnFrontier` 只启动依赖已满足且没有 active scope 冲突的任务；`TowerStatus` 与 TUI 显示 frontier、blocked reason 和 wave。
-- `TowerSpawn` 为每个 mission 创建 worktree + branch，并在其中启动 worker session；ticket-graph 模式下，scope 与 active mission 重叠时拒绝为 `scope-busy`。
+- `TowerSpawn` 为每个 mission 创建 worktree + branch，并在其中启动 worker session；ticket-graph 模式下，scope 与 active mission 重叠时拒绝为 `scope-busy`；并发 active mission 达到 `maxRunning` 上限（默认 4）时拒绝为 `max-running`。
 - worker 完成后调用 `TowerComplete`；build mission 要求有提交，survey mission 只读、要求相对 base 零改动（跳过 `no-commits`，有改动返回 `read-only-survey`）。build mission 再由 Tower 启动一个只读 reviewer session，审查指定 tip。
 - `TowerMerge` 对 build mission 按顺序检查：mission 状态、tasks/blockers、worker 是否仍在跑、依赖、branch 归属、base 是否落后、review（必须 clean 且 merge 已批准、tip 匹配）、scope，以及主 checkout 中会被覆盖的未提交改动；合并前拒绝进行中的 merge（`repo-busy`），按评估时固定的 completion tip 执行 `git merge --no-ff`：非冲突失败返回 `merge-failed` 且不标 blocked/handoff，冲突 abort 后校验 HEAD/merge 状态/dirty 文件（校验失败返回 `recovery-required`），合并后校验失败或分支前进返回 `recovery-required`/`tip-moved` 而不误标 `merged`。survey mission 不需要 review，不调用 `git merge`、不检查 stale-base/out-of-scope/base-dirty，校验零改动后直接标 `merged`（日志 `noop: true`）。
 - `TowerRebase` 处理 build mission 的 stale base；冲突时 abort，把 mission 标为 `blocked`，交还 worker 解决；survey mission 拒绝（`not-rebasable`）。无冲突 rebase 记录 `rebaseWaivers` 链（旧 tip → 新 tip）、更新 `completionTip` 并保留旧 clean review；`TowerMerge` 沿 waiver 链豁免重审（日志 `review_waived:"yes"`），但 worker 在 rebase 后新提交、手工改 branch tip 或冲突解决后仍需重审（`tip-moved`）。
@@ -133,7 +133,7 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
 
 先用 `TowerPlanItems { items }` 做全量校验和纯预览（不写状态，也不枚举 mission 或检查 git branch），再用 `{ items, apply: true }` 原子落成 mission，随后调用 `TowerSpawnFrontier`。缺 scope、未知依赖、重复 ID 或环都会整体拒绝；Tower 不推断 scope。可选本地 JSON/markdown importer 支持目录加 `pattern` 导入、跨文件 deps 和逐项来源映射；`to-tickets` 的 `#`/`##`、`**Blocked by:**`、`**Status:**` 与 `- [ ]` 格式可直接读取，但票文件没有 scope，必须在 `TowerPlanItems` 输入中显式传 `scopeMap`。它不依赖 skill 或 tracker 配置，配置与格式见 [docs/work-item-importer.md](docs/work-item-importer.md)。
 
-兼容性上，原有 build 模式的 deps 默认只 gate `TowerMerge`；`spawnRequiresDeps: true` 才让 deps gate `TowerSpawn`，ticket-graph 模式默认打开它，并让 deps gate `TowerSpawnFrontier`，因此下游必须等上游 merged 或 abandoned 才能启动。`autoSpawn` 默认 false；merge 后是否自动开启新 frontier 由该选项控制。`workItemPattern` 可作为目录导入的默认 pattern；`reviewerTimeoutMs` 控制 review retry 超时，默认 `300000`ms。`reconcile` 默认 true（设为 false 关闭自动唤醒巡检）；`reconcileIntervalMs` 默认 `60000`，最小按 `1000`ms 保护。
+兼容性上，原有 build 模式的 deps 默认只 gate `TowerMerge`；`spawnRequiresDeps: true` 才让 deps gate `TowerSpawn`，ticket-graph 模式默认打开它，并让 deps gate `TowerSpawnFrontier`，因此下游必须等上游 merged 或 abandoned 才能启动。`autoSpawn` 默认 false；merge 后是否自动开启新 frontier 由该选项控制。`workItemPattern` 可作为目录导入的默认 pattern；`reviewerTimeoutMs` 控制 review retry 超时，默认 `300000`ms。`reconcile` 默认 true（设为 false 关闭自动唤醒巡检）；`reconcileIntervalMs` 默认 `60000`，最小按 `1000`ms 保护。`maxRunning` 限制同时处于 `active` 的 mission 数量（默认 `4`，必须是正整数；非法值忽略并打印 `[tower]` warning）：`TowerSpawn` 超限返回 `max-running`，`TowerSpawnFrontier` 和 `autoSpawn` 把剩余 ready mission 记入 `skipped`（reason `max-running`）；`paused`/`blocked`/`completed`/`merged`/`abandoned` 不占名额。
 
 插件 options 还支持按角色指定模型（`variant` 可选）：
 
@@ -230,7 +230,7 @@ npm 侧使用 GitHub Actions Trusted Publishing（OIDC），不需要在仓库�
 - worker/reviewer 默认继承 Tower 当前模型；可用插件 options `workerModel`/`reviewerModel` 按角色指定模型（含可选 `variant`），没有 model pool。
 - 没有 inbox / findings 工具；`TowerMission action:"steer"` 通过 `delivery:"steer"` 注入当前 worker/reviewer 的下一步执行。
 - TUI 面板只读；没有 GUI part。
-- 没有全局并发上限。
+- 并发上限按 active mission 数计算，默认 `maxRunning: 4`，可按插件 options 调整；没有 worker model pool 或跨 workspace 限流。
 - 重启后不会自动恢复 worker，需要显式 `resume`；reconcile 巡检只会在 owner 空闲时两 tick 确认 gap 后唤醒 owner，不直接恢复 worker。
 - 自动唤醒失败退避只按消息文本分类 provider overload/quota（含 `retry-after` / `retryAfterMs`）；`session.execution.succeeded` 暂不自动清除 backoff，下一次成功唤醒或状态推进操作会清除。
 - `/tower <base>` 不会自动创建 base branch。

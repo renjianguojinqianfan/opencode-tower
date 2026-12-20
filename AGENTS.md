@@ -89,7 +89,7 @@ OPENCODE_SERVER=http://127.0.0.1:4099 OPENCODE_PASSWORD=<password> \
 - 只实现 build 与 survey；artifact 未实现（无类型、无门禁，README 已声明）。
 - review waiver 只覆盖 Tower 发起的无冲突 rebase；冲突解决、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不会豁免重审。
 - 损坏的 `state.json` / mission / review 文件会改名备份为 `*.corrupt-<timestamp>` 并跳过；state 备份失败且原文件仍在会抛 `tower-state-corrupt-unbacked` 而不恢复/覆盖；state 丢失/损坏恢复只回退 `mode:"off"` + mission 索引，base/owner/roster 仍丢失；死/过期锁通过 `<lock>.reap` 独占认领后复核再回收，活 pid 不按 mtime 回收，无法解析 pid/陈旧 reap 回退 mtime 30s；pid 复用仍可能误判为活锁。
-- 插件 options 实际只读：`ticketGraph`、`autoSpawn`、`spawnRequiresDeps`、`reviewerTimeoutMs`、`workItemImporter`、`workItemSource`、`workItemPattern`、`workerModel`、`reviewerModel`、`reconcile`、`reconcileIntervalMs`（`src/index.ts`）；`workerModel`/`reviewerModel` 接受 `{ providerID, id, variant? }`，非法值忽略并打 `[tower]` warning；`agent`/`model` 未暴露（`agent` 固定 `general`；未配置角色模型时回退 owner 当前 model）。
+- 插件 options 实际只读：`ticketGraph`、`autoSpawn`、`spawnRequiresDeps`、`reviewerTimeoutMs`、`maxRunning`、`workItemImporter`、`workItemSource`、`workItemPattern`、`workerModel`、`reviewerModel`、`reconcile`、`reconcileIntervalMs`（`src/index.ts`）；`maxRunning` 必须是正整数（默认 4），非法值忽略并打 `[tower]` warning；`workerModel`/`reviewerModel` 接受 `{ providerID, id, variant? }`，非法值忽略并打 `[tower]` warning；`agent`/`model` 未暴露（`agent` 固定 `general`；未配置角色模型时回退 owner 当前 model）。
 - `guards.ts` 只拦 `shell` 工具里的 `git merge|rebase` 字符串（Tower 开启且角色/租约不符时），不防 `git reset --hard` / `rm` 等；worktree 不是安全边界。
 - 与 Kimi Tower 的差距（artifact、inbox/findings、并发/限流、bashGuard 等）尚无落盘文档；对齐前先读 `E:\code\kimi-code\packages\agent-core-v2\src\features\tower\`。
 

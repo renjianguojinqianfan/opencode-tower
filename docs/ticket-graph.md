@@ -25,7 +25,7 @@ V1 支持内联 items，以及可选的本地 JSON/markdown 导入。Importer �
 
 ## Frontier 与兼容性
 
-`TowerSpawnFrontier` 只启动依赖为 `merged` 或 `abandoned`、且 scope 与 active mission 不冲突的 planned mission。它返回 `ready`、`spawned`、`skipped`、`blocked` 列表。ticket-graph 模式下直接调用 `TowerSpawn` 时，scope 与 active mission 重叠也会返回 `scope-busy`。Scope 冲突和未满足依赖会在 `TowerStatus` 和 TUI 中显示为 blocked reason；依赖深度显示为 `wave`。
+`TowerSpawnFrontier` 只启动依赖为 `merged` 或 `abandoned`、且 scope 与 active mission 不冲突的 planned mission。它返回 `ready`、`spawned`、`skipped`、`blocked` 列表。ticket-graph 模式下直接调用 `TowerSpawn` 时，scope 与 active mission 重叠也会返回 `scope-busy`。同时处于 `active` 的 mission 达到 `maxRunning`（默认 4）时，`TowerSpawn` 返回 `max-running`，`TowerSpawnFrontier` 与 `autoSpawn` 把剩余 ready mission 记入 `skipped`（reason `max-running`）。Scope 冲突和未满足依赖会在 `TowerStatus` 和 TUI 中显示为 blocked reason；依赖深度显示为 `wave`。
 
 `TowerMerge` 的依赖门禁是原有 Tower 兼容行为。`TowerSpawn` 只在打开 `spawnRequiresDeps` 时检查依赖；ticket-graph 模式默认打开。`TowerSpawnFrontier` 要求 ticket-graph 模式，并且总是检查依赖。默认 build 模式仍可提前 spawn 依赖未满足的 mission，但不能在依赖满足前 merge。
 

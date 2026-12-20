@@ -352,6 +352,31 @@ test("server plugin ignores invalid workerModel and reviewerModel options with a
   }
 }, 30000);
 
+test("server plugin ignores invalid maxRunning options with a warning", async () => {
+  const warns: string[] = [];
+  const originalWarn = console.warn;
+  const originalLog = console.log;
+  console.warn = (...args: unknown[]) => {
+    warns.push(args.map((arg) => String(arg)).join(" "));
+  };
+  console.log = () => undefined;
+  try {
+    for (const invalid of [0, -1, 1.5, "2"]) {
+      const loaded = await load({ maxRunning: invalid });
+      try {
+        expect(
+          warns.some((line) => line.startsWith("[tower]") && line.includes("maxRunning")),
+        ).toBe(true);
+      } finally {
+        await loaded.cleanup();
+      }
+    }
+  } finally {
+    console.warn = originalWarn;
+    console.log = originalLog;
+  }
+}, 30000);
+
 test("server plugin serves worker transcript through TowerMission", async () => {
   const loaded = await load();
   try {
