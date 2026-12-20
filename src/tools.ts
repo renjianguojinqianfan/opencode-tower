@@ -180,14 +180,14 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerMission",
       description:
-        "Tower controller only. Inspect, review, steer, pause, resume, abandon, or retry a timed-out review for a mission.",
+        "Tower controller only. Inspect, review, steer, pause, resume, abandon, retry a timed-out review, or read the worker transcript for a mission.",
       input: {
         type: "object",
         properties: {
           missionID: { type: "string" },
           action: {
             type: "string",
-            enum: ["status", "review", "steer", "resume", "abandon", "pause", "retry-review"],
+            enum: ["status", "review", "steer", "resume", "abandon", "pause", "retry-review", "transcript"],
           },
           text: { type: "string" },
         },
@@ -199,7 +199,7 @@ export async function registerTowerTools(
           await mission.mission({
             ...(input as {
               missionID?: string;
-              action?: "status" | "review" | "steer" | "resume" | "abandon" | "pause" | "retry-review";
+              action?: "status" | "review" | "steer" | "resume" | "abandon" | "pause" | "retry-review" | "transcript";
               text?: string;
             }),
             model: await ownerModel(ctx, context.sessionID),

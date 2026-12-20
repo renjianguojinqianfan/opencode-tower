@@ -21,6 +21,7 @@ import { createTowerMode } from "./mode";
 import { ALL_TOWER_TOOLS, allowedTools } from "./roles";
 import { TowerStore } from "./store";
 import { registerTowerTools } from "./tools";
+import { formatTranscript } from "./transcript";
 import { opencodeVersionWarning } from "./version";
 
 export function parseSessionModelOption(name: string, value: unknown): SessionModel | undefined {
@@ -106,6 +107,10 @@ export default Plugin.define({
         await ctx.session.interrupt({ sessionID, resume: false });
       },
       inspect: inspectSession,
+      async transcript(sessionID) {
+        const messages = await ctx.session.context({ sessionID });
+        return formatTranscript(messages);
+      },
     };
 
     async function notifyTower(text: string): Promise<void> {

@@ -38,6 +38,7 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
   const commands = new Map<string, { execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void> }>();
   const contextHooks: Array<(event: ContextEvent) => Promise<void>> = [];
   const syntheticTexts: string[] = [];
+  let contextMessages: unknown[] = [];
   const createdSessions: Array<{
     agent: string;
     model?: unknown;
@@ -70,6 +71,7 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
       },
       prompt: async () => undefined,
       interrupt: async () => undefined,
+      context: async (_input: { sessionID: string }) => contextMessages,
       synthetic: async ({ text }: { text: string }) => {
         syntheticTexts.push(text);
       },
@@ -99,6 +101,9 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
     syntheticTexts,
     createdSessions,
     context: runContext,
+    setContextMessages: (messages: unknown[]) => {
+      contextMessages = messages;
+    },
     cleanup: typeof cleanup === "function" ? cleanup : () => undefined,
   };
 }
@@ -282,6 +287,31 @@ test("server plugin ignores invalid workerModel and reviewerModel options with a
   } finally {
     console.warn = originalWarn;
     console.log = originalLog;
+  }
+}, 30000);
+
+test("server plugin serves worker transcript through TowerMission", async () => {
+  const loaded = await load();
+  try {
+    const store = new TowerStore(loaded.dir);
+    await store.transaction(async (tx) => {
+      await tx.writeMission({ id: "m1", status: "active", owner: "ses_worker" } as never);
+    });
+    loaded.setContextMessages([
+      { type: "user", text: "hello" },
+      { type: "assistant", content: [{ type: "text", text: "done" }] },
+    ]);
+
+    const result = await loaded.tools.get("TowerMission")!.execute(
+      { missionID: "m1", action: "transcript" },
+      { sessionID: "ses_tower" },
+    );
+
+    expect(result.content).toContain("Transcript for m1 (ses_worker): 2 line(s).");
+    expect(result.content).toContain("user: hello");
+    expect(result.content).toContain("assistant: done");
+  } finally {
+    await loaded.cleanup();
   }
 }, 30000);
 

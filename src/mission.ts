@@ -155,6 +155,7 @@ export interface SessionPort {
   prompt(input: { sessionID: string; text: string; delivery?: "steer" | "queue" }): Promise<void>;
   interrupt?(sessionID: string): Promise<void>;
   inspect?(sessionID: string): Promise<SessionInspection>;
+  transcript?(sessionID: string): Promise<string[]>;
 }
 
 export interface MissionServiceOptions {
@@ -394,7 +395,15 @@ export interface MergeResult {
   skipped: MergeAdvanceData["skipped"];
 }
 
-export type MissionAction = "status" | "review" | "steer" | "resume" | "abandon" | "pause" | "retry-review";
+export type MissionAction =
+  | "status"
+  | "review"
+  | "steer"
+  | "resume"
+  | "abandon"
+  | "pause"
+  | "retry-review"
+  | "transcript";
 
 export interface MissionService {
   plan(input: { missions: MissionPlanInput[] }): Promise<ServiceResult<{ missions: Mission[] }>>;
@@ -1887,12 +1896,36 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         "abandon",
         "pause",
         "retry-review",
+        "transcript",
       ];
       if (action !== undefined && !validActions.includes(action)) {
         return fail("invalid-action", `Unknown mission action: ${String(action)}.`);
       }
       if (action !== "steer" && typeof input.text === "string" && input.text.trim() !== "") {
         return fail("invalid-input", 'text is only supported with action "steer".');
+      }
+      if (action === "transcript") {
+        if (!input.missionID) return fail("missing-mission", "Mission id is required for action transcript.");
+        const mission = await readMission(input.missionID);
+        if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+        if (!mission.owner) return fail("no-worker", `Mission ${mission.id} has no worker session.`);
+        if (!sessions.transcript) {
+          return fail("transcript-unavailable", "Session transcript inspection is not available.");
+        }
+        let lines: string[];
+        try {
+          lines = await sessions.transcript(mission.owner);
+        } catch (error) {
+          return fail(
+            "transcript-failed",
+            `Could not read transcript for ${mission.owner}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        return {
+          ok: true,
+          message: `Transcript for ${mission.id} (${mission.owner}): ${lines.length} line(s).`,
+          data: { missionID: mission.id, sessionID: mission.owner, lines },
+        };
       }
       if (action === "review" || action === "resume" || action === "pause" || action === "abandon" || action === "retry-review") {
         if (!input.missionID) return fail("missing-mission", `Mission id is required for action ${action}.`);

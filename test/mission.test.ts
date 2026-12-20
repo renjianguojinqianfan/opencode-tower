@@ -158,7 +158,10 @@ class FakeSessions implements SessionPort {
   }> = [];
   readonly prompts: Array<{ sessionID: string; text: string }> = [];
   readonly interrupted: string[] = [];
+  readonly transcriptCalls: string[] = [];
   readonly live = new Map<string, boolean>();
+  transcriptLines: string[] = [];
+  transcriptError: string | null = null;
   promptError: string | null = null;
   private count = 0;
 
@@ -192,6 +195,12 @@ class FakeSessions implements SessionPort {
 
   async inspect(sessionID: string): Promise<{ running: boolean }> {
     return { running: this.live.get(sessionID) ?? true };
+  }
+
+  async transcript(sessionID: string): Promise<string[]> {
+    this.transcriptCalls.push(sessionID);
+    if (this.transcriptError) throw new Error(this.transcriptError);
+    return [...this.transcriptLines];
   }
 }
 
@@ -987,6 +996,48 @@ describe("mission service", () => {
     ).toMatchObject({ ok: true });
     expect((await store.readState())?.roster[worker2]).toMatchObject({ role: "worker", mission: "t2", status: "active" });
     expect((await store.readState())?.roster[worker2]?.diedAt).toBeUndefined();
+  });
+
+  test("mission transcript returns worker lines and reports missing, unavailable, and failed reads", async () => {
+    const { service, sessions } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const workerID = spawned.data.sessionID;
+    sessions.transcriptLines = ["user: hello", "assistant: done"];
+
+    expect(await service.mission({ missionID: "t1", action: "transcript" })).toEqual({
+      ok: true,
+      message: `Transcript for t1 (${workerID}): 2 line(s).`,
+      data: { missionID: "t1", sessionID: workerID, lines: ["user: hello", "assistant: done"] },
+    });
+    expect(sessions.transcriptCalls).toEqual([workerID]);
+
+    expect(await service.mission({ action: "transcript" })).toMatchObject({ ok: false, reason: "missing-mission" });
+    expect(await service.mission({ missionID: "nope", action: "transcript" })).toMatchObject({ ok: false, reason: "not-found" });
+    expect(await service.mission({ missionID: "t1", action: "transcript", text: "nope" })).toMatchObject({
+      ok: false,
+      reason: "invalid-input",
+    });
+
+    await service.plan({ missions: [{ id: "unspawned", title: "unspawned", scope: ["src/unspawned.ts"] }] });
+    expect(await service.mission({ missionID: "unspawned", action: "transcript" })).toMatchObject({
+      ok: false,
+      reason: "no-worker",
+    });
+
+    sessions.transcriptError = "session gone";
+    expect(await service.mission({ missionID: "t1", action: "transcript" })).toMatchObject({
+      ok: false,
+      reason: "transcript-failed",
+    });
+    sessions.transcriptError = null;
+
+    (sessions as unknown as { transcript?: SessionPort["transcript"] }).transcript = undefined;
+    expect(await service.mission({ missionID: "t1", action: "transcript" })).toMatchObject({
+      ok: false,
+      reason: "transcript-unavailable",
+    });
   });
 
   test("mission rejects invalid actions, status text, and incomplete steer inputs", async () => {
