@@ -34,13 +34,22 @@ const dirs: string[] = [];
 
 class FakeGit implements GitPort {
   readonly branches = new Set(["main"]);
-  readonly current = new Map<string, string>();
+  readonly current = new Map<string, string | null>();
   readonly heads = new Map<string, string>([["main", "base-tip"]]);
   readonly branchTips = new Map<string, string>([["main", "base-tip"]]);
   readonly clean = new Map<string, boolean>();
   readonly commits = new Set<string>();
   changed: string[] = [];
+  changedPairs = new Map<string, string[]>();
   dirty: string[] = [];
+  baseDirty: { paths: string[]; unmerged: string[] } = { paths: [], unmerged: [] };
+  snapshotCommit: string | null = null;
+  snapshotCalls: Array<{ cwd: string; baseRef: string; message: string }> = [];
+  switchCalls: Array<{ cwd: string; branch: string; startPoint?: string }> = [];
+  hasCommitsSinceCalls: Array<{ base: string; cwd: string }> = [];
+  changedFilesCalls: Array<{ from: string; to: string }> = [];
+  ancestorCalls: Array<{ ancestor: string; descendant: string }> = [];
+  ancestorOverride?: (ancestor: string, descendant: string) => boolean | undefined;
   missing = new Set<string>();
   ancestor = true;
   ancestorAfterMerge = true;
@@ -57,7 +66,8 @@ class FakeGit implements GitPort {
   mergeInProgress?: (cwd: string) => Promise<boolean>;
 
   async currentBranch(cwd = "canonical"): Promise<string | null> {
-    return this.current.get(cwd) ?? "main";
+    const value = this.current.get(cwd);
+    return value === undefined ? "main" : value;
   }
 
   async branchExists(name: string): Promise<boolean> {
@@ -76,27 +86,52 @@ class FakeGit implements GitPort {
     return this.clean.get(cwd) ?? true;
   }
 
-  async isAncestor(): Promise<boolean> {
+  async baseDirtyEntries(cwd: string): Promise<{ paths: string[]; unmerged: string[] }> {
+    void cwd;
+    return { paths: [...this.baseDirty.paths], unmerged: [...this.baseDirty.unmerged] };
+  }
+
+  async snapshotBaseWip(cwd: string, baseRef: string, message: string): Promise<string | null> {
+    this.snapshotCalls.push({ cwd, baseRef, message });
+    return this.snapshotCommit;
+  }
+
+  async isAncestor(ancestor?: string, descendant?: string): Promise<boolean> {
+    if (ancestor !== undefined && descendant !== undefined) {
+      this.ancestorCalls.push({ ancestor, descendant });
+      if (this.ancestorOverride) {
+        const override = this.ancestorOverride(ancestor, descendant);
+        if (override !== undefined) return override;
+      }
+    }
     if (this.merged && !this.ancestorAfterMerge) return false;
     return this.ancestor;
   }
 
-  async hasCommitsSince(_base: string, cwd: string): Promise<boolean> {
+  async hasCommitsSince(base: string, cwd: string): Promise<boolean> {
+    this.hasCommitsSinceCalls.push({ base, cwd });
     return this.commits.has(cwd);
   }
 
-  async changedFiles(): Promise<string[]> {
-    return this.changed;
+  async changedFiles(from: string, to: string): Promise<string[]> {
+    this.changedFilesCalls.push({ from, to });
+    return this.changedPairs.get(`${from}..${to}`) ?? this.changed;
   }
 
   async dirtyFiles(): Promise<string[]> {
     return this.dirty;
   }
 
-  async switchNewBranch(cwd: string, branch: string): Promise<void> {
+  async switchNewBranch(cwd: string, branch: string, startPoint?: string): Promise<void> {
+    this.switchCalls.push({ cwd, branch, ...(startPoint !== undefined ? { startPoint } : {}) });
     this.branches.add(branch);
     this.current.set(cwd, branch);
-    this.heads.set(cwd, `tip:${branch}`);
+    if (startPoint !== undefined) {
+      this.heads.set(cwd, startPoint);
+      this.branchTips.set(branch, startPoint);
+    } else {
+      this.heads.set(cwd, `tip:${branch}`);
+    }
   }
 
   async isRegisteredWorktree(cwd?: string): Promise<boolean> {
@@ -870,6 +905,199 @@ describe("mission service", () => {
     git.current.set("canonical", "main");
     const result = await service.spawn({ missionID: "t1" });
     expect(result.ok).toBe(true);
+  });
+
+  test("spawn snapshots dirty base changes into spawnBase and briefs the worker", async () => {
+    const SPAWN_BASE = "abc1234def567890abc1234def567890abc1234d";
+    const { store, service, git, worktree, sessions } = await harness();
+    await plan(service);
+    git.baseDirty = { paths: ["src/registry.ts"], unmerged: [] };
+    git.snapshotCommit = SPAWN_BASE;
+
+    const result = await service.spawn({ missionID: "t1" });
+    expect(result.ok).toBe(true);
+    if (!result.ok || !result.data) throw new Error(result.message);
+    expect(result.data.mission.spawnBase).toBe(SPAWN_BASE);
+    expect((await store.readMission("t1"))?.spawnBase).toBe(SPAWN_BASE);
+    expect(git.snapshotCalls).toEqual([
+      {
+        cwd: store.canonical,
+        baseRef: "main",
+        message: "tower: snapshot of uncommitted base checkout changes (t1)",
+      },
+    ]);
+    expect(worktree.created[0]?.ref).toBe("main");
+    expect(git.switchCalls.at(-1)?.startPoint).toBe(SPAWN_BASE);
+    const prompt = sessions.prompts.find((entry) => entry.sessionID === result.data!.sessionID)?.text ?? "";
+    expect(prompt).toContain("snapshot commit abc1234");
+    expect(prompt).toContain("never revert, amend, or claim it as your own work");
+    expect(prompt).toContain("your own commits go on top of it");
+    expect(await readFile(store.paths.log, "utf8")).toContain(`"spawnBase":"${SPAWN_BASE}"`);
+  });
+
+  test("spawn without dirty base changes or snapshot commit does not record spawnBase", async () => {
+    const { store, service, git } = await harness();
+    await plan(service);
+    const clean = await service.spawn({ missionID: "t1" });
+    expect(clean.ok).toBe(true);
+    if (!clean.ok || !clean.data) throw new Error(clean.message);
+    expect(clean.data.mission.spawnBase).toBeUndefined();
+    expect((await store.readMission("t1"))?.spawnBase).toBeUndefined();
+    expect(git.snapshotCalls).toHaveLength(0);
+    expect(git.switchCalls.at(-1)?.startPoint).toBeUndefined();
+
+    git.baseDirty = { paths: ["src/registry.ts"], unmerged: [] };
+    git.snapshotCommit = null;
+    const noSnapshot = await service.spawn({ missionID: "t2" });
+    expect(noSnapshot.ok).toBe(true);
+    if (!noSnapshot.ok || !noSnapshot.data) throw new Error(noSnapshot.message);
+    expect(noSnapshot.data.mission.spawnBase).toBeUndefined();
+    expect(git.snapshotCalls).toHaveLength(1);
+    expect(git.switchCalls.at(-1)?.startPoint).toBeUndefined();
+  });
+
+  test("spawn refuses unmerged base paths and a dirty base checkout on another branch or detached HEAD", async () => {
+    const { service, git, worktree, sessions } = await harness();
+    await plan(service);
+    git.baseDirty = { paths: [], unmerged: ["src/registry.ts"] };
+    expect(await service.spawn({ missionID: "t1" })).toMatchObject({ ok: false, reason: "base-unmerged" });
+    expect(worktree.created).toHaveLength(0);
+    expect(sessions.created).toHaveLength(0);
+    expect(git.snapshotCalls).toHaveLength(0);
+
+    git.baseDirty = { paths: ["src/registry.ts"], unmerged: [] };
+    git.current.set("canonical", "other");
+    expect(await service.spawn({ missionID: "t1" })).toMatchObject({ ok: false, reason: "base-mismatch" });
+    git.current.set("canonical", null);
+    expect(await service.spawn({ missionID: "t1" })).toMatchObject({ ok: false, reason: "base-mismatch" });
+    expect(worktree.created).toHaveLength(0);
+    expect(sessions.created).toHaveLength(0);
+    expect(git.snapshotCalls).toHaveLength(0);
+
+    git.current.set("canonical", "main");
+    git.snapshotCommit = "abc1234def567890abc1234def567890abc1234d";
+    expect((await service.spawn({ missionID: "t1" })).ok).toBe(true);
+  });
+
+  test("complete requires a worker commit beyond the spawn snapshot", async () => {
+    const SPAWN_BASE = "abc1234def567890abc1234def567890abc1234d";
+    const { store, service, git } = await harness();
+    await plan(service);
+    git.baseDirty = { paths: ["src/registry.ts"], unmerged: [] };
+    git.snapshotCommit = SPAWN_BASE;
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const { sessionID, worktree } = spawned.data;
+    const mission = (await store.readMission("t1")) as Mission;
+
+    expect(
+      await service.complete({
+        sessionID,
+        missionID: "t1",
+        summary: "done",
+        tasksDone: mission.tasks.map((task) => task.id),
+      }),
+    ).toMatchObject({ ok: false, reason: "no-commits" });
+    expect(git.hasCommitsSinceCalls.at(-1)).toEqual({ base: SPAWN_BASE, cwd: worktree });
+
+    git.commits.add(worktree);
+    git.heads.set(worktree, "tip:t1");
+    git.branchTips.set(mission.branch, "tip:t1");
+    const completed = await service.complete({
+      sessionID,
+      missionID: "t1",
+      summary: "done",
+      tasksDone: mission.tasks.map((task) => task.id),
+    });
+    expect(completed.ok).toBe(true);
+  });
+
+  test("survey zero-change is measured relative to the spawn snapshot", async () => {
+    const SPAWN_BASE = "abc1234def567890abc1234def567890abc1234d";
+    const { store, service, git, sessions } = await harness();
+    await service.plan({
+      missions: [{ id: "s1", title: "read alpha", kind: "survey", scope: ["src/alpha.ts"], tasks: ["inspect"] }],
+    });
+    git.baseDirty = { paths: ["snapshot-only.txt"], unmerged: [] };
+    git.snapshotCommit = SPAWN_BASE;
+    const spawned = await service.spawn({ missionID: "s1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    expect(spawned.data.mission.spawnBase).toBe(SPAWN_BASE);
+    expect(git.branchTips.get("feat/read-alpha")).toBe(SPAWN_BASE);
+    const brief = sessions.prompts.find((entry) => entry.sessionID === spawned.data!.sessionID)?.text ?? "";
+    expect(brief).toContain("snapshot commit abc1234");
+    expect(brief).toContain("create no commits");
+
+    // Any diff computed against mission.base would be non-empty because the snapshot touched a file.
+    git.changed = ["snapshot-only.txt"];
+    git.changedPairs.set(`base-tip..${SPAWN_BASE}`, ["snapshot-only.txt"]);
+
+    const completed = await service.complete({
+      sessionID: spawned.data.sessionID,
+      missionID: "s1",
+      summary: "done",
+      tasksDone: ["t1"],
+    });
+    expect(completed.ok).toBe(true);
+    const merged = await service.merge({ missionID: "s1" });
+    expect(merged.ok).toBe(true);
+    expect(git.merged).toBe(false);
+    expect((await store.readMission("s1"))?.status).toBe("merged");
+  });
+
+  test("merge excludes spawn snapshot files from out-of-scope but still guards base-dirty collisions", async () => {
+    const SPAWN_BASE = "abc1234def567890abc1234def567890abc1234d";
+    const { store, service, git } = await harness();
+    await plan(service);
+    git.baseDirty = { paths: ["snapshot-only.txt"], unmerged: [] };
+    git.snapshotCommit = SPAWN_BASE;
+    await reviewedMission(service, store, git, "t1");
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.spawnBase).toBe(SPAWN_BASE);
+    expect(mission.completionTip).toBe("tip:t1");
+
+    // The mission's own diff vs spawnBase stays in scope; the diff vs base also contains the snapshot file.
+    git.changedPairs.set(`${SPAWN_BASE}..tip:t1`, ["src/alpha.ts"]);
+    git.changedPairs.set("base-tip..tip:t1", ["src/alpha.ts", "snapshot-only.txt"]);
+
+    git.ancestor = false;
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "stale-base" });
+    git.ancestor = true;
+
+    git.dirty = ["snapshot-only.txt"];
+    expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "base-dirty" });
+
+    git.dirty = [];
+    git.changedFilesCalls.length = 0;
+    const merged = await service.merge({ missionID: "t1" });
+    expect(merged.ok).toBe(true);
+    expect(git.changedFilesCalls).toEqual([
+      { from: SPAWN_BASE, to: "tip:t1" },
+      { from: "base-tip", to: "tip:t1" },
+    ]);
+    expect((await store.readMission("t1"))?.status).toBe("merged");
+  });
+
+  test("merge falls back to the base diff when spawnBase is no longer an ancestor after rebase", async () => {
+    const SPAWN_BASE = "abc1234def567890abc1234def567890abc1234d";
+    const { store, service, git } = await harness();
+    await plan(service);
+    git.baseDirty = { paths: ["snapshot-only.txt"], unmerged: [] };
+    git.snapshotCommit = SPAWN_BASE;
+    await reviewedMission(service, store, git, "t1");
+
+    git.ancestor = false;
+    const rebased = await service.rebase({ missionID: "t1" });
+    expect(rebased.ok).toBe(true);
+    expect((await store.readMission("t1"))?.completionTip).toBe("rebase-tip");
+
+    git.ancestor = true;
+    git.ancestorOverride = (ancestor) => (ancestor === SPAWN_BASE ? false : undefined);
+    git.changed = ["src/alpha.ts"];
+    git.changedFilesCalls.length = 0;
+    const merged = await service.merge({ missionID: "t1" });
+    expect(merged.ok).toBe(true);
+    expect(git.changedFilesCalls).toEqual([{ from: "base-tip", to: "rebase-tip" }]);
   });
 
   test("refuses to spawn merged, abandoned, or completed missions", async () => {

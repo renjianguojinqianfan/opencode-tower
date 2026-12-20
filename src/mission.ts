@@ -73,6 +73,7 @@ export interface Mission extends MissionFile {
   blockers: string[];
   completionTip: string | null;
   completionReport?: string;
+  spawnBase?: string;
   reviewRound: number;
   createdAt: string;
   updatedAt: string;
@@ -312,6 +313,11 @@ export function workerBrief(mission: Mission): string {
       briefHeader(mission),
       "",
       "Rules:",
+      ...(mission.spawnBase
+        ? [
+            `- Your branch starts from snapshot commit ${mission.spawnBase.slice(0, 7)}: the base checkout's uncommitted changes (WIP), captured at spawn. That commit is your foundation — never revert, amend, or claim it as your own work; leave it untouched and create no commits.`,
+          ]
+        : []),
       "- This is a read-only survey: investigate and report only.",
       "- Do not modify, create, or delete any files, and do not create commits; the mission branch must stay identical to base.",
       "- Work inside the mission worktree and stay inside the listed scope.",
@@ -326,6 +332,11 @@ export function workerBrief(mission: Mission): string {
     briefHeader(mission),
     "",
     "Rules:",
+    ...(mission.spawnBase
+      ? [
+          `- Your branch starts from snapshot commit ${mission.spawnBase.slice(0, 7)}: the base checkout's uncommitted changes (WIP), captured at spawn so you can build on them. That commit is your foundation — never revert, amend, or claim it as your own work; your own commits go on top of it.`,
+        ]
+      : []),
     "- Work only inside the mission worktree and the listed scope.",
     "- Do not spawn subagents and do not ask the user questions.",
     "- Do not merge or rebase; only Tower does that.",
@@ -593,6 +604,13 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     return inspection?.running ?? true;
   }
 
+  async function missionDiffBase(mission: Mission, baseTip: string, tip: string): Promise<string> {
+    if (mission.spawnBase && (await git.isAncestor(mission.spawnBase, tip))) {
+      return mission.spawnBase;
+    }
+    return baseTip;
+  }
+
   async function surveyDiff(mission: Mission): Promise<{
     exists: boolean;
     baseTip: string;
@@ -604,10 +622,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       return { exists: false, baseTip, changed: [] };
     }
     const tip = await git.branchTip(mission.branch);
-    if (tip === baseTip) {
+    const diffBase = await missionDiffBase(mission, baseTip, tip);
+    if (tip === diffBase) {
       return { exists: true, baseTip, tip, changed: [] };
     }
-    const changed = (await git.changedFiles(baseTip, tip)).map(normalizeRepoPath);
+    const changed = (await git.changedFiles(diffBase, tip)).map(normalizeRepoPath);
     return { exists: true, baseTip, tip, changed };
   }
 
@@ -851,14 +870,47 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         `Concurrency limit reached: ${activeCount} active mission(s), maxRunning=${maxRunning}.`,
       );
     }
+    const dirtyEntries = git.baseDirtyEntries
+      ? await git.baseDirtyEntries(store.canonical)
+      : { paths: [], unmerged: [] };
+    if (dirtyEntries.unmerged.length > 0) {
+      return fail(
+        "base-unmerged",
+        `The main checkout has unmerged paths (${dirtyEntries.unmerged.join(", ")}); finish or abort the in-progress merge/rebase before spawning.`,
+      );
+    }
+    const baseDirty = dirtyEntries.paths.length > 0;
     const mainBranch = await git.currentBranch();
-    if (mainBranch !== state.base && (await git.dirtyFiles(store.canonical)).length > 0) {
+    if (baseDirty && mainBranch !== mission.base) {
+      return fail(
+        "base-mismatch",
+        `The main checkout is dirty and on ${mainBranch ?? "detached"}; switch to ${mission.base} before spawning.`,
+      );
+    }
+    if (mainBranch !== state.base && (baseDirty || (await git.dirtyFiles(store.canonical)).length > 0)) {
       return fail(
         "base-mismatch",
         `The main checkout is dirty and on ${mainBranch ?? "detached"}; switch to ${state.base} before spawning.`,
       );
     }
     if (await git.branchExists(mission.branch)) return fail("branch-exists", `Branch already exists: ${mission.branch}`);
+
+    let spawnBase: string | undefined;
+    if (baseDirty && git.snapshotBaseWip) {
+      try {
+        spawnBase =
+          (await git.snapshotBaseWip(
+            store.canonical,
+            mission.base,
+            `tower: snapshot of uncommitted base checkout changes (${mission.id})`,
+          )) ?? undefined;
+      } catch (error) {
+        return fail(
+          "base-snapshot-failed",
+          `Failed to snapshot uncommitted base changes: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
 
     let directory = "";
     try {
@@ -868,7 +920,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         await worktree.remove({ directory, force: true }).catch(() => undefined);
         return fail("worktree-unregistered", `Created directory is not a registered git worktree: ${directory}`);
       }
-      await git.switchNewBranch(directory, mission.branch);
+      if (spawnBase) {
+        await git.switchNewBranch(directory, mission.branch, spawnBase);
+      } else {
+        await git.switchNewBranch(directory, mission.branch);
+      }
       await worktree.refresh();
       if ((await git.currentBranch(directory)) !== mission.branch) {
         await worktree.remove({ directory, force: true }).catch(() => undefined);
@@ -894,11 +950,13 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     }
 
     const timestamp = now();
+    const { spawnBase: _previousSpawnBase, ...missionWithoutSpawnBase } = mission;
     const updated: Mission = {
-      ...mission,
+      ...missionWithoutSpawnBase,
       status: "active",
       worktree: directory,
       owner: sessionID,
+      ...(spawnBase ? { spawnBase } : {}),
       updatedAt: timestamp,
     };
     try {
@@ -930,7 +988,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           }
           tx.state.roster[sessionID] = { role: "worker", mission: mission.id, status: "active" };
         },
-        { type: "mission-spawned", missionID: mission.id, sessionID, worktree: directory, branch: mission.branch },
+        { type: "mission-spawned", missionID: mission.id, sessionID, worktree: directory, branch: mission.branch, ...(spawnBase ? { spawnBase } : {}) },
       );
     } catch (error) {
       await cleanupSpawnArtifacts(directory, sessionID);
@@ -1265,8 +1323,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             `Mission ${mission.id} worktree HEAD ${tip} does not match branch ${mission.branch} at ${diff.tip}.`,
           );
         }
-      } else if (!(await git.hasCommitsSince(mission.base, mission.worktree))) {
-        return fail("no-commits", `No commits since ${mission.base}.`);
+      } else {
+        let commitBase = mission.base;
+        if (mission.spawnBase && (await git.isAncestor(mission.spawnBase, tip))) {
+          commitBase = mission.spawnBase;
+        }
+        if (!(await git.hasCommitsSince(commitBase, mission.worktree))) {
+          return fail("no-commits", `No commits since ${commitBase}.`);
+        }
       }
       if (!input.summary.trim()) return fail("no-report", "A completion summary is required.");
       const updated: Mission = {
@@ -1661,8 +1725,12 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("tip-moved", `Review tip ${review.tip} does not match ${missionTip}.`);
       }
 
-      const changed = (await git.changedFiles(baseTip, missionTip)).map(normalizeRepoPath);
-      const outside = changed.filter((path) => !isInScope(path, mission.scope));
+      const diffBase = await missionDiffBase(mission, baseTip, missionTip);
+      const scopeChanged =
+        diffBase === baseTip
+          ? (await git.changedFiles(baseTip, missionTip)).map(normalizeRepoPath)
+          : (await git.changedFiles(diffBase, missionTip)).map(normalizeRepoPath);
+      const outside = scopeChanged.filter((path) => !isInScope(path, mission.scope));
       if (outside.length > 0) {
         return fail("out-of-scope", `Out-of-scope files: ${outside.join(", ")}.`);
       }
@@ -1676,8 +1744,12 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("repo-busy", `Main checkout ${store.canonical} already has a merge in progress.`);
       }
 
+      const mergeTouched =
+        diffBase === baseTip
+          ? scopeChanged
+          : (await git.changedFiles(baseTip, missionTip)).map(normalizeRepoPath);
       const dirty = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath);
-      const collisions = dirty.filter((path) => changed.includes(path));
+      const collisions = dirty.filter((path) => mergeTouched.includes(path));
       if (collisions.length > 0) {
         return fail("base-dirty", `Uncommitted base changes would be overwritten: ${collisions.join(", ")}.`);
       }
@@ -1745,7 +1817,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           );
         }
         const stillDirty = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath);
-        const stillColliding = stillDirty.filter((path) => changed.includes(path));
+        const stillColliding = stillDirty.filter((path) => mergeTouched.includes(path));
         if (stillColliding.length > 0) {
           return fail("base-dirty", `Uncommitted base changes would be overwritten: ${stillColliding.join(", ")}.`);
         }

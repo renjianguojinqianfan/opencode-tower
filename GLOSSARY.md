@@ -76,6 +76,10 @@ _避免_：deps
 创建 mission worktree/branch 及其 worker 会话。
 _避免_：launch
 
+**Spawn base（spawnBase）**：
+spawn 时主 checkout 有未提交改动（排除 `.tower` 与 gitignored 文件）而生成的 WIP snapshot commit；mission 分支以它为第一个 commit，它只是基础提交，不算 mission 自身提交，主 checkout/index/HEAD 保持不变。
+_避免_：base snapshot、WIP branch
+
 **Worktree**：
 专属于一个 mission 的 Git worktree，或一个 detached review worktree。
 _避免_：sandbox

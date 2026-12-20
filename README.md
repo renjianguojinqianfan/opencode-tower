@@ -11,8 +11,9 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 - 可选的 ticket-graph 模式直接接收中性 `WorkItem` 图（`id/title/kind?/deps/acceptance/scope/context`），先全量预览，再原子落成 mission；默认关闭。
 - `TowerSpawnFrontier` 只启动依赖已满足且没有 active scope 冲突的任务；`TowerStatus` 与 TUI 显示 frontier、blocked reason 和 wave。
 - `TowerSpawn` 为每个 mission 创建 worktree + branch，并在其中启动 worker session；ticket-graph 模式下，scope 与 active mission 重叠时拒绝为 `scope-busy`；并发 active mission 达到 `maxRunning` 上限（默认 4）时拒绝为 `max-running`。
-- worker 完成后调用 `TowerComplete`；build mission 要求有提交，survey mission 只读、要求相对 base 零改动（跳过 `no-commits`，有改动返回 `read-only-survey`）。build mission 再由 Tower 启动一个只读 reviewer session，审查指定 tip。
-- `TowerMerge` 对 build mission 按顺序检查：mission 状态、tasks/blockers、worker 是否仍在跑、依赖、branch 归属、base 是否落后、review（必须 clean 且 merge 已批准、tip 匹配）、scope，以及主 checkout 中会被覆盖的未提交改动；合并前拒绝进行中的 merge（`repo-busy`），按评估时固定的 completion tip 执行 `git merge --no-ff`：非冲突失败返回 `merge-failed` 且不标 blocked/handoff，冲突 abort 后校验 HEAD/merge 状态/dirty 文件（校验失败返回 `recovery-required`），合并后校验失败或分支前进返回 `recovery-required`/`tip-moved` 而不误标 `merged`。survey mission 不需要 review，不调用 `git merge`、不检查 stale-base/out-of-scope/base-dirty，校验零改动后直接标 `merged`（日志 `noop: true`，`mergedTip` 记当时的 base tip）。
+- `TowerSpawn` 在创建 worktree 前检查主 checkout 的未提交改动：有 unmerged 路径返回 `base-unmerged`；有 dirty 条目但主 checkout 不在记录的 base 上（含 detached HEAD）返回 `base-mismatch`；否则把 dirty 改动（忽略路径段含 `.tower` 的条目和 gitignored 文件）用临时 index 快照成 `spawnBase` commit（不改主 checkout/index/HEAD），mission 分支以该 snapshot commit 为起点并持久化 `spawnBase`，worker brief 会说明它是基础提交、不可 revert/amend/认领。build mission 必须在该 snapshot 之上再提交（只有 snapshot commit 不算完成）；survey 零改动、merge 的 out-of-scope 都相对 `spawnBase`，`base-dirty` 碰撞仍按 `baseTip..missionTip` 实际会触碰的文件（含 snapshot 带入的改动）判断；rebase 后若 `spawnBase` 不再是祖先则自动回退到 base diff。
+- worker 完成后调用 `TowerComplete`；build mission 要求有提交（仅 snapshot commit 不算），survey mission 只读、要求相对 base/spawnBase 零改动（跳过 `no-commits`，有改动返回 `read-only-survey`）。build mission 再由 Tower 启动一个只读 reviewer session，审查指定 tip。
+- `TowerMerge` 对 build mission 按顺序检查：mission 状态、tasks/blockers、worker 是否仍在跑、依赖、branch 归属、base 是否落后、review（必须 clean 且 merge 已批准、tip 匹配）、scope（相对 `spawnBase`/base 的 mission 自身 diff），以及主 checkout 中会被覆盖的未提交改动（按 `baseTip..missionTip` 实际触碰文件判断，包含 snapshot 带入的改动）；合并前拒绝进行中的 merge（`repo-busy`），按评估时固定的 completion tip 执行 `git merge --no-ff`：非冲突失败返回 `merge-failed` 且不标 blocked/handoff，冲突 abort 后校验 HEAD/merge 状态/dirty 文件（校验失败返回 `recovery-required`），合并后校验失败或分支前进返回 `recovery-required`/`tip-moved` 而不误标 `merged`。survey mission 不需要 review，不调用 `git merge`、不检查 stale-base/out-of-scope/base-dirty，校验零改动后直接标 `merged`（日志 `noop: true`，`mergedTip` 记当时的 base tip）。
 - `TowerRebase` 处理 build mission 的 stale base；冲突时 abort，把 mission 标为 `blocked`，交还 worker 解决；survey mission 拒绝（`not-rebasable`）。无冲突 rebase 记录 `rebaseWaivers` 链（旧 tip → 新 tip）、更新 `completionTip` 并保留旧 clean review；`TowerMerge` 沿 waiver 链豁免重审（日志 `review_waived:"yes"`），但 worker 在 rebase 后新提交、手工改 branch tip 或冲突解决后仍需重审（`tip-moved`）。
 - `/tower teardown`（对应 `TowerTeardown`）删除可移除的 worktree；branch 和 `.tower/comms` 保留。
 - `TowerMission action:"resume"` 可在 worker 卡住或 server 重启后恢复原 session，不重复派发；`action:"transcript"` 返回 worker 会话的截断 transcript（最多 40 行、每行 500 字符、总长 12000 字符）；`action:"inbox"` 列出 controller inbox 与 unread 数（返回最近最多 50 条消息，`total`/`unread` 仍为全量计数），`action:"inbox-ack"`（带 `messageID`）标记已读。
@@ -198,6 +199,7 @@ Tower 的协议状态在项目根目录的 `.tower/comms/`：
 - worker/reviewer session 通过 session 级 `deny` 限制 controller 工具；工具内部还会再次校验 owner。`TowerSend` / `TowerFinding` 是共享工具，active roster 的 tower/worker/reviewer（含 final reviewer）都可用，service 层再次校验 roster。
 - mission reviewer 只能使用 `TowerReview`（deny `TowerFinalReview`）；final reviewer 只能使用 `TowerFinalReview`（deny `TowerReview`）；两者都 deny `edit`（edit 工具不可用）和 controller/worker 工具，但保留 `TowerSend` / `TowerFinding`；shell 仍可执行命令（guards 拦截 merge/rebase，并在 Tower 开启时 best-effort 拦截删除 `.tower`、按 `cd`/`git -C`/`--work-tree` 解析后的主 checkout `git reset --hard` 与 `git clean -f -x`），worktree 不是安全边界。
 - worktree 只隔离写入，不是安全沙箱。
+- `spawnBase` 快照会把主 checkout 的所有未提交改动（修改和未跟踪文件，排除 `.tower` 与 gitignored 文件）提交进 mission 分支历史，可能包含密钥、大文件或临时产物；快照 commit 会随分支一起合并回 base。它不会改动主 checkout 的 index、工作区或 HEAD；unmerged 路径、dirty 且 detached HEAD、dirty 且不在 base 上都会被拒绝（`base-unmerged` / `base-mismatch`）。rebase 后若 `spawnBase` 不再是祖先，后续 diff 回退到 base，snapshot 文件会重新出现在 base→tip 的 diff 中。
 - `TowerMerge` 要求主 checkout 在记录的 base 上，并拒绝覆盖未提交的 base 文件。
 - reviewer 的 `edit` 工具被禁用；worker 不能 merge/rebase，除非正在处理 Tower 交还的冲突。
 - 只做本地合并，不 push 远程，不提供远端 PR 流程。
@@ -212,7 +214,7 @@ bun run test:tui-smoke
 bun run test:ticket-graph-smoke
 ```
 
-当前单测/集成测试是 **356 pass / 0 fail / 27 files / 2022 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
+当前单测/集成测试是 **368 pass / 0 fail / 27 files / 2100 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
 
 ## 发布（维护者）
 
@@ -230,6 +232,7 @@ npm 侧使用 GitHub Actions Trusted Publishing（OIDC），不需要在仓库�
 ## 已知边界
 
 - 只有 build 与 survey mission；artifact 未实现。
+- `spawnBase` WIP 快照可能包含敏感信息或大文件，且 snapshot commit 会留在 mission 分支历史并随 merge 进入 base；`.tower` 与 gitignored 文件不会进入快照；unmerged、dirty + detached HEAD、dirty + 非 base 会被拒绝；rebase 后 `spawnBase` 不再是祖先时自动回退 base diff（snapshot 文件会重新计入 mission diff）；reviewer brief 仍按 `mission.base..tip` 展示 diff（包含 snapshot commit）。
 - survey mission 只读、要求相对 base 零改动且 worktree HEAD 与 branch tip 一致，`TowerMerge` 为 noop（`mergedTip` 记 base tip）且无需 review；有改动会被 `read-only-survey` 拒绝，tip 不一致返回 `tip-moved`。
 - build mission 只有 Tower 发起的无冲突 rebase 才记录 review waiver（可链式 A→B→C 豁免重审）；冲突、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不会豁免，仍需重新 review。
 - worker/reviewer 默认继承 Tower 当前模型；可用插件 options `workerModel`/`reviewerModel` 按角色指定模型（含可选 `variant`），没有 model pool。

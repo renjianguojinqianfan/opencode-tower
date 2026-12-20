@@ -5,7 +5,7 @@
 ## 1. 快照
 
 - **是什么**：OpenCode V2 插件（TypeScript ESM 包），不是 Kimi 内部 feature，也不是 opencode 源码子包。
-- **目标与现状**：main session 作控制塔，worker 在独立 git worktree + branch 执行，独立 reviewer 审查后由 Tower 通过门禁合并回本地 base。**当前实现 build 与只读 survey mission**（artifact 未实现）；final review + 关票对所有模式可用（只对 ticket-backed mission 关票），另有可选 ticket-graph 模式（WorkItem → mission、frontier/wave）、结构化 findings（review/final review/`TowerFinding`）、review 历史归档（每轮完成 review 存 `reviews/history/`，reviewer brief 带最近 5 轮）、精简 inbox（`TowerSend` + `TowerMission action:"inbox"/"inbox-ack"`）、死亡诊断、worker transcript 查询、reconcile 自动唤醒 + wake backoff 和只读 TUI 面板。
+- **目标与现状**：main session 作控制塔，worker 在独立 git worktree + branch 执行，独立 reviewer 审查后由 Tower 通过门禁合并回本地 base。**当前实现 build 与只读 survey mission**（artifact 未实现）；final review + 关票对所有模式可用（只对 ticket-backed mission 关票），另有可选 ticket-graph 模式（WorkItem → mission、frontier/wave）、结构化 findings（review/final review/`TowerFinding`）、review 历史归档（每轮完成 review 存 `reviews/history/`，reviewer brief 带最近 5 轮）、精简 inbox（`TowerSend` + `TowerMission action:"inbox"/"inbox-ack"`）、死亡诊断、worker transcript 查询、reconcile 自动唤醒 + wake backoff、`spawnBase` 主 checkout 未提交改动快照（对齐 Kimi spawnBase）和只读 TUI 面板。
 - **事实源**：OpenCode 文档 <https://opencode.ai/docs/build/plugins> 与 `@opencode/plugin@2.6.4` 类型；Kimi 行为参考 `E:\code\kimi-code\docs\zh\guides\tower.md` 和 `packages/agent-core-v2/src/features/tower/`（只读）。
 - **环境**：Windows + bash；本机 `opencode --version` 为 v2.6.3（2026-12-18 查）；依赖/类型按 `@opencode/plugin@2.6.4`（`package.json` `^2.6.4`，node_modules 实装 2.6.4）；Bun / Node 可用。
 
@@ -21,25 +21,26 @@
 8. **worker 拓扑有硬限制。** `session.create({ parentID })` 的 child location 强制等于 parent；worker 在 worktree 里使用 top-level session（E2E 已验证）；child 后 `session.move` 仍未验证。插件必须在 worktree location 也可见（隔离全局配置或提交到样例仓库，不能只放主 checkout 的 `opencode.jsonc`），否则 worker 拿不到 `Tower*` 工具。
 9. **`session.wait` 只保证 idle，不保证成功。** 失败/中断不 throw；不要仅凭 `busy > idle` 判活，`busy` 会跨 server 重启保留。判定见 `src/liveness.ts`：`busy > idle` 且 `busy >=` 本插件实例加载时间；查询失败默认 alive，绝不立即判死。实测 server 重启不会自动 resume 卡在 shell 的 worker，用 `TowerMission action: "resume"`（接受 active/blocked/paused；worker 仍在跑时拒绝）。
 10. **版本对齐。** `@opencode/plugin` 与目标 `opencode` 同步升级；新 API 先查 V2 文档和类型，不靠记忆。
-11. **survey 只读、零改动、merge noop。** `kind:"survey"` 与 build 共用 plan/spawn/complete 状态机，但 `TowerComplete` 跳过 `no-commits` 改为校验相对 base 零改动（`read-only-survey`）且 worktree HEAD 等于 mission branch tip（不一致返回 `tip-moved`），`TowerMerge` 不查 review/stale-base/out-of-scope/base-dirty、不执行 `git merge`，直接标 `merged`、`mergedTip` 记当时 base tip 并写 `noop:true`；`requestReview` 返回 `not-reviewable`，`TowerRebase` 返回 `not-rebasable`。旧 mission 缺 `kind` 按 `"build"` 处理。
+11. **survey 只读、零改动、merge noop。** `kind:"survey"` 与 build 共用 plan/spawn/complete 状态机，但 `TowerComplete` 跳过 `no-commits` 改为校验相对 diffBase（base，或 `spawnBase` 仍是祖先时的 snapshot）零改动（`read-only-survey`）且 worktree HEAD 等于 mission branch tip（不一致返回 `tip-moved`），`TowerMerge` 不查 review/stale-base/out-of-scope/base-dirty、不执行 `git merge`，直接标 `merged`、`mergedTip` 记当时 base tip 并写 `noop:true`；`requestReview` 返回 `not-reviewable`，`TowerRebase` 返回 `not-rebasable`。旧 mission 缺 `kind` 按 `"build"` 处理。
 12. **只有无冲突 rebase 才豁免重审。** `TowerRebase` 成功时追加 `rebaseWaivers` `{fromCommit,toCommit}` 链、更新 `completionTip`，不再把旧 review 置 hold；`TowerMerge` 用 `reviewBindingFor` 判定 `exact-tip` / `clean-rebase-waived` / `stale-tip`，到不了当前 tip 返回 `tip-moved`（日志记 `review_waived:"yes"`）。冲突、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不记 waiver，仍需重新 review。
 13. **自动唤醒有状态机约束。** reconcile 只在 canonical location 实例定时跑（默认 60s、`reconcile:false` 关闭），owner 缺失/运行/查询失败时跳过；gap 需连续两 tick 同 key 同 fingerprint 才 confirmed；backoff/paused 跳过时保留 pending，不提升 `alerted`；notify 失败清 pending 并两 tick 后重新确认；`alerted` FIFO 上限 200，gap 消失清 pending/alerted；连续 8 次唤醒无进展写 `pausedAt` 暂停 5min，到期后把 consecutive 设 7 再唤醒一次；`backoffUntil` 未到跳过唤醒；`noteWakeFailure` 按消息文本分类 overload/quota 写指数退避与日志。成功的状态推进操作（含 requestReview/retryReview）经 `noteProgress()` 清空 autoWake 计数/暂停/退避（保留 `lastWakeAt`）。死亡诊断：Tower 主动 interrupt（pause/abandon/retryReview/resume）前在 roster 写 `expectedInterrupt`，对应 interrupted 事件只清标记、不记死亡；真实 failed 或无标记 interrupted 一律写 roster 的 `diedAt/deathStatus/deathReason`（含 blocked/paused mission 的 worker）；deathWarnings 与 reconcile `died:` gap 以 `diedAt` 存在且 mission 非终态为准，不要求 roster active；重新激活（spawn/reactivateWorker/resume/steer）必须清掉，spawn 重派发 blocked/paused mission 也清旧 owner 残留。
+14. **spawnBase 快照对齐 Kimi spawnBase。** spawn 前用 `baseDirtyEntries`（`git status --porcelain -z --no-renames --untracked-files=normal`，忽略任一路径段为 `.tower` 的条目，gitignored 天然排除）检查主 checkout：有 unmerged 路径（`DD/AU/UD/UA/DU/AA/UU`）返回 `base-unmerged`；有 dirty 且当前分支不是记录的 base（含 detached HEAD）返回 `base-mismatch`；否则用 `snapshotBaseWip`（`mkdtemp` 临时 `GIT_INDEX_FILE`，`read-tree baseTip` → 每批 100 个 `git add -A --`（`GIT_LITERAL_PATHSPECS=1`）→ `write-tree` → tree 相同返回 null，否则 `commit-tree -p baseTip`，env 未设时兜底 `Tower <tower@localhost>`，finally 清理）生成 `spawnBase` commit，不改主 checkout/index/HEAD。worktree 仍 `create({name, ref: base})`，分支通过 `switchNewBranch(cwd, branch, startPoint?)` 从 `spawnBase` 开始；mission JSON 持久化 `spawnBase`（`mission-spawned` 日志也带），worker brief 声明 snapshot 是基础提交、不可 revert/amend/认领。`diffBase`：`spawnBase` 仍是 mission tip 祖先时，complete 的自身提交检查（仅 snapshot commit 仍 `no-commits`）、survey 零改动、merge 的 out-of-scope 都用 `spawnBase` 起点；merge 的 `base-dirty` 碰撞仍用 `baseTip..missionTip` 实际触碰文件（含 snapshot 文件）；`stale-base` 仍按 `baseTip` 祖先判断；rebase 后 `spawnBase` 不再是祖先时自动回退 base diff。新 `GitPort` 方法都是可选方法，stub 不实现时按无脏改动/无快照处理。
 
 ## 3. 目录与文件
 
 - 入口：`src/index.ts`（`Plugin.define`，装配 15 个 `Tower*` 工具、`/tower` 命令、context hook、shell guard、lifecycle 事件）；`src/tools.ts` + `src/roles.ts`（工具 schema、owner/roster 校验、角色白名单；`TowerSend`/`TowerFinding` 为 tower/worker/reviewer/final reviewer 共享工具）；`src/mode.ts` + `src/command.ts`（`/tower on|off|status|teardown|<base>`，status 在 `inboxUnread > 0` 时显示 `inbox: N unread`）。
-- 核心：`src/mission.ts`（最大文件 ~2.9k 行，状态机与门禁：plan/spawn/complete/review/merge/rebase/teardown/status/finalize/reconcile/noteWakeFailure/sendMessage/recordFinding/inbox 动作）；`src/store.ts`（`.tower/comms` 锁、原子写、事务回滚、state 恢复、review 历史 `reviews/history/`、`inbox/`、`findings/`）；`src/findings.ts`（结构化 `Finding` 类型、`validateFinding`、`validateFindings`、`formatFinding`）；`src/git.ts` + `src/lease.ts` + `src/guards.ts`（git 端口、merge/rebase 租约、手工 git 拦截）；`src/backoff.ts`（wake failure 分类与退避纯函数）、`src/transcript.ts`（transcript 格式化纯函数）。
+- 核心：`src/mission.ts`（最大文件 ~3k 行，状态机与门禁：plan/spawn/complete/review/merge/rebase/teardown/status/finalize/reconcile/noteWakeFailure/sendMessage/recordFinding/inbox 动作）；`src/store.ts`（`.tower/comms` 锁、原子写、事务回滚、state 恢复、review 历史 `reviews/history/`、`inbox/`、`findings/`）；`src/findings.ts`（结构化 `Finding` 类型、`validateFinding`、`validateFindings`、`formatFinding`）；`src/git.ts`（git 端口、`baseDirtyEntries`/`snapshotBaseWip`）+ `src/lease.ts` + `src/guards.ts`（merge/rebase 租约、手工 git 拦截）；`src/backoff.ts`（wake failure 分类与退避纯函数）、`src/transcript.ts`（transcript 格式化纯函数）。
 - 扩展：`src/work-item.ts` + `src/graph.ts`（WorkItem 校验、frontier/blocked/wave）；`src/importer.ts` + `src/ticket-close.ts` + `src/closeout.ts`（本地 JSON/markdown 导入、关票、final 报告）；`src/scope.ts`、`src/liveness.ts`（纯函数）。
 - UI：`src/tui.tsx`（`session.panel` slot、prompt footer、`Ctrl+Shift+T`；只读）。
 - 文档：`GLOSSARY.md`（术语，命名/写文档前先读）、`docs/ticket-graph.md`、`docs/work-item-importer.md` + `docs/examples/`、`README.md`。
-- 测试/夹具：`test/`（`bun test`，356 个 / 27 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
+- 测试/夹具：`test/`（`bun test`，368 个 / 27 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
 
 ## 4. 常用命令
 
 ```bash
 bun install
 bun run typecheck                  # tsc --noEmit
-bun test                           # 356 pass / 27 files，约 50s
+bun test                           # 368 pass / 27 files，约 50s
 bun test test/mission.test.ts      # 单文件
 bun test -t "merge refuses"        # 单用例
 bun run test:tui-smoke             # 假 context 加载 TUI part，检查 slot/keymap
@@ -87,6 +88,7 @@ OPENCODE_SERVER=http://127.0.0.1:4099 OPENCODE_PASSWORD=<password> \
 ## 6. 已知缺口 / 陷阱（别当成已支持）
 
 - 只实现 build 与 survey；artifact 未实现（无类型、无门禁，README 已声明）。
+- `spawnBase` WIP 快照可能包含密钥/大文件/临时产物，snapshot commit 会留在 mission 分支历史并随 merge 进入 base；`.tower`（任一路径段）与 gitignored 文件被排除；unmerged/dirty+detached/dirty+非 base 分别返回 `base-unmerged`/`base-mismatch`；snapshot 失败返回 `base-snapshot-failed`。没有独立 `worktree.add` 日志，`spawnBase` 记在 `mission-spawned` 日志；rebase 后 `spawnBase` 不再是祖先时自动回退 base diff（snapshot 文件会重新计入 mission diff/out-of-scope）；reviewer brief 仍以 `mission.base..tip` 展示 diff（包含 snapshot commit）；不带可选 `baseDirtyEntries`/`snapshotBaseWip` 的 stub 按无脏改动/无快照处理。
 - review waiver 只覆盖 Tower 发起的无冲突 rebase；冲突解决、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不会豁免重审。
 - 结构化 findings 只在 review/final review/`TowerFinding` 接受 `{type,title,severity?,summary?,location?,details?,suggestedFix?}`（旧 string 仍兼容），未知 type/缺 title/额外字段返回 `invalid-findings`；`TowerFinding` 另要求非空 `details`（否则 `invalid-input`）；各文本字段上限 `MAX_FINDING_TEXT_LENGTH`（4000 字符），超长返回 `invalid-findings`；`formatFinding` 对非字符串且非合法对象防御性返回纯文本不抛。
 - review 历史按 round 写 `reviews/history/<missionID>-r<round>.json`（同 round 覆盖幂等），损坏文件、非法 findings 元素或 round 与文件名不一致均跳过/备份；reviewer brief 只带最近最多 5 轮，`retryReview` 保持旧调用兼容；`review()` 的 `archiveReview` 为 best-effort，失败写 `review-archive-failed` 日志但不让已提交 review 失败。
