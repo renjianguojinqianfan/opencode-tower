@@ -216,14 +216,17 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
       }));
       const graphByID = new Map(graphMissions.map((mission) => [mission.id, mission]));
       const ownerSessionID = state?.ownerSessionID ?? null;
+      const missionStatusByID = new Map(missions.map((mission) => [mission.id, mission.status]));
       const deathWarnings = Object.entries(state?.roster ?? {})
-        .filter(
-          ([, entry]) =>
-            (entry.role === "worker" || entry.role === "reviewer") &&
-            entry.status === "active" &&
-            typeof entry.diedAt === "string" &&
-            entry.diedAt.length > 0,
-        )
+        .filter(([, entry]) => {
+          if (entry.role !== "worker" && entry.role !== "reviewer") return false;
+          if (typeof entry.diedAt !== "string" || entry.diedAt.length === 0) return false;
+          if (typeof entry.mission === "string" && entry.mission.length > 0) {
+            const status = missionStatusByID.get(entry.mission);
+            if (status !== undefined && store.isTerminalMission(status)) return false;
+          }
+          return true;
+        })
         .slice(0, 10)
         .map(
           ([sessionID, entry]) =>

@@ -27,7 +27,7 @@ import {
 } from "./mission";
 import { createTowerMode } from "./mode";
 import { ALL_TOWER_TOOLS, allowedTools } from "./roles";
-import { TowerStore } from "./store";
+import { TowerStore, type TowerState } from "./store";
 import { registerTowerTools } from "./tools";
 import { formatTranscript } from "./transcript";
 import { opencodeVersionWarning } from "./version";
@@ -57,6 +57,97 @@ export function parseSessionModelOption(name: string, value: unknown): SessionMo
   return variant !== undefined
     ? { providerID, id, variant }
     : { providerID, id };
+}
+
+export function isCanonicalLocation(directory: string, canonical: string): boolean {
+  const a = resolve(directory);
+  const b = resolve(canonical);
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+export function parseReconcileOptions(options: Record<string, unknown>): {
+  enabled: boolean;
+  intervalMs: number;
+} {
+  const enabled = options.reconcile !== false;
+  const configured =
+    typeof options.reconcileIntervalMs === "number" && Number.isFinite(options.reconcileIntervalMs)
+      ? options.reconcileIntervalMs
+      : 60_000;
+  return { enabled, intervalMs: Math.max(1_000, configured) };
+}
+
+type IntervalHandle = { unref?: () => void };
+
+export interface ReconcileTimerOptions {
+  enabled: boolean;
+  intervalMs: number;
+  directory: string;
+  canonical: string;
+  reconcile: () => Promise<unknown>;
+  setIntervalFn?: (callback: () => void, ms: number) => IntervalHandle;
+  clearIntervalFn?: (handle: IntervalHandle) => void;
+  onError?: (error: unknown) => void;
+}
+
+export function startReconcileTimer(options: ReconcileTimerOptions): () => void {
+  if (!options.enabled || !isCanonicalLocation(options.directory, options.canonical)) {
+    return () => undefined;
+  }
+  const schedule =
+    options.setIntervalFn ?? ((callback: () => void, ms: number): IntervalHandle => setInterval(callback, ms));
+  const clear =
+    options.clearIntervalFn ??
+    ((handle: IntervalHandle): void => {
+      clearInterval(handle as ReturnType<typeof setInterval>);
+    });
+  const onError =
+    options.onError ??
+    ((error: unknown) => {
+      console.warn(
+        `[tower] reconcile scan failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+  const handle = schedule(() => {
+    void options.reconcile().catch((error: unknown) => {
+      onError(error);
+    });
+  }, options.intervalMs);
+  handle.unref?.();
+  let stopped = false;
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    clear(handle);
+  };
+}
+
+export interface OwnerWakeFailureEvent {
+  sessionID: string;
+  message: string;
+  retryAfterMs?: number;
+}
+
+export interface OwnerWakeFailureDeps {
+  readState: () => Promise<TowerState | undefined>;
+  noteWakeFailure: (message: string, retryAfterMs?: number) => Promise<void>;
+  warn?: (message: string) => void;
+}
+
+export async function handleOwnerWakeFailure(
+  event: OwnerWakeFailureEvent,
+  deps: OwnerWakeFailureDeps,
+): Promise<boolean> {
+  const warn = deps.warn ?? ((message: string) => console.warn(message));
+  try {
+    const state = await deps.readState();
+    if (!state || state.ownerSessionID !== event.sessionID || !state.autoWake?.lastWakeAt) return false;
+    await deps.noteWakeFailure(event.message, event.retryAfterMs);
+    return true;
+  } catch (error) {
+    warn(`[tower] auto-wake failure bookkeeping failed: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
 }
 
 export default Plugin.define({
@@ -185,29 +276,6 @@ export default Plugin.define({
 
     await registerTowerTools(ctx, { mission, store });
 
-    const sameDirectory = (left: string, right: string): boolean => {
-      const a = resolve(left);
-      const b = resolve(right);
-      return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
-    };
-    const reconcileEnabled = ctx.options.reconcile !== false;
-    const configuredInterval =
-      typeof ctx.options.reconcileIntervalMs === "number" && Number.isFinite(ctx.options.reconcileIntervalMs)
-        ? ctx.options.reconcileIntervalMs
-        : 60_000;
-    const reconcileIntervalMs = Math.max(1_000, configuredInterval);
-    let reconcileTimer: ReturnType<typeof setInterval> | undefined;
-    if (reconcileEnabled && sameDirectory(ctx.location.directory, canonical)) {
-      reconcileTimer = setInterval(() => {
-        void mission.reconcile().catch((error: unknown) => {
-          console.warn(
-            `[tower] reconcile scan failed: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        });
-      }, reconcileIntervalMs);
-      reconcileTimer.unref?.();
-    }
-
     async function recordLifecycle(
       sessionID: string,
       state: "idle" | "failed" | "interrupted",
@@ -233,17 +301,29 @@ export default Plugin.define({
             await recordLifecycle(event.data.sessionID, "idle");
           } else if (event.type === "session.execution.failed") {
             await recordLifecycle(event.data.sessionID, "failed", event.data.error.message);
-            const state = await store.readState().catch(() => undefined);
-            if (state?.ownerSessionID === event.data.sessionID && state.autoWake?.lastWakeAt) {
-              await mission
-                .noteWakeFailure(event.data.error.message, event.data.error.retryAfterMs)
-                .catch(() => undefined);
-            }
+            await handleOwnerWakeFailure(
+              {
+                sessionID: event.data.sessionID,
+                message: event.data.error.message,
+                ...(event.data.error.retryAfterMs !== undefined
+                  ? { retryAfterMs: event.data.error.retryAfterMs }
+                  : {}),
+              },
+              {
+                readState: () => store.readState(),
+                noteWakeFailure: (message, retryAfterMs) => mission.noteWakeFailure(message, retryAfterMs),
+              },
+            );
           } else if (event.type === "session.execution.interrupted") {
             await recordLifecycle(event.data.sessionID, "interrupted", event.data.reason);
           }
         }
-      } catch {
+      } catch (error) {
+        if (listening) {
+          console.warn(
+            `[tower] event stream unavailable; using lifecycle fallback: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
         // Liveness inspection remains the fallback when event streaming is unavailable.
       }
     })();
@@ -367,12 +447,16 @@ export default Plugin.define({
         },
       });
     });
+
+    const stopReconcile = startReconcileTimer({
+      ...parseReconcileOptions(ctx.options as Record<string, unknown>),
+      directory: ctx.location.directory,
+      canonical,
+      reconcile: () => mission.reconcile(),
+    });
     return () => {
       listening = false;
-      if (reconcileTimer !== undefined) {
-        clearInterval(reconcileTimer);
-        reconcileTimer = undefined;
-      }
+      stopReconcile();
     };
   },
 });

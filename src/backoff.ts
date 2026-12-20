@@ -6,6 +6,12 @@ export const TOWER_RETRY_AFTER_BUFFER_MS = 5_000;
 
 export type WakeFailureKind = "overload" | "quota";
 
+// Quota signatures are checked first because quota exhaustion can also mention
+// HTTP 429. The overload matcher intentionally stays broad (substring match):
+// false positives only delay an automatic wake, while missing a real provider
+// overload/quota failure causes repeated wake storms. Callers that need tighter
+// classification should inspect structured error fields before falling back to
+// this message-only helper.
 const QUOTA_PATTERN =
   /quota_exhausted|exceeded_current_quota|insufficient_quota|quota[\s_-]*(?:exhausted|exceeded)|insufficient[\s_-]*quota/i;
 const OVERLOAD_PATTERN =

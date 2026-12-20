@@ -55,7 +55,20 @@ describe("transcript formatter", () => {
 
     const many = Array.from({ length: 40 }, () => ({ type: "user", text: long }));
     const lines = formatTranscript(many);
+    expect(lines[0]).toContain("earlier line(s) omitted");
     expect(lines.join("\n").length).toBeLessThanOrEqual(TRANSCRIPT_MAX_TOTAL_LENGTH);
     expect(lines.length).toBeGreaterThan(1);
+  });
+
+  test("handles non-serializable tool input without throwing", () => {
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    const lines = formatTranscript([
+      {
+        type: "assistant",
+        content: [{ type: "tool", name: "shell", state: { status: "completed", input: circular } }],
+      },
+    ]);
+    expect(lines[0]).toBe("assistant tool shell [completed]");
   });
 });

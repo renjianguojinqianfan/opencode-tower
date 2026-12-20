@@ -37,6 +37,14 @@ function previewOf(record: Record<string, unknown>): string {
   }
 }
 
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 export function formatTranscript(messages: readonly unknown[], limits: TranscriptLimits = {}): string[] {
   const maxLines = Math.max(1, limits.maxLines ?? TRANSCRIPT_MAX_LINES);
   const maxLineLength = Math.max(1, limits.maxLineLength ?? TRANSCRIPT_MAX_LINE_LENGTH);
@@ -84,7 +92,7 @@ export function formatTranscript(messages: readonly unknown[], limits: Transcrip
             const name = stringField(item.name) || "tool";
             const state = asRecord(item.state);
             const status = state ? stringField(state.status) : "";
-            const input = state && state.input !== undefined ? JSON.stringify(state.input) : "";
+            const input = state && state.input !== undefined ? safeJsonStringify(state.input) : "";
             push(`assistant tool ${name}${status ? ` [${status}]` : ""}${input ? `: ${input}` : ""}`);
           }
         }
@@ -102,19 +110,22 @@ export function formatTranscript(messages: readonly unknown[], limits: Transcrip
   }
 
   let selected = lines;
+  let omitted = 0;
   if (selected.length > maxLines) {
     const kept = maxLines - 1;
-    const omitted = selected.length - kept;
-    selected =
-      kept === 0
-        ? [`… ${omitted} earlier line(s) omitted`]
-        : [`… ${omitted} earlier line(s) omitted`, ...selected.slice(-kept)];
+    omitted += selected.length - kept;
+    selected = kept === 0 ? [] : selected.slice(-kept);
   }
-  while (selected.length > 1 && selected.join("\n").length > maxTotalLength) {
+  const omittedPrefix = (count: number) => `… ${count} earlier line(s) omitted`;
+  const withMarker = () => (omitted > 0 ? [omittedPrefix(omitted), ...selected] : selected);
+  while (selected.length > 1 && withMarker().join("\n").length > maxTotalLength) {
     selected = selected.slice(1);
+    omitted += 1;
   }
-  if (selected.length === 1 && selected[0]!.length > maxTotalLength) {
-    selected = [selected[0]!.slice(0, maxTotalLength)];
+  if (selected.length === 1 && withMarker().join("\n").length > maxTotalLength) {
+    const markerLine = omitted > 0 ? omittedPrefix(omitted) : "";
+    const budget = maxTotalLength - (markerLine ? markerLine.length + 1 : 0);
+    selected = [selected[0]!.slice(0, Math.max(1, budget))];
   }
-  return selected;
+  return withMarker();
 }

@@ -23,7 +23,7 @@
 10. **版本对齐。** `@opencode/plugin` 与目标 `opencode` 同步升级；新 API 先查 V2 文档和类型，不靠记忆。
 11. **survey 只读、零改动、merge noop。** `kind:"survey"` 与 build 共用 plan/spawn/complete 状态机，但 `TowerComplete` 跳过 `no-commits` 改为校验相对 base 零改动（`read-only-survey`）且 worktree HEAD 等于 mission branch tip（不一致返回 `tip-moved`），`TowerMerge` 不查 review/stale-base/out-of-scope/base-dirty、不执行 `git merge`，直接标 `merged`、`mergedTip` 记当时 base tip 并写 `noop:true`；`requestReview` 返回 `not-reviewable`，`TowerRebase` 返回 `not-rebasable`。旧 mission 缺 `kind` 按 `"build"` 处理。
 12. **只有无冲突 rebase 才豁免重审。** `TowerRebase` 成功时追加 `rebaseWaivers` `{fromCommit,toCommit}` 链、更新 `completionTip`，不再把旧 review 置 hold；`TowerMerge` 用 `reviewBindingFor` 判定 `exact-tip` / `clean-rebase-waived` / `stale-tip`，到不了当前 tip 返回 `tip-moved`（日志记 `review_waived:"yes"`）。冲突、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不记 waiver，仍需重新 review。
-13. **自动唤醒有状态机约束。** reconcile 只在 canonical location 实例定时跑（默认 60s、`reconcile:false` 关闭），owner 运行/查询失败时跳过；gap 需连续两 tick 同 key 同 fingerprint 才 confirmed（`alerted` FIFO 上限 200，gap 消失清 pending/alerted）；连续 8 次唤醒无进展写 `pausedAt` 暂停 5min，到期后把 consecutive 设 7 再唤醒一次；`backoffUntil` 未到跳过唤醒；`noteWakeFailure` 按消息文本分类 overload/quota 写指数退避与日志。成功的状态推进操作经 `noteProgress()` 清空 autoWake 计数/暂停/退避（保留 `lastWakeAt`）。死亡诊断只写 roster 的 `diedAt/deathStatus/deathReason`，重新激活（spawn/reactivateWorker/resume/steer）必须清掉。
+13. **自动唤醒有状态机约束。** reconcile 只在 canonical location 实例定时跑（默认 60s、`reconcile:false` 关闭），owner 缺失/运行/查询失败时跳过；gap 需连续两 tick 同 key 同 fingerprint 才 confirmed，backoff/paused 跳过与 notify 失败不得把 gap 提升为 `alerted`（pending 保留到真正唤醒成功；`alerted` FIFO 上限 200，gap 消失清 pending/alerted）；连续 8 次唤醒无进展写 `pausedAt` 暂停 5min，到期后把 consecutive 设 7 再唤醒一次；`backoffUntil` 未到跳过唤醒；`noteWakeFailure` 按消息文本分类 overload/quota 写指数退避与日志。成功的状态推进操作（含 requestReview/retryReview）经 `noteProgress()` 清空 autoWake 计数/暂停/退避（保留 `lastWakeAt`）。死亡诊断：lifecycle failed/interrupted 一律写 roster 的 `diedAt/deathStatus/deathReason`（含 blocked/paused mission 的 worker）；deathWarnings 与 reconcile `died:` gap 以 `diedAt` 存在且 mission 非终态为准，不要求 roster active；重新激活（spawn/reactivateWorker/resume/steer）必须清掉。
 
 ## 3. 目录与文件
 
@@ -32,14 +32,14 @@
 - 扩展：`src/work-item.ts` + `src/graph.ts`（WorkItem 校验、frontier/blocked/wave）；`src/importer.ts` + `src/ticket-close.ts` + `src/closeout.ts`（本地 JSON/markdown 导入、关票、final 报告）；`src/scope.ts`、`src/liveness.ts`（纯函数）。
 - UI：`src/tui.tsx`（`session.panel` slot、prompt footer、`Ctrl+Shift+T`；只读）。
 - 文档：`GLOSSARY.md`（术语，命名/写文档前先读）、`docs/ticket-graph.md`、`docs/work-item-importer.md` + `docs/examples/`、`README.md`。
-- 测试/夹具：`test/`（`bun test`，301 个 / 25 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
+- 测试/夹具：`test/`（`bun test`，318 个 / 26 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
 
 ## 4. 常用命令
 
 ```bash
 bun install
 bun run typecheck                  # tsc --noEmit
-bun test                           # 301 pass / 25 files，约 50s
+bun test                           # 318 pass / 26 files，约 50s
 bun test test/mission.test.ts      # 单文件
 bun test -t "merge refuses"        # 单用例
 bun run test:tui-smoke             # 假 context 加载 TUI part，检查 slot/keymap

@@ -265,14 +265,18 @@ describe("Tower mode", () => {
     expect("runtimeWarning" in status).toBe(false);
   });
 
-  test("status reports death warnings for active workers and reviewers with diedAt", async () => {
+  test("status reports death warnings for workers and reviewers with diedAt unless the mission is terminal", async () => {
     const { store, mode } = await harness();
     await mode.enable({ sessionID: "ses_owner" });
+    await writeMission(store, "m1", "active");
+    await writeMission(store, "m2", "completed");
+    await writeMission(store, "m3", "merged");
+    await writeMission(store, "m4", "paused");
     await store.updateState((state) => {
       state.roster["ses_worker"] = {
         role: "worker",
         mission: "m1",
-        status: "active",
+        status: "released",
         diedAt: "2026-01-01T00:00:00.000Z",
         deathStatus: "failed",
         deathReason: "boom",
@@ -284,18 +288,32 @@ describe("Tower mode", () => {
         diedAt: "2026-01-01T00:01:00.000Z",
         deathStatus: "interrupted",
       };
-      state.roster["ses_released"] = {
+      state.roster["ses_terminal"] = {
         role: "worker",
         mission: "m3",
         status: "released",
         diedAt: "2026-01-01T00:02:00.000Z",
+      };
+      state.roster["ses_paused"] = {
+        role: "worker",
+        mission: "m4",
+        status: "released",
+        diedAt: "2026-01-01T00:03:00.000Z",
+        deathStatus: "failed",
+      };
+      state.roster["ses_orphan"] = {
+        role: "worker",
+        mission: "missing",
+        status: "released",
+        diedAt: "2026-01-01T00:04:00.000Z",
+        deathStatus: "failed",
       };
       state.roster["ses_plain"] = { role: "worker", mission: "m4", status: "active" };
     });
 
     const status = await mode.status();
 
-    expect(status.deathWarnings).toHaveLength(2);
+    expect(status.deathWarnings).toHaveLength(4);
     expect(status.deathWarnings?.[0]).toContain("worker");
     expect(status.deathWarnings?.[0]).toContain("ses_worker");
     expect(status.deathWarnings?.[0]).toContain("m1");
@@ -304,6 +322,9 @@ describe("Tower mode", () => {
     expect(status.deathWarnings?.[0]).toContain("boom");
     expect(status.deathWarnings?.[1]).toContain("reviewer");
     expect(status.deathWarnings?.[1]).toContain("(no detail)");
+    expect(status.deathWarnings?.some((line) => line.includes("ses_terminal"))).toBe(false);
+    expect(status.deathWarnings?.some((line) => line.includes("ses_paused"))).toBe(true);
+    expect(status.deathWarnings?.some((line) => line.includes("ses_orphan"))).toBe(true);
   });
 
   test("status caps death warnings at 10 and omits the field when empty", async () => {
