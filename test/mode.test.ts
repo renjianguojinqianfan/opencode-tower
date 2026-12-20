@@ -42,6 +42,7 @@ async function harness(options?: {
   current?: string | null;
   local?: string[];
   teardown?: () => Promise<ModeResult> | ModeResult;
+  versionWarning?: string;
 }) {
   const dir = await tempDir();
   const store = new TowerStore(dir);
@@ -55,6 +56,7 @@ async function harness(options?: {
       teardownCalls.push("teardown");
       return options?.teardown ? await options.teardown() : { ok: true, message: "removed 1 worktree" };
     },
+    ...(options?.versionWarning ? { versionWarning: options.versionWarning } : {}),
   });
   return { dir, store, mode, active, teardownCalls };
 }
@@ -244,5 +246,136 @@ describe("Tower mode", () => {
     expect(status.recoveredAt).toBeTruthy();
     expect(status.mode).toBe("off");
     expect(status.missions.map((mission) => mission.id)).toEqual(["m1"]);
+  });
+
+  test("status reports inboxUnread only while unread inbox messages exist", async () => {
+    const { store, mode } = await harness();
+    await mode.enable({ sessionID: "ses_owner" });
+    expect((await mode.status()).inboxUnread).toBeUndefined();
+    await store.writeInbox({
+      id: "msg-1",
+      from: "ses_worker",
+      fromRole: "worker",
+      missionID: "m1",
+      subject: "s",
+      body: "b",
+      sentAt: "2026-01-01T00:00:00.000Z",
+      read: false,
+    });
+    await store.writeInbox({
+      id: "msg-2",
+      from: "ses_worker",
+      fromRole: "worker",
+      missionID: "m1",
+      subject: "s2",
+      body: "b2",
+      sentAt: "2026-01-01T00:00:01.000Z",
+      read: false,
+    });
+    expect((await mode.status()).inboxUnread).toBe(2);
+    await store.markInboxRead("msg-1");
+    expect((await mode.status()).inboxUnread).toBe(1);
+    await store.markInboxRead("msg-2");
+    expect((await mode.status()).inboxUnread).toBeUndefined();
+  });
+
+  test("status exposes runtimeWarning when versionWarning is configured", async () => {
+    const warning = "OpenCode 2.7.0 is outside the tested 2.6.x range (tested with 2.6.3); Tower may misbehave.";
+    const { mode } = await harness({ versionWarning: warning });
+
+    const status = await mode.status();
+
+    expect(status.runtimeWarning).toBe(warning);
+  });
+
+  test("status omits runtimeWarning when versionWarning is not configured", async () => {
+    const { mode } = await harness();
+
+    const status = await mode.status();
+
+    expect("runtimeWarning" in status).toBe(false);
+  });
+
+  test("status reports death warnings for workers and reviewers with diedAt unless the mission is terminal", async () => {
+    const { store, mode } = await harness();
+    await mode.enable({ sessionID: "ses_owner" });
+    await writeMission(store, "m1", "active");
+    await writeMission(store, "m2", "completed");
+    await writeMission(store, "m3", "merged");
+    await writeMission(store, "m4", "paused");
+    await store.updateState((state) => {
+      state.roster["ses_worker"] = {
+        role: "worker",
+        mission: "m1",
+        status: "released",
+        diedAt: "2026-01-01T00:00:00.000Z",
+        deathStatus: "failed",
+        deathReason: "boom",
+      };
+      state.roster["ses_reviewer"] = {
+        role: "reviewer",
+        mission: "m2",
+        status: "active",
+        diedAt: "2026-01-01T00:01:00.000Z",
+        deathStatus: "interrupted",
+      };
+      state.roster["ses_terminal"] = {
+        role: "worker",
+        mission: "m3",
+        status: "released",
+        diedAt: "2026-01-01T00:02:00.000Z",
+      };
+      state.roster["ses_paused"] = {
+        role: "worker",
+        mission: "m4",
+        status: "released",
+        diedAt: "2026-01-01T00:03:00.000Z",
+        deathStatus: "failed",
+      };
+      state.roster["ses_orphan"] = {
+        role: "worker",
+        mission: "missing",
+        status: "released",
+        diedAt: "2026-01-01T00:04:00.000Z",
+        deathStatus: "failed",
+      };
+      state.roster["ses_plain"] = { role: "worker", mission: "m4", status: "active" };
+    });
+
+    const status = await mode.status();
+
+    expect(status.deathWarnings).toHaveLength(4);
+    expect(status.deathWarnings?.[0]).toContain("worker");
+    expect(status.deathWarnings?.[0]).toContain("ses_worker");
+    expect(status.deathWarnings?.[0]).toContain("m1");
+    expect(status.deathWarnings?.[0]).toContain("failed");
+    expect(status.deathWarnings?.[0]).toContain("2026-01-01T00:00:00.000Z");
+    expect(status.deathWarnings?.[0]).toContain("boom");
+    expect(status.deathWarnings?.[1]).toContain("reviewer");
+    expect(status.deathWarnings?.[1]).toContain("(no detail)");
+    expect(status.deathWarnings?.some((line) => line.includes("ses_terminal"))).toBe(false);
+    expect(status.deathWarnings?.some((line) => line.includes("ses_paused"))).toBe(true);
+    expect(status.deathWarnings?.some((line) => line.includes("ses_orphan"))).toBe(true);
+  });
+
+  test("status caps death warnings at 10 and omits the field when empty", async () => {
+    const { store, mode } = await harness();
+    await mode.enable({ sessionID: "ses_owner" });
+    expect("deathWarnings" in (await mode.status())).toBe(false);
+    await store.updateState((state) => {
+      for (let index = 0; index < 12; index += 1) {
+        state.roster[`ses_dead_${index}`] = {
+          role: "worker",
+          mission: `m${index}`,
+          status: "active",
+          diedAt: "2026-01-01T00:00:00.000Z",
+          deathStatus: "failed",
+        };
+      }
+    });
+
+    const status = await mode.status();
+
+    expect(status.deathWarnings).toHaveLength(10);
   });
 });

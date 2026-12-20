@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { createGitPort } from "../src/git";
+import { createGitPort, isValidBranchName } from "../src/git";
+import { slugify } from "../src/work-item";
 
 const exec = promisify(execFile);
 const dirs: string[] = [];
@@ -57,6 +58,55 @@ describe("git port", () => {
     expect(await git.dirtyFiles(dir)).toContain("crlf.txt");
   }, 60_000);
 
+  test("changedFiles and dirtyFiles preserve non-ASCII and spaced paths", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    const report = "dist/报告.txt";
+    const spaced = "dist/with space.txt";
+    await mkdir(join(dir, "dist"), { recursive: true });
+    await writeFile(join(dir, report), "报告\n", "utf8");
+    await writeFile(join(dir, spaced), "space\n", "utf8");
+    await exec("git", ["add", "."], { cwd: dir });
+    await exec("git", ["commit", "-m", "non-ascii and spaces"], { cwd: dir });
+
+    const changed = await git.changedFiles("HEAD~1", "HEAD");
+    expect(changed.sort()).toEqual([report, spaced].sort());
+
+    await writeFile(join(dir, report), "changed\n", "utf8");
+    await writeFile(join(dir, "dist/新 文件.txt"), "new\n", "utf8");
+    const dirty = await git.dirtyFiles(dir);
+    expect(dirty.sort()).toEqual([report, "dist/新 文件.txt"].sort());
+  }, 60_000);
+
+  test("changedFiles and dirtyFiles return raw paths containing double quotes", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    const quotePath = 'dist/quote"file.txt';
+    const blobFile = join(dir, ".quote-blob");
+    await writeFile(blobFile, "quoted\n", "utf8");
+    const blob = (await exec("git", ["hash-object", "-w", ".quote-blob"], { cwd: dir })).stdout.trim();
+    await rm(blobFile, { force: true });
+    await exec("git", ["-c", "core.protectNTFS=false", "update-index", "--add", "--cacheinfo", "100644", blob, quotePath], { cwd: dir });
+    const tree = (await exec("git", ["write-tree"], { cwd: dir })).stdout.trim();
+    const parent = (await exec("git", ["rev-parse", "HEAD"], { cwd: dir })).stdout.trim();
+    const commit = (
+      await exec("git", ["commit-tree", tree, "-p", parent, "-m", "quoted path"], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Tower Test",
+          GIT_AUTHOR_EMAIL: "tower@example.invalid",
+          GIT_COMMITTER_NAME: "Tower Test",
+          GIT_COMMITTER_EMAIL: "tower@example.invalid",
+        },
+      })
+    ).stdout.trim();
+    await exec("git", ["update-ref", "refs/heads/quote-tip", commit], { cwd: dir });
+
+    expect(await git.changedFiles(parent, "quote-tip")).toEqual([quotePath]);
+    expect(await git.dirtyFiles(dir)).toContain(quotePath);
+  }, 60_000);
+
   test("creates a new branch and reports commits since base", async () => {
     const dir = await repo();
     const git = createGitPort(dir);
@@ -70,11 +120,172 @@ describe("git port", () => {
     expect(await git.hasCommitsSince("main", dir)).toBe(true);
   }, 60_000);
 
+  test("creates a branch from a non-ASCII work item slug", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    const branch = `feat/${slugify("功能甲")}`;
+
+    expect(isValidBranchName(branch)).toBe(true);
+    await git.switchNewBranch(dir, branch);
+    expect(await git.currentBranch()).toBe(branch);
+    expect(await git.branchExists(branch)).toBe(true);
+  }, 60_000);
+
   test("rejects an invalid branch name", async () => {
     const dir = await repo();
     const git = createGitPort(dir);
 
     expect(await git.branchExists("-bad")).toBe(false);
     expect(await git.branchExists("../escape")).toBe(false);
+  }, 60_000);
+
+  test("lists dirty base entries, separates unmerged paths, and ignores .tower and ignored files", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    await writeFile(join(dir, ".gitignore"), "ignored.txt\n", "utf8");
+    await mkdir(join(dir, ".tower", "comms"), { recursive: true });
+    await writeFile(join(dir, ".tower", "comms", "state.json"), "{}\n", "utf8");
+    await exec("git", ["add", ".gitignore", ".tower"], { cwd: dir });
+    await exec("git", ["commit", "-m", "ignore rules and tower state"], { cwd: dir });
+
+    await writeFile(join(dir, "README.md"), "changed\n", "utf8");
+    await writeFile(join(dir, "new file.txt"), "new\n", "utf8");
+    await writeFile(join(dir, "ignored.txt"), "ignored\n", "utf8");
+    await writeFile(join(dir, ".tower", "comms", "state.json"), "{\"mode\":\"on\"}\n", "utf8");
+    await mkdir(join(dir, ".tower", "worktrees"), { recursive: true });
+    await writeFile(join(dir, ".tower", "worktrees", "wip.txt"), "x\n", "utf8");
+
+    const entries = await git.baseDirtyEntries!(dir);
+    expect(entries.unmerged).toEqual([]);
+    expect(entries.paths.sort()).toEqual(["README.md", "new file.txt"]);
+  }, 60_000);
+
+  test("baseDirtyEntries filters nested and case-variant .tower directories but keeps foo.tower", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    await mkdir(join(dir, "assets", ".tower"), { recursive: true });
+    await writeFile(join(dir, "assets", ".tower", "nested.txt"), "nested\n", "utf8");
+    await mkdir(join(dir, ".Tower"), { recursive: true });
+    await writeFile(join(dir, ".Tower", "secret.txt"), "secret\n", "utf8");
+    await writeFile(join(dir, "foo.tower"), "keep\n", "utf8");
+
+    const entries = await git.baseDirtyEntries!(dir);
+    expect(entries.unmerged).toEqual([]);
+    expect(entries.paths.sort()).toEqual(["foo.tower"]);
+  }, 60_000);
+
+  test("deleteBranch removes an existing branch and rejects invalid names", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    await git.switchNewBranch(dir, "feat/temp");
+    await exec("git", ["switch", "main"], { cwd: dir });
+    await git.deleteBranch!("feat/temp");
+    expect(await git.branchExists("feat/temp")).toBe(false);
+    await expect(git.deleteBranch!("-bad")).rejects.toThrow();
+  }, 60_000);
+
+  test("reports unmerged base entries separately from ordinary dirty paths", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    await exec("git", ["switch", "-c", "side"], { cwd: dir });
+    await writeFile(join(dir, "README.md"), "side\n", "utf8");
+    await exec("git", ["commit", "-am", "side"], { cwd: dir });
+    await exec("git", ["switch", "main"], { cwd: dir });
+    await writeFile(join(dir, "README.md"), "main\n", "utf8");
+    await exec("git", ["commit", "-am", "main"], { cwd: dir });
+    await expect(exec("git", ["merge", "side"], { cwd: dir })).rejects.toThrow();
+    await writeFile(join(dir, "untracked.txt"), "new\n", "utf8");
+
+    const entries = await git.baseDirtyEntries!(dir);
+    expect(entries.unmerged).toEqual(["README.md"]);
+    expect(entries.paths).toEqual(["untracked.txt"]);
+  }, 60_000);
+
+  test("snapshots dirty base changes into a commit without touching the checkout, index, or HEAD", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    await writeFile(join(dir, ".gitignore"), "ignored.txt\n", "utf8");
+    await exec("git", ["add", ".gitignore"], { cwd: dir });
+    await exec("git", ["commit", "-m", "ignore"], { cwd: dir });
+    const baseTip = await git.head(dir);
+
+    await writeFile(join(dir, "README.md"), "wip readme\n", "utf8");
+    await writeFile(join(dir, "wip file.txt"), "wip new\n", "utf8");
+    await writeFile(join(dir, "ignored.txt"), "ignored\n", "utf8");
+    await mkdir(join(dir, ".tower"), { recursive: true });
+    await writeFile(join(dir, ".tower", "secret.txt"), "secret\n", "utf8");
+    const beforeStatus = (await exec("git", ["status", "--porcelain"], { cwd: dir })).stdout;
+    const beforeIndex = (await exec("git", ["diff", "--cached", "--name-only"], { cwd: dir })).stdout;
+
+    const snapshot = await git.snapshotBaseWip!(dir, "main", "tower: snapshot test");
+    expect(snapshot).toMatch(/^[0-9a-f]{40}$/);
+    expect(await git.head(dir)).toBe(baseTip);
+    expect(await git.currentBranch()).toBe("main");
+    expect((await exec("git", ["status", "--porcelain"], { cwd: dir })).stdout).toBe(beforeStatus);
+    expect((await exec("git", ["diff", "--cached", "--name-only"], { cwd: dir })).stdout).toBe(beforeIndex);
+    expect(await readFile(join(dir, "README.md"), "utf8")).toBe("wip readme\n");
+
+    expect((await exec("git", ["rev-parse", `${snapshot}^`], { cwd: dir })).stdout.trim()).toBe(baseTip);
+    expect((await exec("git", ["show", "-s", "--format=%s", snapshot!], { cwd: dir })).stdout.trim()).toBe("tower: snapshot test");
+    expect((await exec("git", ["show", `${snapshot}:README.md`], { cwd: dir })).stdout).toBe("wip readme\n");
+    expect((await exec("git", ["show", `${snapshot}:wip file.txt`], { cwd: dir })).stdout).toBe("wip new\n");
+    const snapshotFiles = (await exec("git", ["show", "--name-only", "--format=", snapshot!], { cwd: dir })).stdout;
+    expect(snapshotFiles).not.toContain(".tower");
+    expect(snapshotFiles).not.toContain("ignored.txt");
+    await expect(exec("git", ["cat-file", "-e", `${snapshot}:.tower/secret.txt`], { cwd: dir })).rejects.toThrow();
+  }, 60_000);
+
+  test("snapshotBaseWip returns null when there are no snapshot-worthy changes and falls back to a Tower identity", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    expect(await git.snapshotBaseWip!(dir, "main", "noop")).toBeNull();
+    await mkdir(join(dir, ".tower"), { recursive: true });
+    await writeFile(join(dir, ".tower", "state.json"), "{}\n", "utf8");
+    expect(await git.snapshotBaseWip!(dir, "main", "noop")).toBeNull();
+
+    await exec("git", ["config", "--unset", "user.name"], { cwd: dir });
+    await exec("git", ["config", "--unset", "user.email"], { cwd: dir });
+    await writeFile(join(dir, "README.md"), "needs identity fallback\n", "utf8");
+    const snapshot = await git.snapshotBaseWip!(dir, "main", "snapshot without config");
+    expect(snapshot).toMatch(/^[0-9a-f]{40}$/);
+    const parent = (await exec("git", ["rev-parse", `${snapshot}^`], { cwd: dir })).stdout.trim();
+    expect(parent).toBe(await git.branchTip("main"));
+  }, 60_000);
+
+  test("creates a new branch from an explicit start point", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    await writeFile(join(dir, "README.md"), "wip\n", "utf8");
+    const snapshot = await git.snapshotBaseWip!(dir, "main", "snap");
+    if (!snapshot) throw new Error("expected a snapshot commit");
+    const wtRoot = await mkdtemp(join(tmpdir(), "tower-git-wt-"));
+    dirs.push(wtRoot);
+    const wt = join(wtRoot, "worktree");
+    await exec("git", ["worktree", "add", "--detach", wt, "main"], { cwd: dir });
+
+    await git.switchNewBranch(wt, "feat/from-snapshot", snapshot);
+    expect(await git.currentBranch(wt)).toBe("feat/from-snapshot");
+    expect(await git.head(wt)).toBe(snapshot);
+    expect(await git.branchTip("feat/from-snapshot")).toBe(snapshot);
+    expect((await readFile(join(wt, "README.md"), "utf8")).replace(/\r\n/g, "\n")).toBe("wip\n");
+    expect(await git.head(dir)).toBe(await git.branchTip("main"));
+  }, 60_000);
+
+  test("merges an evaluated commit tip and reports merge state and abort failures", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    await git.switchNewBranch(dir, "feat/alpha");
+    await writeFile(join(dir, "alpha.txt"), "alpha\n", "utf8");
+    await exec("git", ["add", "."], { cwd: dir });
+    await exec("git", ["commit", "-m", "alpha"], { cwd: dir });
+    const tip = await git.head(dir);
+    expect(await git.mergeInProgress?.(dir)).toBe(false);
+    await exec("git", ["switch", "main"], { cwd: dir });
+
+    await git.mergeNoFf(dir, tip, "merge alpha");
+    expect(await git.mergeInProgress?.(dir)).toBe(false);
+    expect(await git.isAncestor(tip, await git.head(dir))).toBe(true);
+    await expect(git.abortMerge(dir)).rejects.toThrow();
+    await expect(git.mergeNoFf(dir, "--bad ref", "bad")).rejects.toThrow();
   }, 60_000);
 });

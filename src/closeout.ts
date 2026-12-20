@@ -21,6 +21,10 @@ export interface CloseoutOptions {
   now(): string;
 }
 
+function hasTicket(mission: Mission): boolean {
+  return Boolean(mission.ticketID || mission.ticketSource || mission.source);
+}
+
 export function createCloseout(options: CloseoutOptions) {
   const { store, closeTicket, now } = options;
 
@@ -44,9 +48,10 @@ export function createCloseout(options: CloseoutOptions) {
     for (const mission of (await store.listMissions()) as Mission[]) {
       if (mission.status === "merged") report.merged.push(mission.id);
       if (mission.status === "abandoned") report.abandoned.push(mission.id);
+      const ticketID = hasTicket(mission) ? (mission.ticketID ?? mission.id) : undefined;
       report.tickets.push({
         missionID: mission.id,
-        ticketID: mission.ticketID ?? mission.id,
+        ...(ticketID !== undefined ? { ticketID } : {}),
         status: closed.has(mission.id) ? "closed" : "retained",
       });
     }
@@ -66,7 +71,17 @@ export function createCloseout(options: CloseoutOptions) {
 
   async function closeFinalTickets(review: FinalReviewRecord): Promise<CloseResult<FinalReviewRecord>> {
     if (review.status !== "clean") return fail("final-review-not-clean", "Only a clean final review can close tickets.");
-    const missions = ((await store.listMissions()) as Mission[]).filter((mission) => mission.status === "merged");
+    const initialState = await store.readState();
+    const initialReview = initialState?.finalReview;
+    if (!initialReview || !sameReviewBinding(initialReview, review)) {
+      return fail("final-review-changed", "The final review changed while tickets were being closed.");
+    }
+    if (initialReview.ticketsClosed) {
+      return { ok: true, message: "Final tickets are already closed.", data: initialReview };
+    }
+    const missions = ((await store.listMissions()) as Mission[]).filter(
+      (mission) => mission.status === "merged" && hasTicket(mission),
+    );
     for (const mission of missions) {
       const currentState = await store.readState();
       const currentReview = currentState?.finalReview;

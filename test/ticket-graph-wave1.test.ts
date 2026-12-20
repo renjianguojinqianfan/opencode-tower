@@ -5,9 +5,7 @@ import { join } from "node:path";
 import type { GitPort } from "../src/git";
 import {
   createMissionService,
-  type Mission,
   type MissionService,
-  type PermissionRule,
   type SessionPort,
   type WorktreePort,
 } from "../src/mission";
@@ -91,12 +89,7 @@ class GraphSessions implements SessionPort {
   inspectError = false;
   private count = 0;
 
-  async create(input: {
-    agent: string;
-    directory: string;
-    title: string;
-    permissions: PermissionRule[];
-  }): Promise<string> {
+  async create(): Promise<string> {
     this.count += 1;
     return `ses_${this.count}`;
   }
@@ -324,7 +317,7 @@ describe("ticket graph Wave 1", () => {
 
   test("a failed liveness lookup never marks an active worker dead", async () => {
     const { sessions, service } = await harness();
-    const worker = await spawnWorker(service);
+    await spawnWorker(service);
     sessions.inspectError = true;
 
     const status = await service.status();

@@ -15,7 +15,11 @@ function status(): TowerStatus {
   };
 }
 
-function fakeMode(calls: Array<[string, unknown]>, result: ModeResult = { ok: true, message: "ok" }): TowerMode {
+function fakeMode(
+  calls: Array<[string, unknown]>,
+  result: ModeResult = { ok: true, message: "ok" },
+  statusOverride: Partial<TowerStatus> = {},
+): TowerMode {
   return {
     async enable(input) {
       calls.push(["enable", input]);
@@ -31,7 +35,7 @@ function fakeMode(calls: Array<[string, unknown]>, result: ModeResult = { ok: tr
     },
     async status() {
       calls.push(["status", undefined]);
-      return status();
+      return { ...status(), ...statusOverride };
     },
   };
 }
@@ -70,6 +74,49 @@ describe("/tower command", () => {
     expect(text).toContain("Tower: off");
     expect(text).toContain("```json");
     expect(text).toContain('"currentBranch": "main"');
+    expect(text).not.toContain("warning:");
+  });
+
+  test("status shows an inbox line only when unread messages exist", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const withUnread = await runTowerCommand(
+      fakeMode(calls, { ok: true, message: "ok" }, { inboxUnread: 2 }),
+      "ses_owner",
+      "status",
+    );
+    expect(withUnread).toContain("inbox: 2 unread");
+    expect(withUnread.indexOf("inbox: 2 unread")).toBeLessThan(withUnread.indexOf("```json"));
+    expect(withUnread).toContain('"inboxUnread": 2');
+    const noUnread = await runTowerCommand(fakeMode(calls), "ses_owner", "status");
+    expect(noUnread).not.toContain("inbox:");
+  });
+
+  test("status shows the runtime warning line before the JSON block", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const warning = "OpenCode 2.7.0 is outside the tested 2.6.x range (tested with 2.6.3); Tower may misbehave.";
+    const text = await runTowerCommand(
+      fakeMode(calls, { ok: true, message: "ok" }, { runtimeWarning: warning }),
+      "ses_owner",
+      "status",
+    );
+
+    expect(text).toContain(`warning: ${warning}`);
+    expect(text.indexOf(`warning: ${warning}`)).toBeLessThan(text.indexOf("```json"));
+    expect(text).toContain(`"runtimeWarning": "${warning}"`);
+  });
+
+  test("status shows death warning lines before the JSON block", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const warning = "worker ses_worker (mission m1) died at 2026-01-01T00:00:00.000Z [failed]: boom";
+    const text = await runTowerCommand(
+      fakeMode(calls, { ok: true, message: "ok" }, { deathWarnings: [warning] }),
+      "ses_owner",
+      "status",
+    );
+
+    expect(text).toContain(`death warning: ${warning}`);
+    expect(text.indexOf("death warning:")).toBeLessThan(text.indexOf("```json"));
+    expect(text).toContain(`"deathWarnings": [`);
   });
 
   test("refusals keep the structured reason", async () => {

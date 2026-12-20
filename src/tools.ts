@@ -1,4 +1,5 @@
 import type { Plugin } from "@opencode/plugin";
+import type { Finding, ReviewFinding } from "./findings";
 import type { MissionService, ServiceResult, SessionModel } from "./mission";
 import type { WorkItem } from "./work-item";
 import type { WorkItemScopeMap } from "./importer";
@@ -40,6 +41,7 @@ const MISSION_INPUT = {
   properties: {
     id: { type: "string" },
     title: { type: "string" },
+    kind: { type: "string", enum: ["build", "survey", "artifact"] },
     scope: { type: "array", items: { type: "string" } },
     deps: { type: "array", items: { type: "string" } },
     tasks: {
@@ -67,6 +69,7 @@ const WORK_ITEM_INPUT = {
   properties: {
     id: { type: "string" },
     title: { type: "string" },
+    kind: { type: "string", enum: ["build", "survey", "artifact"] },
     deps: { type: "array", items: { type: "string" } },
     acceptance: { type: "array", items: { type: "string" } },
     scope: { type: "array", items: { type: "string" } },
@@ -74,6 +77,33 @@ const WORK_ITEM_INPUT = {
   },
   required: ["id", "title", "acceptance", "scope"],
   additionalProperties: false,
+} as const;
+
+const FINDING_INPUT = {
+  type: "object",
+  properties: {
+    type: { type: "string", enum: ["bug", "improve", "vuln", "idea"] },
+    title: { type: "string" },
+    severity: { type: "string" },
+    summary: { type: "string" },
+    location: { type: "string" },
+    details: { type: "string" },
+    suggestedFix: { type: "string" },
+  },
+  required: ["type", "title"],
+  additionalProperties: false,
+} as const;
+
+const FINDINGS_INPUT = {
+  type: "array",
+  items: {
+    oneOf: [{ type: "string" }, FINDING_INPUT],
+  },
+} as const;
+
+const TOWER_FINDING_INPUT = {
+  ...FINDING_INPUT,
+  required: ["type", "title", "details"],
 } as const;
 
 export async function registerTowerTools(
@@ -86,7 +116,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerPlan",
       description:
-        "Tower controller only. Create build missions with scope, tasks, and deps. Overlapping scopes get an automatic merge dep.",
+        "Tower controller only. Create build, survey, or artifact missions with scope, tasks, and deps. Survey missions are read-only and merge as a noop. Artifact missions deliver committed keyArtifacts accepted as a whole tip before merging. Overlapping scopes get an automatic merge dep.",
       input: {
         type: "object",
         properties: {
@@ -178,16 +208,31 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerMission",
       description:
-        "Tower controller only. Inspect, review, steer, pause, resume, abandon, or retry a timed-out review for a mission.",
+        "Tower controller only. Inspect, review, accept an artifact tip, steer, pause, resume, abandon, retry a timed-out review, read the worker transcript, or read/acknowledge inbox messages for a mission.",
       input: {
         type: "object",
         properties: {
           missionID: { type: "string" },
           action: {
             type: "string",
-            enum: ["status", "review", "steer", "resume", "abandon", "pause", "retry-review"],
+            enum: [
+              "status",
+              "review",
+              "steer",
+              "resume",
+              "abandon",
+              "pause",
+              "retry-review",
+              "transcript",
+              "inbox",
+              "inbox-ack",
+              "accept",
+            ],
           },
           text: { type: "string" },
+          messageID: { type: "string" },
+          acceptanceTip: { type: "string" },
+          summary: { type: "string" },
         },
         additionalProperties: false,
       },
@@ -197,8 +242,22 @@ export async function registerTowerTools(
           await mission.mission({
             ...(input as {
               missionID?: string;
-              action?: "status" | "review" | "steer" | "resume" | "abandon" | "pause" | "retry-review";
+              action?:
+                | "status"
+                | "review"
+                | "steer"
+                | "resume"
+                | "abandon"
+                | "pause"
+                | "retry-review"
+                | "transcript"
+                | "inbox"
+                | "inbox-ack"
+                | "accept";
               text?: string;
+              messageID?: string;
+              acceptanceTip?: string;
+              summary?: string;
             }),
             model: await ownerModel(ctx, context.sessionID),
           }),
@@ -209,7 +268,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerMerge",
       description:
-        "Tower controller only. Merge a completed, clean-reviewed mission into the base with --no-ff after all gates pass.",
+        "Tower controller only. Merge a completed, clean-reviewed build mission into the base with --no-ff after all gates pass; artifact missions merge after tip-bound acceptance without a required review; survey missions merge as a noop without review or git merge.",
       input: {
         type: "object",
         properties: { missionID: { type: "string" } },
@@ -229,7 +288,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerRebase",
       description:
-        "Tower controller only. Rebase a completed mission branch onto the base when it is stale. A conflict aborts the rebase and blocks the mission; a successful rebase requires a new review.",
+        "Tower controller only. Rebase a completed build or artifact mission branch onto the base when it is stale. A conflict aborts the rebase and blocks the mission; a conflict-free rebase records a review waiver for build missions, while artifact missions clear acceptance so the new tip must be accepted again. Survey missions are refused.",
       input: {
         type: "object",
         properties: { missionID: { type: "string" } },
@@ -245,7 +304,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerFinalize",
       description:
-        "Tower controller only. Start or resume an idempotent read-only review of the integrated target, close local tickets after a clean verdict, and report the result.",
+        "Tower controller only. Available in any Tower mode once every mission is merged or abandoned. Start or resume an idempotent read-only final review of the integrated target, close local tickets for ticket-backed missions after a clean verdict, and report merged/abandoned missions, findings, and ticket status.",
       input: {
         type: "object",
         properties: { target: { type: "string" } },
@@ -297,13 +356,14 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerComplete",
       description:
-        "Worker only. Report a clean, committed worktree and mark every task done. Tower is woken automatically.",
+        "Worker only. Report a clean, committed worktree (or zero-diff survey branch) and mark every task done. Artifact missions must also pass keyArtifacts: repository-relative paths inside scope, in the branch diff, and present as blobs at the tip. Tower is woken automatically.",
       input: {
         type: "object",
         properties: {
           missionID: { type: "string" },
           summary: { type: "string" },
           tasksDone: { type: "array", items: { type: "string" } },
+          keyArtifacts: { type: "array", items: { type: "string" } },
         },
         required: ["missionID", "summary", "tasksDone"],
         additionalProperties: false,
@@ -312,7 +372,12 @@ export async function registerTowerTools(
         return toResult(
           await mission.complete({
             sessionID: context.sessionID,
-            ...(input as { missionID: string; summary: string; tasksDone: string[] }),
+            ...(input as {
+              missionID: string;
+              summary: string;
+              tasksDone: string[];
+              keyArtifacts?: string[];
+            }),
           }),
         );
       },
@@ -328,7 +393,7 @@ export async function registerTowerTools(
           missionID: { type: "string" },
           status: { type: "string", enum: ["clean", "hold", "fix-then-merge"] },
           summary: { type: "string" },
-          findings: { type: "array", items: { type: "string" } },
+          findings: FINDINGS_INPUT,
         },
         required: ["missionID", "status"],
         additionalProperties: false,
@@ -341,7 +406,7 @@ export async function registerTowerTools(
               missionID: string;
               status: "clean" | "hold" | "fix-then-merge";
               summary?: string;
-              findings?: string[];
+              findings?: ReviewFinding[];
             }),
           }),
         );
@@ -351,13 +416,13 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerFinalReview",
       description:
-        "Pending final reviewer only. Bind a clean or hold verdict to the exact integrated target and record findings. Tower closes local tickets only after clean.",
+        "Pending final reviewer only. Bind a clean or hold verdict to the exact integrated target and record findings. Tower closes local tickets for ticket-backed missions only after clean; other missions stay retained.",
       input: {
         type: "object",
         properties: {
           status: { type: "string", enum: ["clean", "hold"] },
           summary: { type: "string" },
-          findings: { type: "array", items: { type: "string" } },
+          findings: FINDINGS_INPUT,
         },
         required: ["status"],
         additionalProperties: false,
@@ -367,9 +432,47 @@ export async function registerTowerTools(
           await withGitLease(() =>
             mission.submitFinalReview({
               sessionID: context.sessionID,
-              ...(input as { status: "clean" | "hold"; summary?: string; findings?: string[] }),
+              ...(input as { status: "clean" | "hold"; summary?: string; findings?: ReviewFinding[] }),
             }),
           ),
+        );
+      },
+    });
+
+    editor.add({
+      name: "TowerSend",
+      description:
+        "Roster tower/worker/reviewer only. Send an inbox message to the Tower controller; the controller reads it with TowerMission action \"inbox\".",
+      input: {
+        type: "object",
+        properties: {
+          subject: { type: "string" },
+          body: { type: "string" },
+        },
+        required: ["subject", "body"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        return toResult(
+          await mission.sendMessage({
+            sessionID: context.sessionID,
+            ...(input as { subject: string; body: string }),
+          }),
+        );
+      },
+    });
+
+    editor.add({
+      name: "TowerFinding",
+      description:
+        "Roster tower/worker/reviewer only. Record a structured finding under .tower/comms/findings without sending an inbox message or notifying the controller.",
+      input: TOWER_FINDING_INPUT,
+      execute: async (input, context) => {
+        return toResult(
+          await mission.recordFinding({
+            sessionID: context.sessionID,
+            finding: input as Finding,
+          }),
         );
       },
     });

@@ -1,10 +1,23 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import plugin from "../src/index";
+import { dirname, join } from "node:path";
+import plugin, { parseSessionModelOption } from "../src/index";
+import { ALL_TOWER_TOOLS } from "../src/roles";
 import { TowerStore } from "../src/store";
+
+type ContextEvent = {
+  sessionID: string;
+  tools: Record<string, unknown>;
+  system: Array<{ type: string; text: string }>;
+};
+
+type ToolBeforeEvent = {
+  tool: string;
+  sessionID: string;
+  input?: { command?: string };
+};
 
 const dirs: string[] = [];
 
@@ -19,37 +32,159 @@ async function repository(): Promise<string> {
   execFileSync("git", ["config", "user.email", "tower@example.invalid"], { cwd: dir });
   execFileSync("git", ["config", "user.name", "Tower Test"], { cwd: dir });
   await writeFile(join(dir, "README.md"), "fixture\n");
-  execFileSync("git", ["add", "README.md"], { cwd: dir });
+  await writeFile(join(dir, ".gitignore"), ".tower/\n");
+  execFileSync("git", ["add", "README.md", ".gitignore"], { cwd: dir });
   execFileSync("git", ["commit", "-m", "fixture"], { cwd: dir, stdio: "ignore" });
   return dir;
 }
 
-async function load(options: Record<string, unknown> = {}) {
+async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
   const dir = await repository();
   const tools = new Map<string, { execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }> }>();
   const commands = new Map<string, { execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void> }>();
+  const contextHooks: Array<(event: ContextEvent) => Promise<void>> = [];
+  const toolBeforeHooks: Array<(event: ToolBeforeEvent) => Promise<void>> = [];
+  const sessionDirectories = new Map<string, string>();
+  const syntheticTexts: string[] = [];
+  let contextMessages: unknown[] = [];
+  const createdSessions: Array<{
+    agent: string;
+    model?: unknown;
+    location?: { directory?: string };
+    title: string;
+    permissions?: unknown;
+  }> = [];
+  let sessionCount = 0;
   const context = {
-    app: { version: "2.4.2" },
+    app: { version },
     location: { directory: dir, project: { canonical: dir, id: "project" } },
     options,
     tool: {
       transform: async (apply: (editor: { add: (tool: never) => void }) => void) => apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
-      hook: async () => undefined,
+      hook: async (name: string, handler: (event: ToolBeforeEvent) => Promise<void>) => {
+        if (name === "execute.before") toolBeforeHooks.push(handler);
+      },
     },
     command: { transform: async (apply: (editor: { add: (command: never) => void }) => void) => apply({ add: (command) => commands.set((command as { name: string }).name, command as never) }) },
     session: {
-      get: async () => ({ model: undefined }),
-      synthetic: async () => undefined,
-      hook: async () => undefined,
+      get: async ({ sessionID }: { sessionID: string }) => ({
+        model: undefined,
+        location: { directory: sessionDirectories.get(sessionID) ?? dir },
+      }),
+      create: async (input: {
+        agent: string;
+        model?: unknown;
+        location?: { directory?: string };
+        title: string;
+        permissions?: unknown;
+      }) => {
+        createdSessions.push(input);
+        sessionCount += 1;
+        const id = `ses_created_${sessionCount}`;
+        if (input.location?.directory) sessionDirectories.set(id, input.location.directory);
+        return id;
+      },
+      prompt: async () => undefined,
+      interrupt: async () => undefined,
+      context: async (_input: { sessionID: string }) => contextMessages,
+      synthetic: async ({ text }: { text: string }) => {
+        syntheticTexts.push(text);
+      },
+      hook: async (name: string, handler: (event: ContextEvent) => Promise<void>) => {
+        if (name === "context") contextHooks.push(handler);
+      },
     },
     event: { subscribe: async function* () {} },
-    worktree: {},
+    worktree: {
+      create: async ({ name, branch }: { name: string; branch: string }) => {
+        const directory = join(dir, ".tower", "worktrees", name);
+        await mkdir(dirname(directory), { recursive: true });
+        execFileSync("git", ["worktree", "add", "--detach", directory, branch], { cwd: dir, stdio: "ignore" });
+        return { directory };
+      },
+      refresh: async () => undefined,
+      list: async () => [],
+      remove: async ({ directory, force }: { directory: string; force?: boolean }) => {
+        execFileSync("git", ["worktree", "remove", ...(force ? ["--force"] : []), directory], {
+          cwd: dir,
+          stdio: "ignore",
+        });
+      },
+    },
   };
   expect("skill" in context).toBe(false);
   const cleanup = await plugin.setup(context as never);
   await commands.get("tower")!.execute({ sessionID: "ses_tower", prompt: { text: "on" } });
-  return { dir, tools, cleanup: typeof cleanup === "function" ? cleanup : () => undefined };
+  const runContext = async (sessionID: string, toolNames: string[]): Promise<ContextEvent> => {
+    const event: ContextEvent = {
+      sessionID,
+      tools: Object.fromEntries(toolNames.map((name) => [name, {}])),
+      system: [],
+    };
+    for (const hook of contextHooks) await hook(event);
+    return event;
+  };
+  const executeShell = async (sessionID: string, command: string): Promise<void> => {
+    const event: ToolBeforeEvent = { tool: "shell", sessionID, input: { command } };
+    for (const hook of toolBeforeHooks) await hook(event);
+  };
+  return {
+    dir,
+    tools,
+    commands,
+    syntheticTexts,
+    createdSessions,
+    context: runContext,
+    executeShell,
+    setSessionDirectory: (sessionID: string, directory: string) => {
+      sessionDirectories.set(sessionID, directory);
+    },
+    setContextMessages: (messages: unknown[]) => {
+      contextMessages = messages;
+    },
+    cleanup: typeof cleanup === "function" ? cleanup : () => undefined,
+  };
 }
+
+test("execute.before blocks destructive shell commands while Tower is on", async () => {
+  const loaded = await load();
+  try {
+    await expect(loaded.executeShell("ses_tower", "git reset --hard")).rejects.toThrow(
+      "Tower refused (git-reset-hard)",
+    );
+    await expect(loaded.executeShell("ses_tower", "git clean -fdx")).rejects.toThrow(
+      "Tower refused (git-clean)",
+    );
+    await expect(loaded.executeShell("ses_tower", "echo hi && rm -rf .tower")).rejects.toThrow(
+      "Tower refused (tower-rm)",
+    );
+    await loaded.executeShell("ses_tower", "git -C .tower/worktrees/wt-1 reset --hard");
+    await loaded.executeShell("ses_tower", "git --work-tree=.tower/worktrees/wt-1 clean -fdx");
+
+    const worktree = join(loaded.dir, ".tower", "worktrees", "wt-1");
+    loaded.setSessionDirectory("ses_worker", worktree);
+    await loaded.executeShell("ses_worker", "git reset --hard");
+    await loaded.executeShell("ses_worker", "git clean -fdx");
+    await expect(loaded.executeShell("ses_worker", "rm -rf .tower")).rejects.toThrow(
+      "Tower refused (tower-rm)",
+    );
+    await expect(loaded.executeShell("ses_worker", "rm -rf .TOWER")).rejects.toThrow(
+      "Tower refused (tower-rm)",
+    );
+    await expect(
+      loaded.executeShell("ses_worker", `git -C "${loaded.dir}" reset --hard`),
+    ).rejects.toThrow("Tower refused (git-reset-hard)");
+    await expect(loaded.executeShell("ses_worker", "git -C ../../.. clean -fdx")).rejects.toThrow(
+      "Tower refused (git-clean)",
+    );
+    await expect(
+      loaded.executeShell("ses_worker", "cd ../../.. && git reset --hard"),
+    ).rejects.toThrow("Tower refused (git-reset-hard)");
+    await loaded.executeShell("ses_worker", "cd /tmp && git reset --hard");
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
 
 test("server plugin loads with zero skills and keeps manual TowerPlan available", async () => {
   const loaded = await load();
@@ -87,6 +222,375 @@ test("neutral WorkItems preview and apply through the server plugin without skil
     const store = new TowerStore(loaded.dir);
     expect((await store.readMission("beta"))?.deps).toEqual(["alpha"]);
     expect((await store.readMission("alpha"))?.context).toBe("neutral");
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("context hook exposes only the role-appropriate Tower tool", async () => {
+  const loaded = await load();
+  try {
+    const store = new TowerStore(loaded.dir);
+    await store.updateState((state) => {
+      state.roster["ses_final"] = { role: "reviewer", mission: null, status: "active" };
+      state.roster["ses_review"] = { role: "reviewer", mission: "m1", status: "active" };
+      state.roster["ses_worker"] = { role: "worker", mission: "m1", status: "active" };
+      state.finalReview = {
+        target: "target",
+        targetTip: "target-tip",
+        integrationTip: "integration-tip",
+        status: "pending",
+        findings: [],
+        reviewerSessionID: "ses_final",
+        requestedAt: "2026-01-01T00:00:00.000Z",
+        closedTickets: [],
+        ticketsClosed: false,
+      };
+    });
+    const allTools = [...ALL_TOWER_TOOLS, "subagent", "question"];
+
+    const finalReviewer = await loaded.context("ses_final", allTools);
+    expect(Object.keys(finalReviewer.tools).sort()).toEqual([
+      "TowerFinalReview",
+      "TowerFinding",
+      "TowerSend",
+    ]);
+
+    const reviewer = await loaded.context("ses_review", allTools);
+    expect(Object.keys(reviewer.tools).sort()).toEqual(["TowerFinding", "TowerReview", "TowerSend"]);
+
+    const worker = await loaded.context("ses_worker", allTools);
+    expect(Object.keys(worker.tools).sort()).toEqual(["TowerComplete", "TowerFinding", "TowerSend"]);
+
+    const outsider = await loaded.context("ses_outsider", allTools);
+    expect(Object.keys(outsider.tools).sort()).toEqual(["question", "subagent"]);
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("context hook injects recent review history into the reviewer brief", async () => {
+  const loaded = await load();
+  try {
+    const store = new TowerStore(loaded.dir);
+    await store.updateState((state) => {
+      state.roster["ses_review"] = { role: "reviewer", mission: "m1", status: "active" };
+    });
+    await store.transaction(async (tx) => {
+      await tx.writeMission({
+        id: "m1",
+        title: "Alpha",
+        status: "completed",
+        kind: "build",
+        base: "main",
+        branch: "feat/alpha",
+        slug: "alpha",
+        scope: ["src/a.ts"],
+        deps: [],
+        tasks: [{ id: "t1", text: "implement alpha", done: true }],
+        context: "",
+        notes: [],
+        blockers: [],
+        completionTip: "tip-2",
+        completionReport: "done",
+        reviewRound: 2,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        worktree: null,
+        owner: null,
+      });
+      await tx.writeReview({
+        missionID: "m1",
+        tip: "tip-2",
+        status: "pending",
+        merge: null,
+        reviewerSessionID: "ses_review",
+        round: 2,
+        findings: [],
+      });
+    });
+    await store.archiveReview({
+      missionID: "m1",
+      tip: "tip-1",
+      status: "hold",
+      merge: "hold",
+      reviewerSessionID: "ses_old",
+      round: 1,
+      findings: [],
+      summary: "fix the edge",
+    });
+
+    const event = await loaded.context("ses_review", [...ALL_TOWER_TOOLS]);
+    const brief = event.system.find((entry) => entry.text.includes("Tower reviewer briefing"))?.text ?? "";
+    expect(brief).toContain("Previous review rounds:");
+    expect(brief).toContain("- Round 1: hold — fix the edge");
+    expect(brief).toContain("Findings: (none)");
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("TowerSend and TowerFinding work for active roster workers without owner access", async () => {
+  const loaded = await load();
+  try {
+    const store = new TowerStore(loaded.dir);
+    await store.updateState((state) => {
+      state.roster["ses_worker"] = { role: "worker", mission: "m1", status: "active" };
+    });
+    const sent = await loaded.tools.get("TowerSend")!.execute(
+      { subject: "Need input", body: "please check" },
+      { sessionID: "ses_worker" },
+    );
+    expect(sent.content).toContain("Sent inbox message");
+    expect((await store.listInbox())[0]).toMatchObject({
+      from: "ses_worker",
+      fromRole: "worker",
+      missionID: "m1",
+      subject: "Need input",
+      body: "please check",
+      read: false,
+    });
+    expect(loaded.syntheticTexts.at(-1)).toContain(
+      "Inbox message from worker ses_worker: Need input\nplease check",
+    );
+
+    const finding = await loaded.tools.get("TowerFinding")!.execute(
+      { type: "bug", title: "Broken", details: "details here" },
+      { sessionID: "ses_worker" },
+    );
+    expect(finding.content).toContain("Recorded bug finding");
+    expect((await store.listFindings())[0]).toMatchObject({
+      from: "ses_worker",
+      fromRole: "worker",
+      missionID: "m1",
+      type: "bug",
+      title: "Broken",
+      details: "details here",
+    });
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("server plugin warns on untested OpenCode version and surfaces it in /tower status", async () => {
+  const warns: string[] = [];
+  const originalWarn = console.warn;
+  const originalLog = console.log;
+  console.warn = (...args: unknown[]) => {
+    warns.push(args.map((arg) => String(arg)).join(" "));
+  };
+  console.log = () => undefined;
+  try {
+    const loaded = await load({}, "2.7.0");
+    try {
+      expect(
+        warns.some(
+          (line) =>
+            line.startsWith("[tower]") &&
+            line.includes("2.7.0") &&
+            line.includes("2.6.x") &&
+            line.includes("2.6.3"),
+        ),
+      ).toBe(true);
+
+      await loaded.commands.get("tower")!.execute({ sessionID: "ses_tower", prompt: { text: "status" } });
+      const output = loaded.syntheticTexts.at(-1) ?? "";
+      expect(output).toContain("warning: OpenCode 2.7.0 is outside the tested 2.6.x range");
+      expect(output).toContain('"runtimeWarning": "OpenCode 2.7.0 is outside the tested 2.6.x range');
+    } finally {
+      await loaded.cleanup();
+    }
+  } finally {
+    console.warn = originalWarn;
+    console.log = originalLog;
+  }
+}, 30000);
+
+test("server plugin does not warn on the tested OpenCode version", async () => {
+  const warns: string[] = [];
+  const originalWarn = console.warn;
+  const originalLog = console.log;
+  console.warn = (...args: unknown[]) => {
+    warns.push(args.map((arg) => String(arg)).join(" "));
+  };
+  console.log = () => undefined;
+  try {
+    const loaded = await load({}, "2.6.3");
+    try {
+      expect(warns.filter((line) => line.startsWith("[tower]"))).toEqual([]);
+    } finally {
+      await loaded.cleanup();
+    }
+  } finally {
+    console.warn = originalWarn;
+    console.log = originalLog;
+  }
+}, 30000);
+
+test("server plugin passes the reviewerModel option and variant to the final reviewer session", async () => {
+  const reviewerModel = { providerID: "provider", id: "reviewer-model", variant: "high" };
+  const loaded = await load({ reviewerModel });
+  try {
+    const started = await loaded.tools.get("TowerFinalize")!.execute(
+      { target: "main" },
+      { sessionID: "ses_tower" },
+    );
+    expect(started.content).toContain("Started final review");
+    expect(loaded.createdSessions).toHaveLength(1);
+    expect(loaded.createdSessions[0]).toMatchObject({
+      agent: "general",
+      model: reviewerModel,
+      location: { directory: loaded.dir },
+    });
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("parseSessionModelOption validates shapes and trims accepted values", () => {
+  const warns: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warns.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    expect(parseSessionModelOption("workerModel", undefined)).toBeUndefined();
+    const invalidValues: unknown[] = [
+      null,
+      ["provider", "id"],
+      {},
+      { providerID: "provider", id: "" },
+      { providerID: "provider", id: "   " },
+      { providerID: "  ", id: "id" },
+      { providerID: "provider", id: "id", variant: 3 },
+    ];
+    for (const value of invalidValues) {
+      const before = warns.length;
+      expect(parseSessionModelOption("workerModel", value)).toBeUndefined();
+      expect(warns).toHaveLength(before + 1);
+      expect(warns.at(-1)).toContain("workerModel");
+    }
+    expect(warns).toHaveLength(invalidValues.length);
+    expect(parseSessionModelOption("workerModel", { providerID: " provider ", id: " model " })).toEqual({
+      providerID: "provider",
+      id: "model",
+    });
+    expect(
+      parseSessionModelOption("workerModel", { providerID: " provider ", id: " model ", variant: " high " }),
+    ).toEqual({ providerID: "provider", id: "model", variant: "high" });
+    expect(
+      parseSessionModelOption("workerModel", { providerID: " provider ", id: " model ", variant: "   " }),
+    ).toEqual({ providerID: "provider", id: "model" });
+    expect(warns).toHaveLength(invalidValues.length);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test("server plugin passes the workerModel option to the spawned worker session", async () => {
+  const workerModel = { providerID: "provider", id: "worker-model", variant: "high" };
+  const loaded = await load({ workerModel });
+  try {
+    const planned = await loaded.tools.get("TowerPlan")!.execute(
+      { missions: [{ id: "m1", title: "Worker model", scope: ["src/m1.ts"], tasks: ["implement"] }] },
+      { sessionID: "ses_tower" },
+    );
+    expect(planned.content).toContain("Planned 1 mission");
+    const spawned = await loaded.tools.get("TowerSpawn")!.execute(
+      { missionID: "m1" },
+      { sessionID: "ses_tower" },
+    );
+    expect(spawned.content).toContain("Spawned m1");
+    expect(loaded.createdSessions).toHaveLength(1);
+    expect(loaded.createdSessions[0]).toMatchObject({
+      agent: "general",
+      model: workerModel,
+      title: "Tower m1: Worker model",
+      location: { directory: join(loaded.dir, ".tower", "worktrees", "worker-model") },
+    });
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("server plugin ignores invalid workerModel and reviewerModel options with a warning", async () => {
+  const warns: string[] = [];
+  const originalWarn = console.warn;
+  const originalLog = console.log;
+  console.warn = (...args: unknown[]) => {
+    warns.push(args.map((arg) => String(arg)).join(" "));
+  };
+  console.log = () => undefined;
+  try {
+    const loaded = await load({
+      workerModel: { providerID: "", id: "worker-model" },
+      reviewerModel: { providerID: "provider", id: "reviewer-model", variant: 3 },
+    });
+    try {
+      expect(warns.some((line) => line.startsWith("[tower]") && line.includes("workerModel"))).toBe(true);
+      expect(warns.some((line) => line.startsWith("[tower]") && line.includes("reviewerModel"))).toBe(true);
+      const started = await loaded.tools.get("TowerFinalize")!.execute(
+        { target: "main" },
+        { sessionID: "ses_tower" },
+      );
+      expect(started.content).toContain("Started final review");
+      expect(loaded.createdSessions).toHaveLength(1);
+      expect(loaded.createdSessions[0]?.model).toBeUndefined();
+    } finally {
+      await loaded.cleanup();
+    }
+  } finally {
+    console.warn = originalWarn;
+    console.log = originalLog;
+  }
+}, 30000);
+
+test("server plugin ignores invalid maxRunning options with a warning", async () => {
+  const warns: string[] = [];
+  const originalWarn = console.warn;
+  const originalLog = console.log;
+  console.warn = (...args: unknown[]) => {
+    warns.push(args.map((arg) => String(arg)).join(" "));
+  };
+  console.log = () => undefined;
+  try {
+    const maxRunningWarnings = () =>
+      warns.filter((line) => line.startsWith("[tower]") && line.includes("maxRunning")).length;
+    for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "2"]) {
+      const before = maxRunningWarnings();
+      const loaded = await load({ maxRunning: invalid });
+      try {
+        expect(maxRunningWarnings()).toBe(before + 1);
+      } finally {
+        await loaded.cleanup();
+      }
+    }
+  } finally {
+    console.warn = originalWarn;
+    console.log = originalLog;
+  }
+}, 30000);
+
+test("server plugin serves worker transcript through TowerMission", async () => {
+  const loaded = await load();
+  try {
+    const store = new TowerStore(loaded.dir);
+    await store.transaction(async (tx) => {
+      await tx.writeMission({ id: "m1", status: "active", owner: "ses_worker" } as never);
+    });
+    loaded.setContextMessages([
+      { type: "user", text: "hello" },
+      { type: "assistant", content: [{ type: "text", text: "done" }] },
+    ]);
+
+    const result = await loaded.tools.get("TowerMission")!.execute(
+      { missionID: "m1", action: "transcript" },
+      { sessionID: "ses_tower" },
+    );
+
+    expect(result.content).toContain("Transcript for m1 (ses_worker): 2 line(s).");
+    expect(result.content).toContain("user: hello");
+    expect(result.content).toContain("assistant: done");
   } finally {
     await loaded.cleanup();
   }

@@ -2,6 +2,7 @@ import type { GitPort } from "./git";
 import type { FinalReviewRecord, MissionFile, RosterEntry, TowerState } from "./store";
 import { TowerStore } from "./store";
 import { missionFrontier, missionGraphState, nextFrontierWave, towerGraphCounts, type GraphMission } from "./graph";
+import { isRosterDeathWarning } from "./mission";
 
 export type { GitPort } from "./git";
 
@@ -45,8 +46,11 @@ export interface TowerStatus {
   nextWave?: number | null;
   counts?: { ready: number; active: number; blocked: number; merged: number };
   finalReview?: FinalReviewRecord | null;
+  inboxUnread?: number;
   roster: Record<string, RosterEntry>;
   recoveredAt?: string;
+  runtimeWarning?: string;
+  deathWarnings?: string[];
   commsDir: string;
 }
 
@@ -62,6 +66,7 @@ export interface TowerModeOptions {
   git: GitPort;
   isSessionActive(sessionID: string): Promise<boolean>;
   teardown?(): Promise<ModeResult>;
+  versionWarning?: string;
 }
 
 function fail(reason: ModeFailure, message: string): ModeResult {
@@ -204,6 +209,7 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
       const state = await store.readState();
       const missions: MissionFile[] = await store.listMissions();
       const reviews = await Promise.all(missions.map((mission) => store.readReview(mission.id)));
+      const inboxUnread = (await store.listInbox()).filter((message) => !message.read).length;
       const graphMissions: GraphMission[] = missions.map((mission, index) => ({
         id: mission.id,
         status: mission.status,
@@ -213,6 +219,20 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
       }));
       const graphByID = new Map(graphMissions.map((mission) => [mission.id, mission]));
       const ownerSessionID = state?.ownerSessionID ?? null;
+      const missionStatusByID = new Map(missions.map((mission) => [mission.id, mission.status]));
+      const deathWarnings = Object.entries(state?.roster ?? {})
+        .filter(([, entry]) =>
+          isRosterDeathWarning(
+            entry,
+            (missionID) => missionStatusByID.get(missionID),
+            (status) => store.isTerminalMission(status),
+          ),
+        )
+        .slice(0, 10)
+        .map(
+          ([sessionID, entry]) =>
+            `${entry.role} ${sessionID} (mission ${entry.mission ?? "none"}) died at ${entry.diedAt} [${entry.deathStatus ?? "unknown"}]: ${entry.deathReason ?? "(no detail)"}`,
+        );
       return {
         mode: state?.mode ?? "off",
         base: state?.base ?? null,
@@ -240,6 +260,9 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
         }),
         roster: state?.roster ?? {},
         recoveredAt: state?.recoveredAt,
+        ...(inboxUnread > 0 ? { inboxUnread } : {}),
+        ...(deathWarnings.length > 0 ? { deathWarnings } : {}),
+        ...(options.versionWarning ? { runtimeWarning: options.versionWarning } : {}),
         commsDir: store.paths.comms,
       };
     },

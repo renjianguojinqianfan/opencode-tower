@@ -135,5 +135,101 @@ assert.match(await renderText(missing.context, () => missingPanel.render({ name:
 assert.equal((await renderText(missing.context, () => missingFooter.render(), 120, 4)).trim(), "");
 cleanupMissing();
 
+const recoveredMissing = join(root, "recovered missing");
+await mkdir(join(recoveredMissing, ".tower", "comms", "missions"), { recursive: true });
+await mkdir(join(recoveredMissing, ".tower", "comms", "reviews"), { recursive: true });
+await writeJSON(join(recoveredMissing, ".tower", "comms", "missions", "m1.json"), {
+  id: "m1", ticketID: "ticket-m1", title: "Recovered mission", status: "active", deps: [], scope: [],
+});
+const missingSnapshot = contextFor(recoveredMissing);
+const cleanupMissingSnapshot = await plugin.setup(missingSnapshot.context);
+const missingSnapshotPanel = missingSnapshot.slots.find((slot) => slot.append === "session.panel");
+const missingSnapshotText = await renderText(missingSnapshot.context, () => missingSnapshotPanel.render({ name: "tower" }), 120, 24);
+assert.match(missingSnapshotText, /state recovered \(missing\)/);
+assert.match(missingSnapshotText, /Recovered mission/);
+cleanupMissingSnapshot();
+
+const recoveredCorrupt = join(root, "recovered corrupt");
+await mkdir(join(recoveredCorrupt, ".tower", "comms", "missions"), { recursive: true });
+await mkdir(join(recoveredCorrupt, ".tower", "comms", "reviews"), { recursive: true });
+await writeFile(join(recoveredCorrupt, ".tower", "comms", "state.json"), "{broken", "utf8");
+await writeJSON(join(recoveredCorrupt, ".tower", "comms", "missions", "m2.json"), {
+  id: "m2", ticketID: "ticket-m2", title: "Corrupt state mission", status: "completed", deps: [], scope: [],
+});
+const corruptSnapshot = contextFor(recoveredCorrupt);
+const cleanupCorruptSnapshot = await plugin.setup(corruptSnapshot.context);
+const corruptSnapshotPanel = corruptSnapshot.slots.find((slot) => slot.append === "session.panel");
+const corruptSnapshotText = await renderText(corruptSnapshot.context, () => corruptSnapshotPanel.render({ name: "tower" }), 120, 24);
+assert.match(corruptSnapshotText, /state recovered \(corrupt\)/);
+assert.match(corruptSnapshotText, /Corrupt state mission/);
+cleanupCorruptSnapshot();
+
+const badShapes = join(root, "bad shapes");
+await mkdir(join(badShapes, ".tower", "comms", "missions"), { recursive: true });
+await mkdir(join(badShapes, ".tower", "comms", "reviews"), { recursive: true });
+await writeJSON(join(badShapes, ".tower", "comms", "state.json"), {
+  version: 1,
+  mode: "on",
+  base: "main",
+  ownerSessionID: "ses_tower",
+  missions: ["good", "plain"],
+  reviews: {},
+  roster: { ses_tower: { role: "tower", mission: null, status: "active" } },
+});
+await writeJSON(join(badShapes, ".tower", "comms", "missions", "bad-deps.json"), {
+  id: "bad-deps", title: "Bad nested mission", status: "active", deps: "not-an-array", scope: {}, blockers: 7,
+});
+await writeJSON(join(badShapes, ".tower", "comms", "missions", "bad-blockers.json"), {
+  id: "bad-blockers", title: "Bad blockers mission", status: "active", blockers: "nope",
+});
+await writeJSON(join(badShapes, ".tower", "comms", "missions", "good.json"), {
+  id: "good", ticketID: "ticket-good", title: "Good mission", status: "active", deps: [], scope: [], blockers: [],
+});
+await writeJSON(join(badShapes, ".tower", "comms", "missions", "plain.json"), {
+  id: "plain", status: "planned",
+});
+await writeJSON(join(badShapes, ".tower", "comms", "reviews", "bad-status.json"), {
+  missionID: "good", status: 7,
+});
+await writeJSON(join(badShapes, ".tower", "comms", "reviews", "bad-id.json"), {
+  missionID: 5, status: "clean",
+});
+await writeJSON(join(badShapes, ".tower", "comms", "reviews", "plain.json"), {
+  status: "clean",
+});
+const badShapesCtx = contextFor(badShapes);
+const cleanupBadShapes = await plugin.setup(badShapesCtx.context);
+const badShapesPanel = badShapesCtx.slots.find((slot) => slot.append === "session.panel");
+const badShapesText = await renderText(badShapesCtx.context, () => badShapesPanel.render({ name: "tower" }), 120, 32);
+assert.match(badShapesText, /Good mission/);
+assert.match(badShapesText, /plain\s+planned/);
+assert.doesNotMatch(badShapesText, /Bad nested mission/);
+assert.doesNotMatch(badShapesText, /Bad blockers mission/);
+assert.match(badShapesText, /reviews \?:clean/);
+cleanupBadShapes();
+
+const badRoster = join(root, "bad roster");
+await mkdir(join(badRoster, ".tower", "comms", "missions"), { recursive: true });
+await mkdir(join(badRoster, ".tower", "comms", "reviews"), { recursive: true });
+await writeJSON(join(badRoster, ".tower", "comms", "state.json"), {
+  version: 1,
+  mode: "on",
+  base: "main",
+  ownerSessionID: "ses_tower",
+  missions: [],
+  reviews: {},
+  roster: { broken: "not-an-object" },
+});
+await writeJSON(join(badRoster, ".tower", "comms", "missions", "good.json"), {
+  id: "good", title: "Good roster mission", status: "active",
+});
+const badRosterCtx = contextFor(badRoster);
+const cleanupBadRoster = await plugin.setup(badRosterCtx.context);
+const badRosterPanel = badRosterCtx.slots.find((slot) => slot.append === "session.panel");
+const badRosterText = await renderText(badRosterCtx.context, () => badRosterPanel.render({ name: "tower" }), 120, 24);
+assert.match(badRosterText, /state recovered \(corrupt\)/);
+assert.match(badRosterText, /Good roster mission/);
+cleanupBadRoster();
+
 await rm(root, { recursive: true, force: true });
-console.log("Ticket-graph TUI smoke passed: frontier/reason/wave/review/footer/canonical/missing-state");
+console.log("Ticket-graph TUI smoke passed: frontier/reason/wave/review/footer/canonical/missing-state/recovered-state/bad-shapes");

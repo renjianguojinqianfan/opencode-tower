@@ -2,20 +2,25 @@
 
 Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 session 把目标拆成多个 mission，worker 在独立 git worktree 中执行，独立 reviewer 审查后，Tower 通过门禁把分支合并回本地 base。
 
-本仓库是 Tower 的独立插件实现。当前只做 **build mission**，不包含 artifact / survey。
+本仓库是 Tower 的独立插件实现。当前支持 **build mission**、只读 **survey mission** 与 **artifact mission**（交付物 + 整 tip 验收）。
 
 ## 现在能做什么
 
 - `/tower on` 把当前 session 设为该 workspace 的 Tower 主控。
-- `TowerPlan` 把目标拆成 build mission：`id`/`title`/`scope` 必填，`deps`/`tasks`/`context` 可选；scope 支持文件、目录和 glob，重叠 scope 自动加 merge dep。
-- 可选的 ticket-graph 模式直接接收中性 `WorkItem` 图（`id/title/deps/acceptance/scope/context`），先全量预览，再原子落成 mission；默认关闭。
+- `TowerPlan` 把目标拆成 mission：`id`/`title`/`scope` 必填，`kind` 可选 `"build"`（默认）、`"survey"`（只读调研）或 `"artifact"`（交付物 + 整 tip 验收），`deps`/`tasks`/`context` 可选；scope 支持文件、目录和 glob，重叠 scope 自动加 merge dep。
+- 可选的 ticket-graph 模式直接接收中性 `WorkItem` 图（`id/title/kind?/deps/acceptance/scope/context`），先全量预览，再原子落成 mission；默认关闭。
 - `TowerSpawnFrontier` 只启动依赖已满足且没有 active scope 冲突的任务；`TowerStatus` 与 TUI 显示 frontier、blocked reason 和 wave。
-- `TowerSpawn` 为每个 mission 创建 worktree + branch，并在其中启动 worker session；ticket-graph 模式下，scope 与 active mission 重叠时拒绝为 `scope-busy`。
-- worker 完成后调用 `TowerComplete`；Tower 再启动一个只读 reviewer session，审查指定 tip。
-- `TowerMerge` 按顺序检查：mission 状态、tasks/blockers、worker 是否仍在跑、依赖、branch 归属、base 是否落后、review（必须 clean 且 merge 已批准、tip 匹配）、scope，以及主 checkout 中会被覆盖的未提交改动；最后执行 `git merge --no-ff`。
-- `TowerRebase` 处理 stale base；冲突时 abort，把 mission 标为 `blocked`，交还 worker 解决。
+- `TowerSpawn` 为每个 mission 创建 worktree + branch，并在其中启动 worker session；ticket-graph 模式下，scope 与 active mission 重叠时拒绝为 `scope-busy`；并发 active mission 达到 `maxRunning` 上限（默认 4）时拒绝为 `max-running`。
+- `TowerSpawn` 在创建 worktree 前检查主 checkout 的未提交改动：有 unmerged 路径返回 `base-unmerged`；有 dirty 条目但主 checkout 不在记录的 base 上（含 detached HEAD）返回 `base-mismatch`；否则把 dirty 改动（忽略路径段含 `.tower` 的条目和 gitignored 文件）用临时 index 快照成 `spawnBase` commit（不改主 checkout/index/HEAD），mission 分支以该 snapshot commit 为起点并持久化 `spawnBase`，worker brief 会说明它是基础提交、不可 revert/amend/认领。build mission 必须在该 snapshot 之上再提交（只有 snapshot commit 不算完成）；survey 零改动、artifact complete 的 keyArtifacts diff 校验、merge 的 out-of-scope 都相对 `spawnBase`，`base-dirty` 碰撞仍按 `baseTip..missionTip` 实际会触碰的文件（含 snapshot 带入的改动）判断；rebase 后若 `spawnBase` 不再是祖先则自动回退到 base diff。
+- worker 完成后调用 `TowerComplete`；build mission 要求有提交（仅 snapshot commit 不算），survey mission 只读、要求相对 diffBase（base 或 spawnBase snapshot）零改动（跳过 `no-commits`，有改动返回 `read-only-survey`）。artifact mission 必须传非空 `keyArtifacts: string[]`（仓库内相对路径，拒绝绝对路径/盘符/`..`，自动规范化去重；每项必须在 scope 内、出现在 `diffBase..branchTip` 的已提交 diff 中，且在该 branch tip 上是 blob；worktree HEAD 必须等于 branch tip；缺失返回 `missing-artifacts`，任一校验失败返回 `invalid-artifacts`，HEAD 不一致返回 `tip-moved`），`TowerComplete` 记录 `keyArtifacts`、`completionTip`（branch tip）和含 Key artifacts 列表 / `Completion tip` / 整 tip 验收说明的 `completionReport`。build mission 再由 Tower 启动一个只读 reviewer session，审查指定 tip。
+- `TowerMerge` 对 build mission 按顺序检查：mission 状态、tasks/blockers、worker 是否仍在跑、依赖、branch 归属、base 是否落后、review（必须 clean 且 merge 已批准、tip 匹配）、scope（相对 `spawnBase`/base 的 mission 自身 diff），以及主 checkout 中会被覆盖的未提交改动（按 `baseTip..missionTip` 实际触碰文件判断，包含 snapshot 带入的改动）；合并前拒绝进行中的 merge（`repo-busy`），按评估时固定的 completion tip 执行 `git merge --no-ff`：非冲突失败返回 `merge-failed` 且不标 blocked/handoff，冲突 abort 后校验 HEAD/merge 状态/dirty 文件（校验失败返回 `recovery-required`），合并后校验失败或分支前进返回 `recovery-required`/`tip-moved` 而不误标 `merged`。artifact mission 在 stale-base 之后不查 review / waiver 链（独立 reviewer 只是 advisory），改为检查 tip 绑定的验收：无 `acceptance` 返回 `no-acceptance`，`missionTip !== completionTip` 返回 `tip-moved`，`acceptance.acceptanceTip !== completionTip` 返回 `completion-tip-mismatch`；通过后同样走 scope / base-dirty / `git merge --no-ff` 门禁。survey mission 不需要 review，不调用 `git merge`、不检查 stale-base/out-of-scope/base-dirty，校验零改动后直接标 `merged`（日志 `noop: true`，`mergedTip` 记当时的 base tip）。
+- `TowerRebase` 处理 build / artifact mission 的 stale base；冲突时 abort，把 mission 标为 `blocked`，交还 worker 解决；survey mission 拒绝（`not-rebasable`）。build 无冲突 rebase 记录 `rebaseWaivers` 链（旧 tip → 新 tip）、更新 `completionTip` 并保留旧 clean review；`TowerMerge` 沿 waiver 链豁免重审（日志 `review_waived:"yes"`），但 worker 在 rebase 后新提交、手工改 branch tip 或冲突解决后仍需重审（`tip-moved`）。artifact 无冲突 rebase 更新 `completionTip` 并清除旧 `acceptance`（不记录 build waiver 语义，需对新 tip 重新 accept）。
 - `/tower teardown`（对应 `TowerTeardown`）删除可移除的 worktree；branch 和 `.tower/comms` 保留。
-- `TowerMission action:"resume"` 可在 worker 卡住或 server 重启后恢复原 session，不重复派发。
+- `TowerMission action:"resume"` 可在 worker 卡住或 server 重启后恢复原 session，不重复派发；`action:"transcript"` 返回 worker 会话的截断 transcript（最多 40 行、每行 500 字符、总长 12000 字符）；`action:"inbox"` 列出 controller inbox 与 unread 数（返回最近最多 50 条消息，`total`/`unread` 仍为全量计数），`action:"inbox-ack"`（带 `messageID`）标记已读；`action:"accept"`（带 `acceptanceTip` 与可选 `summary`）为 artifact mission 记录绑定到 `completionTip` 的整 tip 验收（校验 branch tip 未移动且 `acceptanceTip === completionTip`）。
+- `TowerReview` / `TowerFinalReview` 的 findings 支持旧字符串或结构化对象 `{ type: "bug"|"improve"|"vuln"|"idea", title, severity?, summary?, location?, details?, suggestedFix? }`；非法 finding 返回 `invalid-findings`，各文本字段上限 4000 字符（超长 `invalid-findings`）。结构化 finding 在 reviewer brief、worker hold steer 和报告中原样保留/格式化展示；每轮完成的 review 归档到 `.tower/comms/reviews/history/<missionID>-r<round>.json`，下一轮 reviewer brief 带最近最多 5 轮历史；非法 findings 元素或 round 与文件名不一致的历史文件会备份并跳过，归档失败只记 `review-archive-failed` 日志、不让已提交 review 失败。
+- active roster 中的 tower/worker/reviewer（含 final reviewer）可通过共享工具 `TowerSend` 发 inbox 消息（`.tower/comms/inbox/*.json`，subject 上限 200 字符、body 上限 4000 字符，超长返回 `invalid-input`；写 `inbox-sent` 日志并 best-effort 通知 owner，通知正文截断到 500 字符并加 `…`），通过 `TowerFinding` 记录结构化 finding（`.tower/comms/findings/*.json`，写 `finding-recorded` 日志，不写 inbox、不通知，文本字段上限 4000 字符）；`/tower status` 在存在未读消息时输出 `inbox: N unread` 与 `inboxUnread`。
+- 会话 `failed` / `interrupted` 会在 roster 上记录 `diedAt` / `deathStatus` / `deathReason`（原因截断到 500 字符），包括 blocked/paused mission 的 worker；Tower 主动发起的 interrupt（pause/abandon/retry-review/resume）会先写 `expectedInterrupt` 标记，对应的 interrupted 事件只清标记、不记死亡。`/tower status` 对 roster 中带 `diedAt` 且 mission 仍非终态（merged/abandoned 之外，mission 缺失也计入）的 worker/reviewer 输出 `death warning:` 行。重新 spawn/resume/steer 会清除死亡标记，spawn 重派发 blocked/paused mission 时也会清理旧 owner 的死亡与 lifecycle 残留。
+- canonical location 上的插件实例默认每 60s 运行一次只读 reconcile 巡检：当 owner 空闲且发现 worker 未 complete 就结束、reviewer 未 review 就结束或 roster 中带 `diedAt` 且 mission 仍非终态的条目时，两 tick 确认后自动唤醒 owner（`TowerMission resume/retry-review/steer` 恢复，不代 ack）。连续 8 次无进展自动暂停 5 分钟；provider overload/quota 失败按指数退避（60s→15min / 15min→2h，支持 retry-after）；backoff/暂停跳过不会吞掉仍存在的 gap，到期后仍会唤醒一次。
 
 所有操作都在本地完成：不 push 远程，不依赖托管服务。
 
@@ -34,14 +39,14 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 - 多个任务必须改同一批文件；scope 重叠会自动加 merge dep，最终接近串行。
 - 需要频繁人工审批、密钥、生产操作或安全敏感变更。
 - 需要 worker 反复提问；worker/reviewer 被禁止使用 `question`。
-- 生成 artifact 或只读调研；这两类当前未实现。
+- 需要无人值守自动验收；artifact mission 的验收由 controller 显式调用 `TowerMission action:"accept"` 记录，不是模型自动判断。
 
 ## 环境要求与兼容性
 
-- 当前验证基线：OpenCode 2.4.x；E2E 实测 host 2.4.3，`@opencode/plugin` 类型按 2.4.1。
-- `package.json` 的 `@opencode/plugin` 依赖是 `^2.4.1`：最低支持 2.4.1，允许后续 2.x。低于 2.4.1 的旧版不在支持范围；3.x 是 breaking major，升级后需重跑 typecheck / tests / E2E 再声明兼容。
-- `bun.lock` 只固定本仓库 `bun install` 的精确解析（当前 2.4.1），用于本地/CI 复现；它不是使用方的版本限制，也不代表插件只能跑 2.4.1。
-- 这里的“兼容”指 2.x 内向前兼容，不是回退支持所有旧版，也不是跨 3.x 兼容。
+- 当前验证基线：OpenCode 2.6.x；`@opencode/plugin` 类型与 `@opencode/theme` 按 2.6.6，本机 `opencode --version` 为 2.6.3。
+- `package.json` 的 `@opencode/plugin` 依赖是 `^2.6.6`：最低支持 2.6.6，允许后续 2.x。低于 2.6.6 的旧版不在支持范围；3.x 是 breaking major，升级后需重跑 typecheck / tests / E2E 再声明兼容。
+- `bun.lock` 只固定本仓库 `bun install` 的精确解析（当前 2.6.6），用于本地/CI 复现；它不是使用方的版本限制，也不代表插件只能跑 2.6.6。
+- 这里的“兼容”指 2.x 内向前兼容，不是回退支持所有旧版，也不是跨 3.x 兼容。运行时 OpenCode 版本超出 2.6.x 只告警，不阻止启动。
 - 需要 Git 在 `PATH` 上。
 - 目标目录必须是 git 仓库，且当前 checkout 在本地 base branch 上。`/tower <base>` 要求 base 已是本地 branch；当前不会自动 `git init` 或创建缺失 branch。
 - Windows 路径含空格、反斜杠、CRLF 已覆盖。
@@ -97,7 +102,7 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 review clean 才 merge；遇到 stale-base 先 rebase。
 ```
 
-主控会调用 `TowerPlan` 和 `TowerSpawn`。worker 只负责在 scope 内实现、测试、提交并调用 `TowerComplete`；reviewer 只读，通过 `TowerReview` 返回 `clean`、`hold` 或 `fix-then-merge`；只有 clean、`merge` 已批准且 tip 匹配时才允许合并。
+主控会调用 `TowerPlan` 和 `TowerSpawn`。worker 只负责在 scope 内实现、测试、提交并调用 `TowerComplete`；build mission 的 reviewer 只读，通过 `TowerReview` 返回 `clean`、`hold` 或 `fix-then-merge`；只有 clean、`merge` 已批准且 tip 匹配时才允许合并。survey mission 的 worker 只读调研并在零改动分支上调用 `TowerComplete`，`TowerMerge` 直接 noop 标记 merged，不需要 review。artifact mission 的 worker 提交交付物并在 `TowerComplete` 带 `keyArtifacts`，主控通过 `TowerMission action:"accept"` 将 `acceptanceTip` 绑定到 `completionTip` 验收整个 tip；`TowerMerge` 不要求 review（独立 review 仅 advisory），但无验收、tip 移动或验收 tip 不匹配都会被拒绝。
 
 ### 可选 ticket-graph 模式
 
@@ -131,11 +136,29 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
 
 先用 `TowerPlanItems { items }` 做全量校验和纯预览（不写状态，也不枚举 mission 或检查 git branch），再用 `{ items, apply: true }` 原子落成 mission，随后调用 `TowerSpawnFrontier`。缺 scope、未知依赖、重复 ID 或环都会整体拒绝；Tower 不推断 scope。可选本地 JSON/markdown importer 支持目录加 `pattern` 导入、跨文件 deps 和逐项来源映射；`to-tickets` 的 `#`/`##`、`**Blocked by:**`、`**Status:**` 与 `- [ ]` 格式可直接读取，但票文件没有 scope，必须在 `TowerPlanItems` 输入中显式传 `scopeMap`。它不依赖 skill 或 tracker 配置，配置与格式见 [docs/work-item-importer.md](docs/work-item-importer.md)。
 
-兼容性上，原有 build 模式的 deps 默认只 gate `TowerMerge`；`spawnRequiresDeps: true` 才让 deps gate `TowerSpawn`，ticket-graph 模式默认打开它，并让 deps gate `TowerSpawnFrontier`，因此下游必须等上游 merged 或 abandoned 才能启动。`autoSpawn` 默认 false；merge 后是否自动开启新 frontier 由该选项控制。`workItemPattern` 可作为目录导入的默认 pattern；`reviewerTimeoutMs` 控制 review retry 超时，默认 `300000`ms。
+兼容性上，原有 build 模式的 deps 默认只 gate `TowerMerge`；`spawnRequiresDeps: true` 才让 deps gate `TowerSpawn`，ticket-graph 模式默认打开它，并让 deps gate `TowerSpawnFrontier`，因此下游必须等上游 merged 或 abandoned 才能启动。`autoSpawn` 默认 false；merge 后是否自动开启新 frontier 由该选项控制。`workItemPattern` 可作为目录导入的默认 pattern；`reviewerTimeoutMs` 控制 review retry 超时，默认 `300000`ms。`reconcile` 默认 true（设为 false 关闭自动唤醒巡检）；`reconcileIntervalMs` 默认 `60000`，最小按 `1000`ms 保护。`maxRunning` 限制同时处于 `active` 的 mission 数量（默认 `4`，必须是正整数；非法值忽略并打印 `[tower]` warning）：`TowerSpawn` 超限返回 `max-running`，`TowerSpawnFrontier` 和 `autoSpawn` 把剩余 ready mission 记入 `skipped`（reason `max-running`）；spawn 决策按 service 串行化并在写 active 的事务内复核上限，失败时清理已创建的 worktree/session；`paused`/`blocked`/`completed`/`merged`/`abandoned` 不占名额。
 
-所有 mission 进入 `merged` / `abandoned` 终态后，调用 `TowerFinalize { target: "目标分支" }`。这里的 base 是集成分支；Tower 会要求集成 checkout 干净、在记录的 base 上且 HEAD 与 base tip 一致，target 分支存在且其 tip 是 base tip 的祖先。fresh 只读 reviewer 通过专用 `TowerFinalReview` 工具提交 `clean` / `hold`，`TowerStatus` 持久化并显示 `finalReview`、findings 与关票状态。
+插件 options 还支持按角色指定模型（`variant` 可选）：
 
-`clean` 会关闭已 merge 的本地 ticket，abandoned 票保留为 `retained`，并返回含 merged/abandoned、各 ticket 结果和最终审查结果的报告。默认在 mission 文件写 `ticketStatus:"closed"`；若票来自项目内 markdown 文件，还会按 id 原子写回 `#`/`##` 票 section 的 `Status:` 或 `**Status:**`，保留原标题级别、字段格式和 CRLF/LF。JSON 来源在 V1 只关闭 mission 元数据。需要接本地 ticket 系统时，向 `createMissionService` 注入 `TicketCloseAdapter`，并遵守确定性 `idempotencyKey`。重复 finalize 不重复 reviewer，并容忍上一次关票写入的 ticket 文件改动；`hold` 不关票；adapter 中途失败时保留 clean verdict，重试只补关未关闭的 ticket。完整语义见 [docs/ticket-graph.md](docs/ticket-graph.md)。
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "opencode-tower",
+      "options": {
+        "workerModel": { "providerID": "opencode-go", "id": "deepseek-v4.1-flash", "variant": "high" },
+        "reviewerModel": { "providerID": "opencode-go", "id": "deepseek-v4.1-flash" }
+      }
+    }
+  ]
+}
+```
+
+`workerModel` 用于 worker spawn；`reviewerModel` 同时用于普通 reviewer 与 final reviewer。配置后分别优先于 owner 传入的模型；省略 `workerModel` 时 worker 继承 Tower 当前模型，省略 `reviewerModel` 时 reviewer 继承 Tower 当前模型。对象形状非法、`providerID`/`id` 为空字符串或 `variant` 非字符串时该选项会被忽略并打印 `[tower]` warning；`providerID`/`id`/`variant` 都会 trim，纯空白 `variant` 视为未提供；`agent` 仍固定为 `general`。
+
+最终集成审查在所有模式下可用，不依赖 `ticketGraph` 开关：所有 mission 进入 `merged` / `abandoned` 终态后，调用 `TowerFinalize { target: "目标分支" }`。这里的 base 是集成分支；Tower 会要求集成 checkout 干净、在记录的 base 上且 HEAD 与 base tip 一致，target 分支存在且其 tip 是 base tip 的祖先。fresh 只读 reviewer 通过专用 `TowerFinalReview` 工具提交 `clean` / `hold`，`TowerStatus` 持久化并显示 `finalReview`、findings 与关票状态。
+
+`clean` 只会关闭来自 ticket 的已 merge mission（带 `ticketID`/`source`/`ticketSource` 的 mission，例如 ticket-graph/WorkItem 或 importer 来源）；普通 build mission 不会被伪造为 `closed` 或假 `ticketID`，在报告 `tickets` 中以 `{ missionID, status: "retained" }` 列出。Abandoned 票保留为 `retained`，并返回含 merged/abandoned、findings、各 ticket 结果和最终审查结果的报告。默认在 ticket-backed mission 文件写 `ticketStatus:"closed"`；若票来自项目内 markdown 文件，还会按 id 原子写回 `#`/`##` 票 section 的 `Status:` 或 `**Status:**`，保留原标题级别、字段格式和 CRLF/LF。JSON 来源在 V1 只关闭 mission 元数据。需要接本地 ticket 系统时，向 `createMissionService` 注入 `TicketCloseAdapter`，并遵守确定性 `idempotencyKey`。重复 finalize 不重复 reviewer，并容忍上一次关票写入的 ticket 文件改动；`hold` 不关票；adapter 中途失败时保留 clean verdict，重试只补关未关闭的 ticket。完整语义见 [docs/ticket-graph.md](docs/ticket-graph.md)。
 
 worker 卡住时：
 
@@ -143,7 +166,7 @@ worker 卡住时：
 TowerMission { missionID: "t1", action: "resume" }
 ```
 
-`resume` 接受 `active` / `blocked` / `paused` mission，worker 仍在运行时会被拒绝。
+`resume` 接受 `active` / `blocked` / `paused` mission，worker 仍在运行时会被拒绝。worker 会话失败或中断后，可以用 `TowerMission { missionID: "t1", action: "transcript" }` 查看截断后的 transcript，再决定 `resume` 或 `steer`；`/tower status` 的 `death warning:` 行会提示带死亡记录且 mission 仍非终态的 worker/reviewer（含 blocked/paused mission 的 worker）。
 
 ## TUI 面板
 
@@ -151,6 +174,7 @@ TUI part 提供状态面板：
 
 - 打开方式：`Ctrl+P` 打开命令面板，搜索 **Toggle Tower status**。面板命令也在 keymap 里绑定了 `Ctrl+Shift+T`，但 Windows Terminal 默认用这个快捷键新建标签，按键可能到不了 OpenCode；优先用 `Ctrl+P`。
 - 面板显示 mode、base、owner、roster 统计、mission 状态、frontier、ticket deps、ready/blocked reason、wave、review 轮次和 blockers。
+- `state.json` 缺失或损坏但 `missions/` 有文件时，面板显示 `state recovered (missing|corrupt)` 的只读恢复快照（mode off、base 未知）；形状不合法的 mission/review 条目会被跳过，不会让面板崩溃。
 - prompt footer 显示 `merged / ready / active / blocked / next wave` 摘要。
 - 面板只读，不会停止或接管 agent；数据从项目 canonical 目录的 `.tower/comms` 读取，每 1.5 秒刷新。
 
@@ -162,17 +186,22 @@ Tower 的协议状态在项目根目录的 `.tower/comms/`：
 
 - `state.json`：mode、base、owner、roster。
 - `missions/*.json`：mission 状态机。
-- `reviews/*.json`：review 状态和 findings。
+- `reviews/*.json`：当前 review 状态和 findings（字符串或结构化对象）。
+- `reviews/history/<missionID>-r<round>.json`：每轮已完成 review 的历史归档。
+- `inbox/*.json`：`TowerSend` 写入的 inbox 消息（含 `read` 标记）。
+- `findings/*.json`：`TowerFinding` 写入的结构化 finding 记录。
 
 把 `.tower/` 加入 `.gitignore`。不要手改这些文件：写入有锁和原子 rename，merge 门禁把 mission、review tip、branch tip 绑定在一起。
 
 额外边界：
 
 - 一个 workspace 只能有一个 Tower owner；只能由用户通过 `/tower on` 开启，agent 不能自行进入。
-- worker/reviewer session 通过 session 级 `deny` 限制 controller 工具；工具内部还会再次校验 owner。
+- worker/reviewer session 通过 session 级 `deny` 限制 controller 工具；工具内部还会再次校验 owner。`TowerSend` / `TowerFinding` 是共享工具，active roster 的 tower/worker/reviewer（含 final reviewer）都可用，service 层再次校验 roster。
+- mission reviewer 只能使用 `TowerReview`（deny `TowerFinalReview`）；final reviewer 只能使用 `TowerFinalReview`（deny `TowerReview`）；两者都 deny `edit`（edit 工具不可用）和 controller/worker 工具，但保留 `TowerSend` / `TowerFinding`；shell 仍可执行命令（guards 拦截 merge/rebase，并在 Tower 开启时 best-effort 拦截删除 `.tower`、按 `cd`/`git -C`/`--work-tree` 解析后的主 checkout `git reset --hard` 与 `git clean -f -x`），worktree 不是安全边界。
 - worktree 只隔离写入，不是安全沙箱。
+- `spawnBase` 快照会把主 checkout 的所有未提交改动（修改和未跟踪文件，排除 `.tower` 与 gitignored 文件）提交进 mission 分支历史，可能包含密钥、大文件或临时产物；快照 commit 会随分支一起合并回 base。它不会改动主 checkout 的 index、工作区或 HEAD；unmerged 路径、dirty 且 detached HEAD、dirty 且不在 base 上都会被拒绝（`base-unmerged` / `base-mismatch`）。rebase 后若 `spawnBase` 不再是祖先，后续 diff 回退到 base，snapshot 文件会重新出现在 base→tip 的 diff 中。
 - `TowerMerge` 要求主 checkout 在记录的 base 上，并拒绝覆盖未提交的 base 文件。
-- reviewer 不能编辑；worker 不能 merge/rebase，除非正在处理 Tower 交还的冲突。
+- reviewer 的 `edit` 工具被禁用；worker 不能 merge/rebase，除非正在处理 Tower 交还的冲突。
 - 只做本地合并，不 push 远程，不提供远端 PR 流程。
 
 ## 开发与验证（源码仓库）
@@ -185,7 +214,7 @@ bun run test:tui-smoke
 bun run test:ticket-graph-smoke
 ```
 
-当前单测/集成测试是 **174 pass / 0 fail / 21 files / 808 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
+当前单测/集成测试是 **385 pass / 0 fail / 27 files / 2246 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-11-30 完整通过，并在 review 修复后重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
 
 ## 发布（维护者）
 
@@ -198,16 +227,22 @@ bun run test:ticket-graph-smoke
 
 npm 侧使用 GitHub Actions Trusted Publishing（OIDC），不需要在仓库保存 `NPM_TOKEN`。工作流文件名是 `publish.yml`；一次性配置在 npm 包的 Settings → Trusted publishing，填入仓库 `renjianguojinqianfan/opencode-tower`。
 
+`.github/workflows/compat.yml` 每天定时（也可手动触发）检查 npm 上 `@opencode/plugin` 与 `@opencode/theme` 的最新版：有新版时在 CI 工作区升级到 latest 并跑 `typecheck`、`bun test` 和两个 smoke；检查失败或依赖基线落后时自动创建/更新带 `compat` label 的 issue，提示升级依赖、本地重跑验证并发版。运行时若 OpenCode 版本超出已测试的 2.6.x，插件启动只打一条 `[tower]` 警告（不阻止启动），`/tower status` 也会显示 `warning:` 行。
+
 ## 已知边界
 
-- 只有 build mission；artifact / survey 未实现。
-- worker/reviewer 继承 Tower 当前模型；没有按角色选模型或 model pool。
-- 没有 inbox / findings 工具；`TowerMission action:"steer"` 通过 `delivery:"steer"` 注入当前 worker/reviewer 的下一步执行。
+- artifact mission：`kind: "artifact"`，`TowerComplete` 必须带非空 `keyArtifacts`（仓库内相对路径，拒绝绝对路径/盘符/`..`，规范化去重；每项需在 scope 内、在 `diffBase..branchTip` diff 中且 tip 上是 blob；缺 `GitPort.isBlob` 的 stub 跳过 blob 检查），且 worktree HEAD 必须等于 branch tip；`TowerMission action:"accept"` 将 `acceptance.acceptanceTip` 绑定到 `completionTip`，验收覆盖整个 tip。branch tip 移动或 `TowerRebase`（清除旧 acceptance）后必须重新 accept；merge 不查 review / waiver 链，独立 review 仅 advisory。
+- `spawnBase` WIP 快照可能包含敏感信息或大文件，且 snapshot commit 会留在 mission 分支历史并随 merge 进入 base；`.tower` 与 gitignored 文件不会进入快照；unmerged、dirty + detached HEAD、dirty + 非 base 会被拒绝；rebase 后 `spawnBase` 不再是祖先时自动回退 base diff（snapshot 文件会重新计入 mission diff）；reviewer brief 仍按 `mission.base..tip` 展示 diff（包含 snapshot commit）。
+- survey mission 只读、要求相对 diffBase（base 或 spawnBase snapshot）零改动且 worktree HEAD 与 branch tip 一致，`TowerMerge` 为 noop（`mergedTip` 记 base tip）且无需 review；有改动会被 `read-only-survey` 拒绝，tip 不一致返回 `tip-moved`。
+- build mission 只有 Tower 发起的无冲突 rebase 才记录 review waiver（可链式 A→B→C 豁免重审）；冲突、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不会豁免，仍需重新 review。
+- worker/reviewer 默认继承 Tower 当前模型；可用插件 options `workerModel`/`reviewerModel` 按角色指定模型（含可选 `variant`），没有 model pool。
+- inbox 是精简本地版：`.tower/comms/inbox/*.json` 只支持 active roster 成员（tower/worker/reviewer/final reviewer）经 `TowerSend` 发给 controller，subject/body 分别限制 200/4000 字符，controller 用 `TowerMission action:"inbox"/"inbox-ack"` 读取与确认（inbox 列表最多返回最近 50 条，total/unread 为全量计数）；没有跨 workspace、广播、消息线程或自动唤醒（仅 best-effort `notifyTower`，通知正文截断到 500 字符）。`TowerFinding` 只把结构化 finding 写到 `.tower/comms/findings/*.json` 并写日志（文本字段上限 4000 字符），不写 inbox、不通知、不自动建 mission。review 历史只保留每轮完成的 review，reviewer brief 最多带最近 5 轮。`TowerMission action:"steer"` 仍通过 `delivery:"steer"` 注入当前 worker/reviewer 的下一步执行。
 - TUI 面板只读；没有 GUI part。
-- 没有全局并发上限。
-- 重启后不自动恢复，需要显式 `resume`。
+- 并发上限按 active mission 数计算，默认 `maxRunning: 4`，可按插件 options 调整；没有 worker model pool 或跨 workspace 限流。
+- 重启后不会自动恢复 worker，需要显式 `resume`；reconcile 巡检只会在 owner 空闲时两 tick 确认 gap 后唤醒 owner，不直接恢复 worker。
+- 自动唤醒失败退避只按消息文本分类 provider overload/quota（含 `retry-after` / `retryAfterMs`）；`session.execution.succeeded` 暂不自动清除 backoff，下一次成功唤醒或状态推进操作会清除。
 - `/tower <base>` 不会自动创建 base branch。
-- legacy `TowerPlan` 的 title 仍要求 ASCII；`WorkItem` / `TowerPlanItems` 支持非 ASCII。
+- legacy `TowerPlan` 的 title 仍要求 ASCII；`WorkItem` / `TowerPlanItems` 支持非 ASCII 标题，分支名为 ASCII-safe slug（含确定性短后缀，上限 40 字符）。
 
 ## License
 

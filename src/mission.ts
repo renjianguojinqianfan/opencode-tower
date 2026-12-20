@@ -1,18 +1,29 @@
+import { randomBytes } from "node:crypto";
+import { formatFinding, validateFinding, validateFindings, type Finding, type ReviewFinding } from "./findings";
 import { isValidBranchName, type GitPort } from "./git";
 import { basename } from "node:path";
+import { classifyWakeFailure, parseRetryAfterMs, wakeBackoffDelayMs } from "./backoff";
 import { TOWER_TOOLS } from "./roles";
 import {
   MISSION_ID_PATTERN,
+  SAFE_ID_PATTERN,
   type FinalReviewRecord,
+  type InboxMessage,
   type MissionFile,
+  type RosterEntry,
   type ReviewBinding,
   type ReviewFile,
+  type StoredFinding,
+  type TowerAutoWakeState,
   type TowerState,
   type TowerTransaction,
   sameReviewBinding,
 } from "./store";
 import { TowerStore } from "./store";
-import { slugify, TicketGraphPlanner, type WorkItem, type WorkItemMissionPlan } from "./work-item";
+import { slugify, TicketGraphPlanner, type MissionKind, type WorkItem, type WorkItemMissionPlan } from "./work-item";
+
+export type { MissionKind } from "./work-item";
+export { MAX_FINDING_TEXT_LENGTH } from "./findings";
 import {
   missionGraphState,
   missionFrontier,
@@ -40,11 +51,22 @@ export interface MissionTask {
   done: boolean;
 }
 
+export interface RebaseWaiver {
+  fromCommit: string;
+  toCommit: string;
+}
+
+export interface ArtifactAcceptance {
+  acceptanceTip: string;
+  acceptedAt: string;
+  summary?: string;
+}
+
 export interface Mission extends MissionFile {
   id: string;
   title: string;
   slug: string;
-  kind: "build";
+  kind: MissionKind;
   base: string;
   scope: string[];
   deps: string[];
@@ -58,12 +80,15 @@ export interface Mission extends MissionFile {
   blockers: string[];
   completionTip: string | null;
   completionReport?: string;
+  keyArtifacts?: string[];
+  spawnBase?: string;
   reviewRound: number;
   createdAt: string;
   updatedAt: string;
   mergedAt?: string;
   mergedTip?: string;
   lastRebaseAt?: string;
+  rebaseWaivers?: RebaseWaiver[];
   teardownAt?: string;
   ticketID?: string;
   ticketStatus?: "open" | "closed";
@@ -73,7 +98,8 @@ export interface Mission extends MissionFile {
   ticketSource?: string;
   /** Producer kind, for example "work-item"; not a file path. */
   source?: string;
-  acceptance?: string[];
+  /** Work-item acceptance criteria (string[]) or an artifact acceptance record. */
+  acceptance?: string[] | ArtifactAcceptance;
 }
 
 export interface TicketCloseInput {
@@ -92,10 +118,10 @@ export interface TicketCloseAdapter {
 export interface FinalReport extends ReviewBinding {
   status: FinalReviewRecord["status"];
   summary?: string;
-  findings: string[];
+  findings: ReviewFinding[];
   merged: string[];
   abandoned: string[];
-  tickets: Array<{ missionID: string; ticketID: string; status: "closed" | "retained" }>;
+  tickets: Array<{ missionID: string; ticketID?: string; status: "closed" | "retained" }>;
 }
 
 export interface FinalizeResult {
@@ -106,6 +132,7 @@ export interface FinalizeResult {
 export interface MissionPlanInput {
   id: string;
   title: string;
+  kind?: MissionKind;
   scope: string[];
   deps?: string[];
   tasks?: Array<string | { id: string; text: string }>;
@@ -115,6 +142,7 @@ export interface MissionPlanInput {
 export interface SessionModel {
   providerID: string;
   id: string;
+  variant?: string;
 }
 
 export interface PermissionRule {
@@ -145,6 +173,7 @@ export interface SessionPort {
   prompt(input: { sessionID: string; text: string; delivery?: "steer" | "queue" }): Promise<void>;
   interrupt?(sessionID: string): Promise<void>;
   inspect?(sessionID: string): Promise<SessionInspection>;
+  transcript?(sessionID: string): Promise<string[]>;
 }
 
 export interface MissionServiceOptions {
@@ -156,11 +185,14 @@ export interface MissionServiceOptions {
   now?: () => Date;
   agent?: string;
   model?: SessionModel;
+  workerModel?: SessionModel;
+  reviewerModel?: SessionModel;
   reviewLimit?: number;
   ticketGraph?: boolean;
   autoSpawn?: boolean;
   spawnRequiresDeps?: boolean;
   reviewerTimeoutMs?: number;
+  maxRunning?: number;
   importWorkItems?: WorkItemImporter;
   workItemSource?: string;
   workItemPattern?: string;
@@ -172,7 +204,8 @@ export type ServiceResult<T = unknown> =
   | { ok: false; reason: string; message: string };
 
 const workerDeny = [...TOWER_TOOLS, "TowerReview", "TowerFinalReview", "subagent", "question"];
-const reviewerDeny = [...TOWER_TOOLS, "TowerComplete", "subagent", "edit", "question"];
+const reviewerDeny = [...TOWER_TOOLS, "TowerComplete", "TowerFinalReview", "subagent", "edit", "question"];
+const finalReviewerDeny = [...TOWER_TOOLS, "TowerComplete", "TowerReview", "subagent", "edit", "question"];
 
 export const WORKER_PERMISSIONS: PermissionRule[] = workerDeny.map((action) => ({
   action,
@@ -186,28 +219,137 @@ export const REVIEWER_PERMISSIONS: PermissionRule[] = reviewerDeny.map((action) 
   effect: "deny",
 }));
 
+export const FINAL_REVIEWER_PERMISSIONS: PermissionRule[] = finalReviewerDeny.map((action) => ({
+  action,
+  resource: "*",
+  effect: "deny",
+}));
+
 function fail(reason: string, message: string): { ok: false; reason: string; message: string } {
   return { ok: false, reason, message };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function clearRosterLifecycle(entry: RosterEntry): void {
+  delete entry.lifecycle;
+  delete entry.lifecycleAt;
+  delete entry.lifecycleDetail;
+  delete entry.diedAt;
+  delete entry.deathStatus;
+  delete entry.deathReason;
+  delete entry.expectedInterrupt;
+}
+
+function normalizeArtifactPaths(paths: string[]): { ok: true; paths: string[] } | { ok: false; message: string } {
+  const normalized: string[] = [];
+  for (const raw of paths) {
+    if (typeof raw !== "string") {
+      return {
+        ok: false,
+        message: `keyArtifacts entries must be non-empty relative file paths inside the repository; received ${String(raw)}.`,
+      };
+    }
+    const trimmed = raw.trim();
+    if (trimmed === "" || /[\0\r\n]/.test(trimmed)) {
+      return {
+        ok: false,
+        message: `keyArtifacts entries must be non-empty relative file paths inside the repository; received "${raw}".`,
+      };
+    }
+    const candidate = normalizeRepoPath(trimmed);
+    if (
+      candidate === "" ||
+      candidate === "." ||
+      candidate.startsWith("/") ||
+      /^[A-Za-z]:/.test(candidate) ||
+      candidate.split("/").some((segment) => segment === ".." || segment === "")
+    ) {
+      return {
+        ok: false,
+        message: `keyArtifacts entries must be non-empty relative file paths inside the repository; received "${raw}".`,
+      };
+    }
+    if (!normalized.includes(candidate)) normalized.push(candidate);
+  }
+  return { ok: true, paths: normalized };
+}
+
+function artifactCompletionReport(
+  report: string,
+  keyArtifacts: string[],
+  changed: string[],
+  completionTip: string,
+): string {
+  const key = new Set(keyArtifacts);
+  const additional = changed.filter((path) => !key.has(path));
+  return [
+    "Key artifacts for acceptance:",
+    ...keyArtifacts.map((path) => `- ${path}`),
+    "",
+    `Completion tip: ${completionTip}`,
+    "Acceptance covers the entire current mission tip presented here, not only these key artifacts.",
+    `Additional committed files included in this tip: ${additional.length}.`,
+    "",
+    report,
+  ].join("\n");
 }
 
 export function isConflictBlocker(blocker: string): boolean {
   return blocker.startsWith("merge-conflict:") || blocker.startsWith("rebase-conflict:");
 }
 
+export type ReviewBindingKind = "exact-tip" | "clean-rebase-waived" | "stale-tip";
+
+export function reviewBindingFor(
+  mission: Pick<Mission, "rebaseWaivers">,
+  reviewTip: string,
+  missionTip: string,
+): ReviewBindingKind {
+  if (reviewTip === missionTip) return "exact-tip";
+  const waivers = mission.rebaseWaivers ?? [];
+  let cursor = reviewTip;
+  const visited = new Set([cursor]);
+  for (;;) {
+    const hop = waivers.find((waiver) => waiver.fromCommit === cursor);
+    if (!hop) return "stale-tip";
+    if (hop.toCommit === missionTip) return "clean-rebase-waived";
+    if (visited.has(hop.toCommit)) return "stale-tip";
+    visited.add(hop.toCommit);
+    cursor = hop.toCommit;
+  }
+}
+
 export function needsWorkerConflictResolution(mission: Mission): boolean {
   return mission.status === "blocked" && mission.blockers.some(isConflictBlocker);
 }
 
+export function isRosterDeathWarning(
+  entry: Pick<RosterEntry, "role" | "mission" | "diedAt">,
+  missionStatusOf: (missionID: string) => string | undefined,
+  isTerminal: (status: string) => boolean,
+): boolean {
+  if (entry.role !== "worker" && entry.role !== "reviewer") return false;
+  if (typeof entry.diedAt !== "string" || entry.diedAt.length === 0) return false;
+  if (typeof entry.mission === "string" && entry.mission.length > 0) {
+    const status = missionStatusOf(entry.mission);
+    if (status !== undefined && isTerminal(status)) return false;
+  }
+  return true;
+}
+
 async function removeOrMissing(
   port: WorktreePort,
+  git: Pick<GitPort, "isRegisteredWorktree">,
   directory: string,
   force: boolean,
-  isRegistered: (directory: string) => Promise<boolean>,
 ): Promise<void> {
   try {
     await port.remove({ directory, force });
   } catch (error) {
-    if (!(await isRegistered(directory))) {
+    if (!(await git.isRegisteredWorktree(directory))) {
       // The strategy may delete the directory and then fail its bookkeeping on Windows.
       return;
     }
@@ -243,22 +385,66 @@ function workItemMission(plan: WorkItemMissionPlan, timestamp: string): Mission 
 }
 
 function briefHeader(mission: Mission): string {
+  const scopeLabel =
+    mission.kind === "survey" ? "Scope (read-only; inspect only)" : "Scope (edit only these paths)";
   return [
     `Mission ${mission.id}: ${mission.title}`,
     `Branch: ${mission.branch}`,
     `Base: ${mission.base}`,
-    `Scope (edit only these paths): ${mission.scope.join(", ")}`,
+    `${scopeLabel}: ${mission.scope.join(", ")}`,
     `Context: ${mission.context || "(none)"}`,
     `Tasks:\n${taskLines(mission) || "- (none)"}`,
   ].join("\n");
 }
 
 export function workerBrief(mission: Mission): string {
+  const buildOnSnapshot = mission.spawnBase
+    ? [
+        `- Your branch starts from snapshot commit ${mission.spawnBase.slice(0, 7)}: the base checkout's uncommitted changes (WIP), captured at spawn so you can build on them. That commit is your foundation — never revert, amend, or claim it as your own work; your own commits go on top of it.`,
+      ]
+    : [];
+  if (mission.kind === "survey") {
+    return [
+      "You are the Tower worker for this read-only survey mission.",
+      briefHeader(mission),
+      "",
+      "Rules:",
+      ...(mission.spawnBase
+        ? [
+            `- Your branch starts from snapshot commit ${mission.spawnBase.slice(0, 7)}: the base checkout's uncommitted changes (WIP), captured at spawn. That commit is your foundation — never revert, amend, or claim it as your own work; leave it untouched and create no commits.`,
+          ]
+        : []),
+      "- This is a read-only survey: investigate and report only.",
+      "- Do not modify, create, or delete any files, and do not create commits; the mission branch must stay identical to its starting point.",
+      "- Work inside the mission worktree and stay inside the listed scope.",
+      "- Do not spawn subagents and do not ask the user questions.",
+      "- Do not merge or rebase; only Tower does that.",
+      "- Use the project's existing read-only toolchain; do not install dependencies.",
+      `- When finished, call TowerComplete with missionID="${mission.id}", a summary of your findings, and tasksDone listing every task id.`,
+    ].join("\n");
+  }
+  if (mission.kind === "artifact") {
+    return [
+      "You are the Tower worker for this artifact mission.",
+      briefHeader(mission),
+      "",
+      "Rules:",
+      ...buildOnSnapshot,
+      "- Work only inside the mission worktree and the listed scope.",
+      "- Do not spawn subagents and do not ask the user questions.",
+      "- Do not merge or rebase; only Tower does that.",
+      "- Use the project's existing toolchain; do not install dependencies unless the mission requires it.",
+      "- Produce and commit the deliverables on your mission branch; the worktree must be clean when you complete.",
+      `- When finished, call TowerComplete with missionID="${mission.id}", a summary, tasksDone listing every task id, and keyArtifacts: an array of repository-relative paths of the key deliverables. Each path must be inside the mission scope, appear in this branch's committed diff, and exist as a file (blob) at the branch tip.`,
+      "- Acceptance covers the entire mission tip (all commits on the branch), not only the listed keyArtifacts; keep every change inside the scope.",
+    ].join("\n");
+  }
   return [
     "You are the Tower worker for this mission.",
     briefHeader(mission),
     "",
     "Rules:",
+    ...buildOnSnapshot,
     "- Work only inside the mission worktree and the listed scope.",
     "- Do not spawn subagents and do not ask the user questions.",
     "- Do not merge or rebase; only Tower does that.",
@@ -273,12 +459,34 @@ function resumeBrief(mission: Mission): string {
   return [
     `Resume mission ${mission.id}.`,
     `Work in ${mission.worktree} and stay inside scope ${mission.scope.join(", ")}.`,
-    `When finished, call TowerComplete with missionID="${mission.id}", a summary, and tasksDone=${JSON.stringify(tasks)}.`,
+    mission.kind === "artifact"
+      ? `When finished, call TowerComplete with missionID="${mission.id}", a summary, tasksDone=${JSON.stringify(tasks)}, and keyArtifacts (repository-relative paths inside scope, present in the branch diff and as blobs at the tip).`
+      : `When finished, call TowerComplete with missionID="${mission.id}", a summary, and tasksDone=${JSON.stringify(tasks)}.`,
     "If the previous shell tool was interrupted, continue from the current worktree state.",
   ].join("\n");
 }
 
-export function reviewerBrief(mission: Mission, review: ReviewFile, base: string): string {
+export function reviewerBrief(
+  mission: Mission,
+  review: ReviewFile,
+  base: string,
+  history: ReviewFile[] = [],
+): string {
+  const previous = history.slice(-5);
+  const historyLines =
+    previous.length === 0
+      ? []
+      : [
+          "",
+          "Previous review rounds:",
+          ...previous.flatMap((round) => {
+            const header = `- Round ${round.round}: ${round.status}${round.summary ? ` — ${round.summary}` : ""}`;
+            const findings = (round.findings ?? []).map(formatFinding);
+            return findings.length === 0
+              ? [header, "  Findings: (none)"]
+              : [header, "  Findings:", ...findings.map((finding) => `  - ${finding}`)];
+          }),
+        ];
   return [
     "You are the independent Tower reviewer for this mission.",
     briefHeader(mission),
@@ -286,6 +494,7 @@ export function reviewerBrief(mission: Mission, review: ReviewFile, base: string
     `Exact tip under review: ${review.tip}`,
     `Round: ${review.round}`,
     `Author report: ${mission.completionReport ?? "(none)"}`,
+    ...historyLines,
     "",
     "Rules:",
     `- Inspect the committed diff with: git diff ${base}..${review.tip}`,
@@ -296,13 +505,32 @@ export function reviewerBrief(mission: Mission, review: ReviewFile, base: string
   ].join("\n");
 }
 
+export function finalAcceptance(missions: Mission[]): string[] {
+  return missions.flatMap((mission) => {
+    const acceptance = Array.isArray(mission.acceptance)
+      ? mission.acceptance.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+      : [];
+    if (acceptance.length > 0) return acceptance;
+    const tasks = Array.isArray(mission.tasks)
+      ? mission.tasks
+          .map((task) => (typeof task?.text === "string" ? task.text.trim() : ""))
+          .filter((text) => text !== "")
+      : [];
+    return [mission.title, ...tasks].filter(
+      (entry): entry is string => typeof entry === "string" && entry.trim() !== "",
+    );
+  });
+}
+
 export function finalReviewerBrief(review: FinalReviewRecord, base: string, acceptance: string[]): string {
+  const findings = (review.findings ?? []).map((finding) => `- ${formatFinding(finding)}`);
   return [
     "You are the independent Tower final reviewer for the integrated result.",
     `Integration base: ${base} at ${review.integrationTip}`,
     `Target branch: ${review.target} at ${review.targetTip}`,
     `Integration diff: git diff ${review.target}..${review.integrationTip}`,
     `Acceptance criteria:\n${acceptance.map((entry) => `- ${entry}`).join("\n") || "- (none)"}`,
+    ...(findings.length > 0 ? [`Findings so far:\n${findings.join("\n")}`] : []),
     "",
     "Rules:",
     "- Review the integrated result, not only the individual mission diffs.",
@@ -339,7 +567,42 @@ export interface MergeResult {
   skipped: MergeAdvanceData["skipped"];
 }
 
-export type MissionAction = "status" | "review" | "steer" | "resume" | "abandon" | "pause" | "retry-review";
+const MISSION_ACTIONS = [
+  "status",
+  "review",
+  "steer",
+  "resume",
+  "abandon",
+  "pause",
+  "retry-review",
+  "transcript",
+  "inbox",
+  "inbox-ack",
+  "accept",
+] as const;
+
+export type MissionAction = (typeof MISSION_ACTIONS)[number];
+
+export const MAX_AUTO_WAKES = 8;
+export const AUTO_WAKE_COOLDOWN_MS = 300_000;
+export const RECONCILE_ALERT_CAP = 200;
+export const MAX_SUBJECT_LENGTH = 200;
+export const MAX_BODY_LENGTH = 4000;
+export const MAX_NOTIFY_BODY_LENGTH = 500;
+export const MAX_INBOX_MESSAGES = 50;
+
+export interface ReconcileGap {
+  key: string;
+  reason: string;
+  missionID?: string;
+  sessionID?: string;
+}
+
+export interface ReconcileData {
+  gaps: ReconcileGap[];
+  woke: boolean;
+  skipped?: string;
+}
 
 export interface MissionService {
   plan(input: { missions: MissionPlanInput[] }): Promise<ServiceResult<{ missions: Mission[] }>>;
@@ -368,6 +631,7 @@ export interface MissionService {
     missionID: string;
     summary: string;
     tasksDone?: string[];
+    keyArtifacts?: string[];
   }): Promise<ServiceResult<{ mission: Mission; tip: string }>>;
   requestReview(input: { missionID: string; model?: SessionModel }): Promise<ServiceResult<{ mission: Mission; review: ReviewFile; sessionID: string }>>;
   review(input: {
@@ -375,7 +639,7 @@ export interface MissionService {
     missionID: string;
     status: "clean" | "hold" | "fix-then-merge";
     summary?: string;
-    findings?: string[];
+    findings?: ReviewFinding[];
   }): Promise<ServiceResult<{ mission: Mission; review: ReviewFile }>>;
   merge(input: { missionID: string; model?: SessionModel }): Promise<ServiceResult<MergeResult>>;
   rebase(input: { missionID: string }): Promise<ServiceResult<{ mission: Mission; tip: string }>>;
@@ -388,8 +652,13 @@ export interface MissionService {
     missionID?: string;
     action?: MissionAction;
     text?: string;
+    messageID?: string;
+    acceptanceTip?: string;
+    summary?: string;
     model?: SessionModel;
   }): Promise<ServiceResult>;
+  sendMessage(input: { sessionID: string; subject: string; body: string }): Promise<ServiceResult<{ id: string }>>;
+  recordFinding(input: { sessionID: string; finding: Finding }): Promise<ServiceResult<{ id: string }>>;
   resume(input: { missionID: string }): Promise<ServiceResult>;
   abandon(input: { missionID: string }): Promise<ServiceResult<{ mission: Mission }>>;
   pause(input: { missionID: string }): Promise<ServiceResult<{ mission: Mission }>>;
@@ -399,8 +668,10 @@ export interface MissionService {
     sessionID: string;
     status: "clean" | "hold";
     summary?: string;
-    findings?: string[];
+    findings?: ReviewFinding[];
   }): Promise<ServiceResult<FinalizeResult>>;
+  reconcile(): Promise<ServiceResult<ReconcileData>>;
+  noteWakeFailure(message: string, retryAfterMs?: number): Promise<void>;
   status(): Promise<ServiceResult>;
 }
 
@@ -413,15 +684,28 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
   const autoSpawn = options.autoSpawn ?? false;
   const spawnRequiresDeps = options.spawnRequiresDeps ?? ticketGraph;
   const reviewerTimeoutMs = options.reviewerTimeoutMs ?? 300_000;
+  const maxRunning =
+    typeof options.maxRunning === "number" && Number.isInteger(options.maxRunning) && options.maxRunning > 0
+      ? options.maxRunning
+      : 4;
   const closeTicket = options.closeTicket ?? createLocalTicketCloseAdapter(store.canonical);
   const { closeFinalTickets, closedTicketPaths, finalizeData } = createCloseout({ store, closeTicket, now });
 
   async function readMission(id: string): Promise<Mission | undefined> {
-    return (await store.readMission(id)) as Mission | undefined;
+    const raw = await store.readMission(id);
+    if (!raw) return undefined;
+    return {
+      ...raw,
+      kind: raw.kind === "survey" ? "survey" : raw.kind === "artifact" ? "artifact" : "build",
+    } as Mission;
   }
 
   async function readState(): Promise<TowerState | undefined> {
     return store.readState();
+  }
+
+  function newRecordID(): string {
+    return `${Date.now()}-${randomBytes(4).toString("hex")}`;
   }
 
   async function inspectSession(sessionID: string): Promise<SessionInspection | undefined> {
@@ -437,6 +721,39 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     return inspection?.running ?? true;
   }
 
+  async function missionDiffBase(mission: Mission, baseTip: string, tip: string): Promise<string> {
+    if (mission.spawnBase && (await git.isAncestor(mission.spawnBase, tip))) {
+      return mission.spawnBase;
+    }
+    return baseTip;
+  }
+
+  async function surveyDiff(mission: Mission): Promise<{
+    exists: boolean;
+    baseTip: string;
+    tip?: string;
+    changed: string[];
+  }> {
+    const baseTip = await git.branchTip(mission.base);
+    if (!(await git.branchExists(mission.branch))) {
+      return { exists: false, baseTip, changed: [] };
+    }
+    const tip = await git.branchTip(mission.branch);
+    const diffBase = await missionDiffBase(mission, baseTip, tip);
+    if (tip === diffBase) {
+      return { exists: true, baseTip, tip, changed: [] };
+    }
+    const changed = (await git.changedFiles(diffBase, tip)).map(normalizeRepoPath);
+    return { exists: true, baseTip, tip, changed };
+  }
+
+  function surveyChangeFailure(mission: Mission, changed: string[]): { ok: false; reason: string; message: string } {
+    return fail(
+      "read-only-survey",
+      `Mission ${mission.id} is a read-only survey but branch ${mission.branch} has ${changed.length} changed file(s) vs its diff base (base or spawnBase snapshot): ${changed.slice(0, 5).join(", ")}.`,
+    );
+  }
+
   async function handOffToWorker(mission: Mission, text: string): Promise<void> {
     if (mission.owner) {
       await sessions.prompt({ sessionID: mission.owner, text, delivery: "steer" }).catch(() => undefined);
@@ -448,6 +765,67 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     if (mission.owner) {
       tx.state.roster[mission.owner] = { role: "worker", mission: mission.id, status: "active" };
     }
+  }
+
+  const pendingGaps = new Map<string, string>();
+  const alertedGaps = new Set<string>();
+
+  async function inspectRunningSafely(sessionID: string): Promise<boolean> {
+    if (!sessions.inspect) return true;
+    try {
+      return (await sessions.inspect(sessionID)).running;
+    } catch {
+      // Unknown liveness must never be treated as a gap.
+      return true;
+    }
+  }
+
+  async function noteProgress(): Promise<void> {
+    pendingGaps.clear();
+    alertedGaps.clear();
+    try {
+      const state = await readState();
+      const autoWake = state?.autoWake;
+      if (!autoWake) return;
+      if (
+        autoWake.consecutive === undefined &&
+        autoWake.pausedAt === undefined &&
+        autoWake.backoffUntil === undefined &&
+        autoWake.backoffKind === undefined &&
+        autoWake.backoffFailures === undefined
+      ) {
+        return;
+      }
+      await store.updateState((current) => {
+        const wake = current.autoWake;
+        if (!wake) return;
+        delete wake.consecutive;
+        delete wake.pausedAt;
+        delete wake.backoffUntil;
+        delete wake.backoffKind;
+        delete wake.backoffFailures;
+      });
+    } catch {
+      // Progress bookkeeping must never fail the operation itself.
+    }
+  }
+
+  function gapFingerprint(gap: ReconcileGap): string {
+    return `${gap.reason}:${gap.missionID ?? ""}:${gap.sessionID ?? ""}`;
+  }
+
+  function autoWakeDigest(gaps: ReconcileGap[]): string {
+    const shown = gaps.slice(0, 4);
+    const more = gaps.length - shown.length;
+    return [
+      `Tower auto-wake: ${gaps.length} gap(s) detected while the owner was idle.`,
+      ...shown.map(
+        (gap) =>
+          `- ${gap.key} (${gap.reason}${gap.missionID ? `, mission ${gap.missionID}` : ""}${gap.sessionID ? `, session ${gap.sessionID}` : ""})`,
+      ),
+      ...(more > 0 ? [`- ... and ${more} more gap(s)`] : []),
+      'Inspect with TowerStatus; recover with TowerMission action "resume", "retry-review", or "steer". This wake does not acknowledge or clear these gaps.',
+    ].join("\n");
   }
 
   async function inspectFinalizeCheckout(
@@ -532,6 +910,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         continue;
       }
       if (!autoSpawn) continue;
+      if (active.length >= maxRunning) {
+        advance.skipped.push({ missionID: mission.id, reason: "max-running" });
+        continue;
+      }
       const outcome = await launchMission(mission, active, model);
       if ("spawned" in outcome) advance.spawned.push(outcome.spawned);
       else advance.skipped.push(outcome.skipped);
@@ -544,6 +926,217 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       await notifyTower(`Merge ${mergedID} unlocked frontier: ${ready}. ${action}`).catch(() => undefined);
     }
     return advance;
+  }
+
+  let spawnQueue: Promise<void> = Promise.resolve();
+  async function withSpawnLock<T>(run: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const previous = spawnQueue;
+    spawnQueue = new Promise<void>((resolveQueue) => {
+      release = resolveQueue;
+    });
+    await previous;
+    try {
+      return await run();
+    } finally {
+      release();
+    }
+  }
+
+  async function cleanupSpawnArtifacts(directory: string, sessionID?: string): Promise<void> {
+    if (sessionID && sessions.interrupt) {
+      await sessions.interrupt(sessionID).catch(() => undefined);
+    }
+    if (directory) {
+      await worktree.remove({ directory, force: true }).catch(() => undefined);
+    }
+  }
+
+  async function removeCreatedBranch(branch: string): Promise<void> {
+    if (!git.deleteBranch) return;
+    if (!(await git.branchExists(branch).catch(() => false))) return;
+    await git.deleteBranch(branch).catch(() => undefined);
+  }
+
+  async function spawnMission(input: {
+    missionID: string;
+    model?: SessionModel;
+  }): Promise<ServiceResult<{ mission: Mission; sessionID: string; worktree: string }>> {
+    const state = await readState();
+    if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
+    const mission = await readMission(input.missionID);
+    if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+    if (store.isTerminalMission(mission.status)) return fail("terminal-mission", `Mission ${mission.id} is ${mission.status}.`);
+    if (mission.status === "active") return fail("already-active", `Mission ${mission.id} is already active.`);
+    if (mission.status === "completed") return fail("already-completed", `Mission ${mission.id} is already completed.`);
+    if (mission.status !== "planned" && mission.status !== "blocked" && mission.status !== "paused") {
+      return fail("not-planned", `Mission ${mission.id} is ${mission.status}.`);
+    }
+    const missions = (await store.listMissions()) as Mission[];
+    if (spawnRequiresDeps) {
+      const unmerged = unmergedDependencies(mission, missions);
+      if (unmerged.length > 0) {
+        return fail("deps-unmerged", `Mission ${mission.id} has unmerged dependencies: ${unmerged.join(", ")}.`);
+      }
+    }
+    if (ticketGraph) {
+      const active = missions.filter((entry) => entry.id !== mission.id && entry.status === "active");
+      if (activeScopeConflict(mission, active)) {
+        return fail(
+          "scope-busy",
+          `Mission ${mission.id} overlaps active mission(s): ${active.map((entry) => entry.id).join(", ")}.`,
+        );
+      }
+    }
+    const activeCount = missions.filter((entry) => entry.id !== mission.id && entry.status === "active").length;
+    if (activeCount >= maxRunning) {
+      return fail(
+        "max-running",
+        `Concurrency limit reached: ${activeCount} active mission(s), maxRunning=${maxRunning}.`,
+      );
+    }
+    const dirtyEntries = git.baseDirtyEntries
+      ? await git.baseDirtyEntries(store.canonical)
+      : { paths: [], unmerged: [] };
+    if (dirtyEntries.unmerged.length > 0) {
+      return fail(
+        "base-unmerged",
+        `The main checkout has unmerged paths (${dirtyEntries.unmerged.join(", ")}); finish or abort the in-progress merge/rebase before spawning.`,
+      );
+    }
+    const baseDirty = dirtyEntries.paths.length > 0;
+    const mainBranch = await git.currentBranch();
+    if (baseDirty && mainBranch !== mission.base) {
+      return fail(
+        "base-mismatch",
+        `The main checkout is dirty and on ${mainBranch ?? "detached"}; switch to ${mission.base} before spawning.`,
+      );
+    }
+    if (mainBranch !== state.base && (baseDirty || (await git.dirtyFiles(store.canonical)).length > 0)) {
+      return fail(
+        "base-mismatch",
+        `The main checkout is dirty and on ${mainBranch ?? "detached"}; switch to ${state.base} before spawning.`,
+      );
+    }
+    if (await git.branchExists(mission.branch)) return fail("branch-exists", `Branch already exists: ${mission.branch}`);
+
+    let spawnBase: string | undefined;
+    if (baseDirty && git.snapshotBaseWip) {
+      try {
+        spawnBase =
+          (await git.snapshotBaseWip(
+            store.canonical,
+            mission.base,
+            `tower: snapshot of uncommitted base checkout changes (${mission.id})`,
+          )) ?? undefined;
+      } catch (error) {
+        return fail(
+          "base-snapshot-failed",
+          `Failed to snapshot uncommitted base changes: ${errorMessage(error)}`,
+        );
+      }
+    }
+
+    let directory = "";
+    let branchCreated = false;
+    try {
+      const created = await worktree.create({ name: mission.slug, ref: mission.base });
+      directory = created.directory;
+      if (!(await git.isRegisteredWorktree(directory))) {
+        await cleanupSpawnArtifacts(directory);
+        return fail("worktree-unregistered", `Created directory is not a registered git worktree: ${directory}`);
+      }
+      branchCreated = true;
+      if (spawnBase) {
+        await git.switchNewBranch(directory, mission.branch, spawnBase);
+      } else {
+        await git.switchNewBranch(directory, mission.branch);
+      }
+      await worktree.refresh();
+      if ((await git.currentBranch(directory)) !== mission.branch) {
+        await cleanupSpawnArtifacts(directory);
+        await removeCreatedBranch(mission.branch);
+        return fail("branch-missing", `Worktree is not on ${mission.branch}.`);
+      }
+    } catch (error) {
+      await cleanupSpawnArtifacts(directory);
+      if (branchCreated) await removeCreatedBranch(mission.branch);
+      return fail("worktree-failed", errorMessage(error));
+    }
+
+    let sessionID: string;
+    try {
+      sessionID = await sessions.create({
+        agent,
+        model: options.workerModel ?? input.model ?? options.model,
+        directory,
+        title: `Tower ${mission.id}: ${mission.title}`,
+        permissions: WORKER_PERMISSIONS,
+      });
+    } catch (error) {
+      await cleanupSpawnArtifacts(directory);
+      if (branchCreated) await removeCreatedBranch(mission.branch);
+      return fail("session-failed", errorMessage(error));
+    }
+
+    const timestamp = now();
+    const { spawnBase: _previousSpawnBase, ...missionWithoutSpawnBase } = mission;
+    const updated: Mission = {
+      ...missionWithoutSpawnBase,
+      status: "active",
+      worktree: directory,
+      owner: sessionID,
+      ...(spawnBase ? { spawnBase } : {}),
+      updatedAt: timestamp,
+    };
+    try {
+      await store.transaction(
+        async (tx) => {
+          let activeNow = 0;
+          for (const missionID of tx.state.missions) {
+            if (missionID === mission.id) continue;
+            const current = (await tx.readMission(missionID)) as Mission | undefined;
+            if (current?.status === "active") activeNow += 1;
+          }
+          if (activeNow >= maxRunning) {
+            throw new Error(
+              `max-running: Concurrency limit reached: ${activeNow} active mission(s), maxRunning=${maxRunning}.`,
+            );
+          }
+          await tx.writeMission(updated);
+          if (mission.owner && mission.owner !== sessionID) {
+            const previous = tx.state.roster[mission.owner];
+            if (previous) clearRosterLifecycle(previous);
+          }
+          tx.state.roster[sessionID] = { role: "worker", mission: mission.id, status: "active" };
+        },
+        { type: "mission-spawned", missionID: mission.id, sessionID, worktree: directory, branch: mission.branch, ...(spawnBase ? { spawnBase } : {}) },
+      );
+    } catch (error) {
+      await cleanupSpawnArtifacts(directory, sessionID);
+      if (branchCreated) await removeCreatedBranch(mission.branch);
+      const message = errorMessage(error);
+      if (message.startsWith("max-running:")) {
+        return fail("max-running", message.slice("max-running:".length).trim());
+      }
+      return fail("store-error", message);
+    }
+
+    try {
+      await sessions.prompt({ sessionID, text: workerBrief(updated) });
+    } catch (error) {
+      return fail(
+        "prompt-failed",
+        `Worker session ${sessionID} was created but the briefing failed: ${errorMessage(error)}`,
+      );
+    }
+
+    await noteProgress();
+    return {
+      ok: true,
+      message: `Spawned ${mission.id} on ${mission.branch} in ${directory}.`,
+      data: { mission: updated, sessionID, worktree: directory },
+    };
   }
 
   const service: MissionService = {
@@ -613,8 +1206,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("mission-exists:")) {
           return fail("mission-exists", error.message.slice("mission-exists:".length).trim());
         }
-        return fail("store-error", error instanceof Error ? error.message : String(error));
+        return fail("store-error", errorMessage(error));
       }
+      await noteProgress();
       return {
         ok: true,
         message: `Applied ${missions.length} work item(s) as missions.`,
@@ -626,22 +1220,54 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       const state = await readState();
       if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
       const entry = state.roster[input.sessionID];
-      if (!entry || (entry.role !== "worker" && entry.role !== "reviewer") || !entry.mission) {
+      const isFinalReviewer =
+        entry?.role === "reviewer" &&
+        !entry.mission &&
+        state.finalReview?.status === "pending" &&
+        state.finalReview.reviewerSessionID === input.sessionID;
+      if (!entry || (entry.role !== "worker" && entry.role !== "reviewer") || (!entry.mission && !isFinalReviewer)) {
         return fail("not-roster", `Session ${input.sessionID} is not a Tower worker or reviewer.`);
       }
-      const mission = await readMission(entry.mission);
-      if (!mission) return fail("not-found", `Mission not found: ${entry.mission}`);
-      const expectsCompletion = entry.role === "worker" ? mission.status === "active" : mission.status === "completed";
-      if (!expectsCompletion) return { ok: true, message: "No lifecycle update is needed." };
-      const lifecycle =
-        input.state === "idle"
-          ? entry.role === "worker"
-            ? "idle-without-complete"
-            : "idle-without-review"
-          : input.state === "failed"
-            ? "execution-failed"
-            : "execution-interrupted";
-      if (entry.status === "released" && entry.lifecycle === lifecycle) {
+      const rosterMissionID = entry.mission ?? "final-review";
+      if (
+        input.state === "interrupted" &&
+        typeof entry.expectedInterrupt === "string" &&
+        entry.expectedInterrupt.length > 0
+      ) {
+        await store.updateState(
+          (current) => {
+            const roster = current.roster[input.sessionID];
+            if (roster) delete roster.expectedInterrupt;
+          },
+          {
+            type: "session-lifecycle-expected-interrupt",
+            sessionID: input.sessionID,
+            missionID: rosterMissionID,
+            expected: entry.expectedInterrupt,
+          },
+        );
+        return { ok: true, message: `Ignored expected interrupt for ${rosterMissionID}.` };
+      }
+      const mission = entry.mission ? await readMission(entry.mission) : undefined;
+      const isDeath = input.state === "failed" || input.state === "interrupted";
+      if (!isDeath) {
+        if (isFinalReviewer) {
+          return { ok: true, message: "No lifecycle update is needed for the final reviewer." };
+        }
+        if (!mission) return fail("not-found", `Mission not found: ${entry.mission}`);
+        const expectsCompletion = entry.role === "worker" ? mission.status === "active" : mission.status === "completed";
+        if (!expectsCompletion) return { ok: true, message: "No lifecycle update is needed." };
+      }
+      const missionID = mission?.id ?? rosterMissionID;
+      let lifecycle: NonNullable<RosterEntry["lifecycle"]>;
+      if (input.state === "idle") {
+        lifecycle = entry.role === "worker" ? "idle-without-complete" : "idle-without-review";
+      } else if (input.state === "failed") {
+        lifecycle = "execution-failed";
+      } else {
+        lifecycle = "execution-interrupted";
+      }
+      if (entry.status === "released" && entry.lifecycle === lifecycle && (!isDeath || entry.diedAt)) {
         return { ok: true, message: `Lifecycle state ${lifecycle} was already recorded.` };
       }
       await store.updateState(
@@ -652,11 +1278,17 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           roster.lifecycle = lifecycle;
           if (input.detail) roster.lifecycleDetail = input.detail;
           roster.lifecycleAt = now();
+          if (isDeath) {
+            roster.diedAt = now();
+            roster.deathStatus = input.state;
+            if (input.detail !== undefined) roster.deathReason = input.detail.slice(0, 500);
+            delete roster.expectedInterrupt;
+          }
         },
-        { type: "session-lifecycle", sessionID: input.sessionID, missionID: mission.id, lifecycle, detail: input.detail },
+        { type: "session-lifecycle", sessionID: input.sessionID, missionID, lifecycle, detail: input.detail },
       );
-      await notifyTower(`Session ${input.sessionID} for ${mission.id}: ${lifecycle}.`);
-      return { ok: true, message: `Recorded ${lifecycle} for ${mission.id}.` };
+      await notifyTower(`Session ${input.sessionID} for ${missionID}: ${lifecycle}.`);
+      return { ok: true, message: `Recorded ${lifecycle} for ${missionID}.` };
     },
 
     async plan(input) {
@@ -674,6 +1306,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (!MISSION_ID_PATTERN.test(entry.id)) return fail("invalid-id", `Invalid mission id: ${entry.id}`);
         if (seen.has(entry.id) || existingById.has(entry.id)) return fail("duplicate-id", `Mission id already exists: ${entry.id}`);
         if (!/^[\x20-\x7E]+$/.test(entry.title)) return fail("title-not-ascii", `Mission title must be ASCII: ${entry.title}`);
+        if (
+          entry.kind !== undefined &&
+          entry.kind !== "build" &&
+          entry.kind !== "survey" &&
+          entry.kind !== "artifact"
+        ) {
+          return fail("invalid-kind", `Mission ${entry.id} kind must be "build", "survey", or "artifact".`);
+        }
 
         const scope = normalizeScope(entry.scope);
         const scopeError = validateScope(scope);
@@ -712,7 +1352,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           id: entry.id,
           title: entry.title,
           slug,
-          kind: "build",
+          kind: entry.kind ?? "build",
           base: state.base,
           scope,
           deps,
@@ -746,110 +1386,12 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         { type: "missions-planned", ids: planned.map((mission) => mission.id) },
       );
 
+      await noteProgress();
       return { ok: true, message: `Planned ${planned.length} mission(s).`, data: { missions: planned } };
     },
 
     async spawn(input) {
-      const state = await readState();
-      if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
-      const mission = await readMission(input.missionID);
-      if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
-      if (store.isTerminalMission(mission.status)) return fail("terminal-mission", `Mission ${mission.id} is ${mission.status}.`);
-      if (mission.status === "active") return fail("already-active", `Mission ${mission.id} is already active.`);
-      if (mission.status === "completed") return fail("already-completed", `Mission ${mission.id} is already completed.`);
-      if (mission.status !== "planned" && mission.status !== "blocked" && mission.status !== "paused") {
-        return fail("not-planned", `Mission ${mission.id} is ${mission.status}.`);
-      }
-      if (spawnRequiresDeps || ticketGraph) {
-        const missions = (await store.listMissions()) as Mission[];
-        if (spawnRequiresDeps) {
-          const unmerged = unmergedDependencies(mission, missions);
-          if (unmerged.length > 0) {
-            return fail("deps-unmerged", `Mission ${mission.id} has unmerged dependencies: ${unmerged.join(", ")}.`);
-          }
-        }
-        if (ticketGraph) {
-          const active = missions.filter((entry) => entry.id !== mission.id && entry.status === "active");
-          if (activeScopeConflict(mission, active)) {
-            return fail(
-              "scope-busy",
-              `Mission ${mission.id} overlaps active mission(s): ${active.map((entry) => entry.id).join(", ")}.`,
-            );
-          }
-        }
-      }
-      const mainBranch = await git.currentBranch();
-      if (mainBranch !== state.base && (await git.dirtyFiles(store.canonical)).length > 0) {
-        return fail(
-          "base-mismatch",
-          `The main checkout is dirty and on ${mainBranch ?? "detached"}; switch to ${state.base} before spawning.`,
-        );
-      }
-      if (await git.branchExists(mission.branch)) return fail("branch-exists", `Branch already exists: ${mission.branch}`);
-
-      let directory = "";
-      try {
-        const created = await worktree.create({ name: mission.slug, ref: mission.base });
-        directory = created.directory;
-        if (!(await git.isRegisteredWorktree(directory))) {
-          await worktree.remove({ directory, force: true }).catch(() => undefined);
-          return fail("worktree-unregistered", `Created directory is not a registered git worktree: ${directory}`);
-        }
-        await git.switchNewBranch(directory, mission.branch);
-        await worktree.refresh();
-        if ((await git.currentBranch(directory)) !== mission.branch) {
-          await worktree.remove({ directory, force: true }).catch(() => undefined);
-          return fail("branch-missing", `Worktree is not on ${mission.branch}.`);
-        }
-      } catch (error) {
-        if (directory) await worktree.remove({ directory, force: true }).catch(() => undefined);
-        return fail("worktree-failed", error instanceof Error ? error.message : String(error));
-      }
-
-      let sessionID: string;
-      try {
-        sessionID = await sessions.create({
-          agent,
-          model: input.model ?? options.model,
-          directory,
-          title: `Tower ${mission.id}: ${mission.title}`,
-          permissions: WORKER_PERMISSIONS,
-        });
-      } catch (error) {
-        await worktree.remove({ directory, force: true }).catch(() => undefined);
-        return fail("session-failed", error instanceof Error ? error.message : String(error));
-      }
-
-      const timestamp = now();
-      const updated: Mission = {
-        ...mission,
-        status: "active",
-        worktree: directory,
-        owner: sessionID,
-        updatedAt: timestamp,
-      };
-      await store.transaction(
-        async (tx) => {
-          await tx.writeMission(updated);
-          tx.state.roster[sessionID] = { role: "worker", mission: mission.id, status: "active" };
-        },
-        { type: "mission-spawned", missionID: mission.id, sessionID, worktree: directory, branch: mission.branch },
-      );
-
-      try {
-        await sessions.prompt({ sessionID, text: workerBrief(updated) });
-      } catch (error) {
-        return fail(
-          "prompt-failed",
-          `Worker session ${sessionID} was created but the briefing failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-
-      return {
-        ok: true,
-        message: `Spawned ${mission.id} on ${mission.branch} in ${directory}.`,
-        data: { mission: updated, sessionID, worktree: directory },
-      };
+      return withSpawnLock(() => spawnMission(input));
     },
 
     async spawnFrontier(input) {
@@ -874,6 +1416,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           continue;
         }
         data.ready.push(mission.id);
+        if (active.length >= maxRunning) {
+          data.skipped.push({ missionID: mission.id, reason: "max-running" });
+          continue;
+        }
         const outcome = await launchMission(mission, active, input.model);
         if ("spawned" in outcome) data.spawned.push(outcome.spawned);
         else data.skipped.push(outcome.skipped);
@@ -897,22 +1443,98 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (!roster || roster.role !== "worker" || roster.mission !== mission.id) {
         return fail("not-worker", `Session ${input.sessionID} is not the worker for ${mission.id}.`);
       }
+      if (input.keyArtifacts !== undefined && !Array.isArray(input.keyArtifacts)) {
+        return fail("invalid-artifacts", "keyArtifacts must be an array of repository-relative paths.");
+      }
+      const rawKeyArtifacts = input.keyArtifacts ?? [];
+      if (mission.kind !== "artifact" && rawKeyArtifacts.length > 0) {
+        return fail("invalid-artifacts", `Mission ${mission.id} is a ${mission.kind} mission and does not accept keyArtifacts.`);
+      }
+      if (mission.kind === "artifact" && rawKeyArtifacts.length === 0) {
+        return fail("missing-artifacts", `Artifact mission ${mission.id} requires at least one keyArtifacts path.`);
+      }
       if (!mission.worktree) return fail("no-worktree", `Mission ${mission.id} has no worktree.`);
       if (!(await git.isClean(mission.worktree))) return fail("worktree-dirty", "The mission worktree has uncommitted changes.");
       const done = new Set(input.tasksDone ?? []);
       const open = mission.tasks.filter((task) => !task.done && !done.has(task.id));
       if (open.length > 0) return fail("open-tasks", `Incomplete tasks: ${open.map((task) => task.id).join(", ")}.`);
-      if (!(await git.hasCommitsSince(mission.base, mission.worktree))) {
-        return fail("no-commits", `No commits since ${mission.base}.`);
+      const worktreeTip = await git.head(mission.worktree);
+      let completionTip = worktreeTip;
+      let keyArtifacts: string[] | undefined;
+      let artifactChanged: string[] = [];
+      if (mission.kind === "survey") {
+        const diff = await surveyDiff(mission);
+        if (!diff.exists) {
+          return fail("branch-missing", `Mission ${mission.id} branch ${mission.branch} does not exist.`);
+        }
+        if (diff.changed.length > 0) return surveyChangeFailure(mission, diff.changed);
+        if (diff.tip && worktreeTip !== diff.tip) {
+          return fail(
+            "tip-moved",
+            `Mission ${mission.id} worktree HEAD ${worktreeTip} does not match branch ${mission.branch} at ${diff.tip}.`,
+          );
+        }
+      } else if (mission.kind === "artifact") {
+        const parsed = normalizeArtifactPaths(rawKeyArtifacts);
+        if (!parsed.ok) return fail("invalid-artifacts", parsed.message);
+        keyArtifacts = parsed.paths;
+        if (!(await git.branchExists(mission.branch))) {
+          return fail("branch-missing", `Mission ${mission.id} branch ${mission.branch} does not exist.`);
+        }
+        completionTip = await git.branchTip(mission.branch);
+        if (worktreeTip !== completionTip) {
+          return fail(
+            "tip-moved",
+            `Mission ${mission.id} worktree HEAD ${worktreeTip} does not match branch ${mission.branch} at ${completionTip}.`,
+          );
+        }
+        const baseTip = await git.branchTip(mission.base);
+        const diffBase = await missionDiffBase(mission, baseTip, completionTip);
+        artifactChanged = (await git.changedFiles(diffBase, completionTip)).map(normalizeRepoPath);
+        const changedSet = new Set(artifactChanged);
+        const outsideScope = keyArtifacts.filter((path) => !isInScope(path, mission.scope));
+        if (outsideScope.length > 0) {
+          return fail(
+            "invalid-artifacts",
+            `keyArtifacts for mission ${mission.id} must stay inside scope (${mission.scope.join(", ")}): ${outsideScope.join(", ")}.`,
+          );
+        }
+        const notInDiff = keyArtifacts.filter((path) => !changedSet.has(path));
+        if (notInDiff.length > 0) {
+          return fail(
+            "invalid-artifacts",
+            `keyArtifacts for mission ${mission.id} must appear in the committed branch diff ${diffBase}..${completionTip}: ${notInDiff.join(", ")}.`,
+          );
+        }
+        if (git.isBlob) {
+          const notBlobs: string[] = [];
+          for (const path of keyArtifacts) {
+            if (!(await git.isBlob(completionTip, path))) notBlobs.push(path);
+          }
+          if (notBlobs.length > 0) {
+            return fail(
+              "invalid-artifacts",
+              `keyArtifacts for mission ${mission.id} must name files present as blobs at tip ${completionTip}: ${notBlobs.join(", ")}.`,
+            );
+          }
+        }
+      } else {
+        const commitBase = await missionDiffBase(mission, mission.base, worktreeTip);
+        if (!(await git.hasCommitsSince(commitBase, mission.worktree))) {
+          return fail("no-commits", `No commits since ${commitBase}.`);
+        }
       }
       if (!input.summary.trim()) return fail("no-report", "A completion summary is required.");
-
-      const tip = await git.head(mission.worktree);
+      const completionReport =
+        mission.kind === "artifact" && keyArtifacts
+          ? artifactCompletionReport(input.summary.trim(), keyArtifacts, artifactChanged, completionTip)
+          : input.summary.trim();
       const updated: Mission = {
         ...mission,
         status: "completed",
-        completionTip: tip,
-        completionReport: input.summary.trim(),
+        completionTip,
+        completionReport,
+        ...(mission.kind === "artifact" && keyArtifacts ? { keyArtifacts } : {}),
         blockers: mission.blockers.filter((blocker) => !isConflictBlocker(blocker)),
         tasks: mission.tasks.map((task) => ({ ...task, done: true })),
         updatedAt: now(),
@@ -922,11 +1544,110 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           await tx.writeMission(updated);
           tx.state.roster[input.sessionID] = { ...roster, status: "released" };
         },
-        { type: "mission-completed", missionID: mission.id, sessionID: input.sessionID, tip },
+        {
+          type: "mission-completed",
+          missionID: mission.id,
+          sessionID: input.sessionID,
+          tip: completionTip,
+          kind: mission.kind,
+          ...(mission.kind === "artifact" && keyArtifacts ? { keyArtifacts } : {}),
+        },
       );
 
-      await notifyTower(`Mission ${mission.id} completed at ${tip}: ${updated.completionReport}`);
-      return { ok: true, message: `Mission ${mission.id} completed at ${tip}.`, data: { mission: updated, tip } };
+      await notifyTower(`Mission ${mission.id} completed at ${completionTip}: ${updated.completionReport}`);
+      await noteProgress();
+      return { ok: true, message: `Mission ${mission.id} completed at ${completionTip}.`, data: { mission: updated, tip: completionTip } };
+    },
+
+    async sendMessage(input) {
+      if (typeof input.subject !== "string" || input.subject.trim() === "") {
+        return fail("invalid-input", "A non-empty subject is required.");
+      }
+      if (input.subject.trim().length > MAX_SUBJECT_LENGTH) {
+        return fail("invalid-input", `Subject exceeds ${MAX_SUBJECT_LENGTH} characters.`);
+      }
+      if (typeof input.body !== "string" || input.body.trim() === "") {
+        return fail("invalid-input", "A non-empty body is required.");
+      }
+      if (input.body.trim().length > MAX_BODY_LENGTH) {
+        return fail("invalid-input", `Body exceeds ${MAX_BODY_LENGTH} characters.`);
+      }
+      const state = await readState();
+      if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
+      const entry = state.roster[input.sessionID];
+      if (!entry || entry.status !== "active") {
+        return fail("not-roster", `Session ${input.sessionID} is not an active Tower roster member.`);
+      }
+      const id = newRecordID();
+      const message: InboxMessage = {
+        id,
+        from: input.sessionID,
+        fromRole: entry.role,
+        ...(entry.mission ? { missionID: entry.mission } : {}),
+        subject: input.subject.trim(),
+        body: input.body.trim(),
+        sentAt: now(),
+        read: false,
+      };
+      await store.writeInbox(message);
+      await store.appendLog({
+        type: "inbox-sent",
+        id,
+        from: input.sessionID,
+        fromRole: entry.role,
+        ...(message.missionID ? { missionID: message.missionID } : {}),
+        subject: message.subject,
+      });
+      const previewBody =
+        message.body.length > MAX_NOTIFY_BODY_LENGTH
+          ? `${message.body.slice(0, MAX_NOTIFY_BODY_LENGTH)}…`
+          : message.body;
+      await notifyTower(
+        `Inbox message from ${entry.role} ${input.sessionID}: ${message.subject}\n${previewBody}`,
+      ).catch(() => undefined);
+      return {
+        ok: true,
+        message: `Sent inbox message ${id} from ${entry.role} ${input.sessionID}.`,
+        data: { id },
+      };
+    },
+
+    async recordFinding(input) {
+      const validated = validateFinding(input.finding);
+      if (typeof validated === "string") return fail("invalid-findings", validated);
+      if (typeof validated.details !== "string" || validated.details.trim() === "") {
+        return fail("invalid-input", "details is required and must be a non-empty string.");
+      }
+      const state = await readState();
+      if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
+      const entry = state.roster[input.sessionID];
+      if (!entry || entry.status !== "active") {
+        return fail("not-roster", `Session ${input.sessionID} is not an active Tower roster member.`);
+      }
+      const id = newRecordID();
+      const record: StoredFinding = {
+        id,
+        from: input.sessionID,
+        fromRole: entry.role,
+        ...(entry.mission ? { missionID: entry.mission } : {}),
+        createdAt: now(),
+        ...validated,
+      };
+      await store.writeFinding(record);
+      await store.appendLog({
+        type: "finding-recorded",
+        id,
+        from: input.sessionID,
+        fromRole: entry.role,
+        ...(record.missionID ? { missionID: record.missionID } : {}),
+        findingType: validated.type,
+        title: validated.title,
+      });
+      return {
+        ok: true,
+        message: `Recorded ${validated.type} finding ${id} from ${entry.role} ${input.sessionID}: ${validated.title}`,
+        data: { id },
+      };
     },
 
     async requestReview(input) {
@@ -934,6 +1655,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
       const mission = await readMission(input.missionID);
       if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+      if (mission.kind === "survey") {
+        return fail("not-reviewable", `Mission ${mission.id} is a read-only survey and does not need a review.`);
+      }
       if (mission.status !== "completed") return fail("not-completed", `Mission ${mission.id} is ${mission.status}.`);
       if (!mission.completionTip) return fail("no-tip", `Mission ${mission.id} has no completion tip.`);
       const existingReview = await store.readReview(mission.id);
@@ -955,21 +1679,21 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           return fail("tip-moved", `Review worktree is not at ${mission.completionTip}.`);
         }
       } catch (error) {
-        return fail("review-worktree-failed", error instanceof Error ? error.message : String(error));
+        return fail("review-worktree-failed", errorMessage(error));
       }
 
       let reviewerSessionID: string;
       try {
         reviewerSessionID = await sessions.create({
           agent,
-          model: input.model ?? options.model,
+          model: options.reviewerModel ?? input.model ?? options.model,
           directory: reviewDirectory,
           title: `Tower review ${mission.id} r${round}`,
           permissions: REVIEWER_PERMISSIONS,
         });
       } catch (error) {
         await worktree.remove({ directory: reviewDirectory, force: true }).catch(() => undefined);
-        return fail("reviewer-session-failed", error instanceof Error ? error.message : String(error));
+        return fail("reviewer-session-failed", errorMessage(error));
       }
 
       const review: ReviewFile = {
@@ -994,14 +1718,19 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       );
 
       try {
-        await sessions.prompt({ sessionID: reviewerSessionID, text: reviewerBrief(updated, review, mission.base) });
+        const history = await store.listReviewHistory(mission.id);
+        await sessions.prompt({
+          sessionID: reviewerSessionID,
+          text: reviewerBrief(updated, review, mission.base, history),
+        });
       } catch (error) {
         return fail(
           "reviewer-prompt-failed",
-          `Reviewer session ${reviewerSessionID} was created but the briefing failed: ${error instanceof Error ? error.message : String(error)}`,
+          `Reviewer session ${reviewerSessionID} was created but the briefing failed: ${errorMessage(error)}`,
         );
       }
 
+      await noteProgress();
       return {
         ok: true,
         message: `Review round ${round} requested for ${mission.id} at ${review.tip}.`,
@@ -1010,10 +1739,17 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     },
 
     async review(input) {
+      if (input.status !== "clean" && input.status !== "hold" && input.status !== "fix-then-merge") {
+        return fail("invalid-verdict", `Review status must be clean, hold, or fix-then-merge: ${String(input.status)}.`);
+      }
+      const validated = validateFindings(input.findings ?? []);
+      if (!validated.ok) return fail("invalid-findings", validated.message);
+      const findings = validated.findings;
       const state = await readState();
       if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
       const mission = await readMission(input.missionID);
       if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+      if (mission.status !== "completed") return fail("not-completed", `Mission ${mission.id} is ${mission.status}.`);
       const review = await store.readReview(input.missionID);
       if (!review || review.status !== "pending") return fail("no-pending-review", `No pending review for ${mission.id}.`);
       if (mission.reviewRound !== review.round) {
@@ -1036,7 +1772,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         ...review,
         status: input.status,
         merge: input.status === "clean" ? "merge" : input.status,
-        findings: input.findings ?? [],
+        findings,
         summary: input.summary,
         completedAt: now(),
       };
@@ -1058,18 +1794,41 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         },
         { type: "review-completed", missionID: mission.id, status: input.status, round: review.round, tip: review.tip },
       );
+      // State is committed first; archiving is idempotent per round and only
+      // adds reviewer context for the next round, so archive failure is logged
+      // and must not fail the review.
+      try {
+        await store.archiveReview(completedReview);
+      } catch (error) {
+        await store
+          .appendLog({
+            type: "review-archive-failed",
+            missionID: mission.id,
+            round: review.round,
+            error: errorMessage(error),
+          })
+          .catch(() => undefined);
+      }
 
       await notifyTower(
         `Review ${input.status} for ${mission.id} at ${review.tip}. ${input.summary ?? ""}`.trim(),
-      );
+      ).catch(() => undefined);
       if (input.status !== "clean" && mission.owner) {
-        await sessions.prompt({
-          sessionID: mission.owner,
-          text: `Reviewer returned ${input.status} for ${mission.id}. Fix the findings, commit, and call TowerComplete again.\nFindings:\n${(input.findings ?? []).join("\n") || "(none)"}`,
-          delivery: "steer",
-        });
+        try {
+          await sessions.prompt({
+            sessionID: mission.owner,
+            text: `Reviewer returned ${input.status} for ${mission.id}. Fix the findings, commit, and call TowerComplete again.\nFindings:\n${findings.map(formatFinding).join("\n") || "(none)"}`,
+            delivery: "steer",
+          });
+        } catch (error) {
+          return fail(
+            "worker-prompt-failed",
+            `Review ${input.status} was recorded for ${mission.id}, but the worker could not be prompted: ${errorMessage(error)}`,
+          );
+        }
       }
 
+      await noteProgress();
       return { ok: true, message: `Review ${input.status} recorded for ${mission.id}.`, data: { mission: updated, review: completedReview } };
     },
 
@@ -1101,6 +1860,45 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         }
       }
 
+      if (mission.kind === "survey") {
+        const branchExists = await git.branchExists(mission.branch);
+        const mergedTip = await git.branchTip(state.base);
+        if (branchExists) {
+          const branchOwners = ((await store.listMissions()) as Mission[]).filter(
+            (candidate) => candidate.id !== mission.id && candidate.branch === mission.branch,
+          );
+          if (branchOwners.length > 0) {
+            return fail(
+              "branch-owned",
+              `Branch ${mission.branch} is also owned by ${branchOwners.map((owner) => `${owner.id}(${owner.status})`).join(", ")}.`,
+            );
+          }
+          const diff = await surveyDiff(mission);
+          if (diff.changed.length > 0) return surveyChangeFailure(mission, diff.changed);
+        }
+        const updated: Mission = {
+          ...mission,
+          status: "merged",
+          mergedAt: now(),
+          mergedTip,
+          updatedAt: now(),
+        };
+        await store.transaction(
+          async (tx) => {
+            await tx.writeMission(updated);
+            tx.state.roster[mission.owner!] = { ...worker!, status: "released" };
+          },
+          { type: "mission-merged", missionID: mission.id, branch: mission.branch, mergedTip, noop: true },
+        );
+        const advance = await advanceAfterMerge(mission.id, input.model);
+        await noteProgress();
+        return {
+          ok: true,
+          message: `Survey ${mission.id} merged as noop without touching ${state.base}; newly ready=${advance.newlyReady.length}, spawned=${advance.spawned.length}.`,
+          data: { mission: updated, mergedTip, ...advance },
+        };
+      }
+
       if (!(await git.branchExists(mission.branch))) return fail("branch-missing", `Branch ${mission.branch} does not exist.`);
       const branchOwners = ((await store.listMissions()) as Mission[]).filter(
         (candidate) => candidate.id !== mission.id && candidate.branch === mission.branch,
@@ -1118,18 +1916,45 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("stale-base", `${state.base} has commits that ${mission.branch} does not contain.`);
       }
 
-      const review = await store.readReview(mission.id);
-      if (!review) return fail("no-review", `Mission ${mission.id} has no review.`);
-      if (review.status === "hold" || review.status === "fix-then-merge") {
-        return fail("review-hold", `Review is ${review.status}.`);
+      let reviewBinding: ReviewBindingKind | undefined;
+      if (mission.kind === "artifact") {
+        const acceptance = mission.acceptance;
+        if (!acceptance || Array.isArray(acceptance)) {
+          return fail(
+            "no-acceptance",
+            `Artifact mission ${mission.id} has no acceptance; record one with TowerMission action "accept" before merging.`,
+          );
+        }
+        if (!mission.completionTip || missionTip !== mission.completionTip) {
+          return fail(
+            "tip-moved",
+            `Branch tip ${missionTip} moved after completion ${mission.completionTip ?? "(none)"} for artifact mission ${mission.id}.`,
+          );
+        }
+        if (acceptance.acceptanceTip !== mission.completionTip) {
+          return fail(
+            "completion-tip-mismatch",
+            `Acceptance tip ${acceptance.acceptanceTip} does not match completion tip ${mission.completionTip} for mission ${mission.id}.`,
+          );
+        }
+      } else {
+        const review = await store.readReview(mission.id);
+        if (!review) return fail("no-review", `Mission ${mission.id} has no review.`);
+        if (review.status === "hold" || review.status === "fix-then-merge") {
+          return fail("review-hold", `Review is ${review.status}.`);
+        }
+        if (review.status !== "clean") return fail("not-clean", `Review is ${review.status}.`);
+        if (review.merge !== "merge") return fail("review-not-approved", "Review did not approve a merge.");
+        if (missionTip !== mission.completionTip) return fail("tip-moved", `Branch tip ${missionTip} moved after completion.`);
+        reviewBinding = reviewBindingFor(mission, review.tip, missionTip);
+        if (reviewBinding === "stale-tip") {
+          return fail("tip-moved", `Review tip ${review.tip} does not match ${missionTip}.`);
+        }
       }
-      if (review.status !== "clean") return fail("not-clean", `Review is ${review.status}.`);
-      if (review.merge !== "merge") return fail("review-not-approved", "Review did not approve a merge.");
-      if (review.tip !== mission.completionTip) return fail("tip-moved", `Review tip ${review.tip} does not match ${mission.completionTip}.`);
-      if (missionTip !== mission.completionTip) return fail("tip-moved", `Branch tip ${missionTip} moved after completion.`);
 
-      const changed = (await git.changedFiles(baseTip, missionTip)).map(normalizeRepoPath);
-      const outside = changed.filter((path) => !isInScope(path, mission.scope));
+      const diffBase = await missionDiffBase(mission, baseTip, missionTip);
+      const scopeChanged = (await git.changedFiles(diffBase, missionTip)).map(normalizeRepoPath);
+      const outside = scopeChanged.filter((path) => !isInScope(path, mission.scope));
       if (outside.length > 0) {
         return fail("out-of-scope", `Out-of-scope files: ${outside.join(", ")}.`);
       }
@@ -1139,19 +1964,84 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("base-mismatch", `Main checkout is on ${currentBranch ?? "detached"}, expected ${state.base}.`);
       }
 
+      if (git.mergeInProgress && (await git.mergeInProgress(store.canonical))) {
+        return fail("repo-busy", `Main checkout ${store.canonical} already has a merge in progress.`);
+      }
+
+      const mergeTouched =
+        diffBase === baseTip
+          ? scopeChanged
+          : (await git.changedFiles(baseTip, missionTip)).map(normalizeRepoPath);
       const dirty = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath);
-      const collisions = dirty.filter((path) => changed.includes(path));
+      const collisions = dirty.filter((path) => mergeTouched.includes(path));
       if (collisions.length > 0) {
         return fail("base-dirty", `Uncommitted base changes would be overwritten: ${collisions.join(", ")}.`);
       }
 
+      const headBefore = await git.head(store.canonical);
+      const statusBefore = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath).sort();
+
       try {
-        await git.mergeNoFf(store.canonical, mission.branch, `merge: ${mission.id} ${mission.title}`);
+        await git.mergeNoFf(store.canonical, missionTip, `merge: ${mission.id} ${mission.title}`);
       } catch (error) {
-        await git.abortMerge(store.canonical);
-        const message = error instanceof Error ? error.message : String(error);
+        const message = errorMessage(error);
+        const inProgress = git.mergeInProgress ? await git.mergeInProgress(store.canonical) : true;
+        if (!inProgress) {
+          return fail("merge-failed", `Merge failed before a merge state was created: ${message}`);
+        }
+        let abortError: string | undefined;
+        try {
+          await git.abortMerge(store.canonical);
+        } catch (abortFailure) {
+          abortError = errorMessage(abortFailure);
+        }
+        let recovery: {
+          ok: boolean;
+          mergeInProgress?: boolean;
+          headAfter?: string;
+          statusAfter?: string[];
+          detail?: string;
+        };
+        try {
+          const stillInProgress = git.mergeInProgress ? await git.mergeInProgress(store.canonical) : false;
+          const headAfter = await git.head(store.canonical);
+          const statusAfter = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath).sort();
+          const statusSame =
+            statusAfter.length === statusBefore.length &&
+            statusAfter.every((path, index) => path === statusBefore[index]);
+          recovery = {
+            ok: !stillInProgress && headAfter === headBefore && statusSame,
+            mergeInProgress: stillInProgress,
+            headAfter,
+            statusAfter,
+          };
+        } catch (validationError) {
+          recovery = {
+            ok: false,
+            detail: errorMessage(validationError),
+          };
+        }
+        if (!recovery.ok) {
+          await store
+            .appendLog({
+              type: "merge-recovery-required",
+              missionID: mission.id,
+              abortError,
+              mergeInProgress: recovery.mergeInProgress,
+              headBefore,
+              headAfter: recovery.headAfter,
+              statusBefore,
+              statusAfter: recovery.statusAfter,
+              detail: recovery.detail,
+            })
+            .catch(() => undefined);
+          return fail(
+            "recovery-required",
+            `Merge failed and abort recovery could not be verified for ${mission.id}; inspect ${store.canonical} before retrying: ${message}`,
+          );
+        }
         const stillDirty = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath);
-        const stillColliding = stillDirty.filter((path) => changed.includes(path));
+        const stillColliding = stillDirty.filter((path) => mergeTouched.includes(path));
         if (stillColliding.length > 0) {
           return fail("base-dirty", `Uncommitted base changes would be overwritten: ${stillColliding.join(", ")}.`);
         }
@@ -1168,14 +2058,54 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         );
         await handOffToWorker(
           mission,
-          `Merge conflict for ${mission.id} on ${state.base}. TowerMerge aborted the merge. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again.`,
+          mission.kind === "artifact"
+            ? `Merge conflict for ${mission.id} on ${state.base}. TowerMerge aborted the merge. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again with keyArtifacts.`
+            : `Merge conflict for ${mission.id} on ${state.base}. TowerMerge aborted the merge. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again.`,
         );
         return fail("merge-conflict", `Merge conflict; merge was aborted: ${message}`);
       }
 
       const mergedTip = await git.head(store.canonical);
       if (!(await git.isAncestor(missionTip, mergedTip))) {
-        return fail("merge-postcondition", `Merge finished but ${missionTip} is not in ${mergedTip}.`);
+        await store
+          .appendLog({
+            type: "merge-postcondition",
+            missionID: mission.id,
+            missionTip,
+            mergedTip,
+          })
+          .catch(() => undefined);
+        try {
+          await notifyTower(
+            `Merge for ${mission.id} finished but ${missionTip} is not in ${mergedTip}; inspect ${store.canonical} before continuing.`,
+          );
+        } catch {
+          // Best-effort notification; the caller still receives recovery-required.
+        }
+        return fail(
+          "recovery-required",
+          `Merge finished but ${missionTip} is not in ${mergedTip}; mission ${mission.id} was not marked merged. Inspect ${store.canonical}.`,
+        );
+      }
+
+      const branchNow = await git.branchTip(mission.branch);
+      if (branchNow !== missionTip) {
+        await store
+          .appendLog({
+            type: "merge-advanced",
+            missionID: mission.id,
+            branch: mission.branch,
+            missionTip,
+            branchTip: branchNow,
+            mergedTip,
+          })
+          .catch(() => undefined);
+        return fail(
+          "tip-moved",
+          mission.kind === "artifact"
+            ? `Merged evaluated tip ${missionTip} for ${mission.id}, but branch ${mission.branch} advanced to ${branchNow}; run TowerRebase, then accept the new tip before merging.`
+            : `Merged evaluated tip ${missionTip} for ${mission.id}, but branch ${mission.branch} advanced to ${branchNow}; run TowerRebase, then review again before merging.`,
+        );
       }
 
       const updated: Mission = {
@@ -1190,9 +2120,17 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           await tx.writeMission(updated);
           tx.state.roster[mission.owner!] = { ...worker, status: "released" };
         },
-        { type: "mission-merged", missionID: mission.id, branch: mission.branch, mergedTip },
+        {
+          type: "mission-merged",
+          missionID: mission.id,
+          branch: mission.branch,
+          mergedTip,
+          kind: mission.kind,
+          ...(reviewBinding === "clean-rebase-waived" ? { review_waived: "yes" } : {}),
+        },
       );
       const advance = await advanceAfterMerge(mission.id, input.model);
+      await noteProgress();
       return {
         ok: true,
         message: `Merged ${mission.branch} into ${state.base} with --no-ff (${mergedTip}); newly ready=${advance.newlyReady.length}, spawned=${advance.spawned.length}.`,
@@ -1205,6 +2143,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
       const mission = await readMission(input.missionID);
       if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+      if (mission.kind === "survey") {
+        return fail("not-rebasable", `Mission ${mission.id} is a read-only survey and cannot be rebased.`);
+      }
       if (mission.base !== state.base) {
         return fail("base-mismatch", `Mission base ${mission.base} does not match Tower base ${state.base}.`);
       }
@@ -1223,14 +2164,16 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       const baseTip = await git.branchTip(state.base);
       const missionTip = await git.head(mission.worktree);
       if (await git.isAncestor(baseTip, missionTip)) {
+        await noteProgress();
         return { ok: true, message: `Mission ${mission.id} already contains ${state.base}.`, data: { mission, tip: missionTip } };
       }
+      const fromCommit = (await git.branchExists(mission.branch)) ? await git.branchTip(mission.branch) : missionTip;
 
       try {
         await git.rebase(mission.worktree, state.base);
       } catch (error) {
         await git.abortRebase(mission.worktree);
-        const message = error instanceof Error ? error.message : String(error);
+        const message = errorMessage(error);
         await store.transaction(
           async (tx) => {
             const current = (await tx.readMission(mission.id)) as Mission;
@@ -1244,37 +2187,61 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         );
         await handOffToWorker(
           mission,
-          `Rebase conflict for ${mission.id} onto ${state.base}. TowerRebase aborted the rebase. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again.`,
+          mission.kind === "artifact"
+            ? `Rebase conflict for ${mission.id} onto ${state.base}. TowerRebase aborted the rebase. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again with keyArtifacts.`
+            : `Rebase conflict for ${mission.id} onto ${state.base}. TowerRebase aborted the rebase. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again.`,
         );
         return fail("rebase-conflict", `Rebase conflict; rebase was aborted: ${message}`);
       }
 
       const newTip = await git.head(mission.worktree);
+      const problems: string[] = [];
+      if (!(await git.isClean(mission.worktree))) problems.push("the worktree is dirty");
+      if ((await git.currentBranch(mission.worktree)) !== mission.branch) {
+        problems.push("the mission branch is not checked out");
+      }
+      if ((await git.branchTip(mission.branch)) !== newTip) {
+        problems.push("the worktree HEAD and mission branch tip differ");
+      }
+      if (problems.length > 0) {
+        return fail(
+          "recovery-required",
+          `Rebase of ${mission.id} finished but postconditions failed (${problems.join("; ")}); no review waiver was recorded.`,
+        );
+      }
+      const isArtifact = mission.kind === "artifact";
+      const hadAcceptanceRecord = mission.acceptance !== undefined && !Array.isArray(mission.acceptance);
+      const rebaseWaivers: RebaseWaiver[] = [...(mission.rebaseWaivers ?? []), { fromCommit, toCommit: newTip }];
       const updated: Mission = {
         ...mission,
         completionTip: newTip,
         lastRebaseAt: now(),
+        ...(isArtifact ? {} : { rebaseWaivers }),
         updatedAt: now(),
       };
+      if (isArtifact && hadAcceptanceRecord) delete updated.acceptance;
       await store.transaction(
         async (tx) => {
-          const currentReview = await tx.readReview(mission.id);
-          if (currentReview) {
-            await tx.writeReview({
-              ...currentReview,
-              status: "hold",
-              merge: "hold",
-              findings: [...currentReview.findings, `review invalidated by rebase: old tip ${currentReview.tip}`],
-              completedAt: now(),
-            });
-          }
           await tx.writeMission(updated);
         },
-        { type: "mission-rebased", missionID: mission.id, tip: newTip },
+        {
+          type: "mission-rebased",
+          missionID: mission.id,
+          fromCommit,
+          toCommit: newTip,
+          tip: newTip,
+          kind: mission.kind,
+          ...(isArtifact ? { acceptanceCleared: hadAcceptanceRecord } : {}),
+        },
       );
+      await noteProgress();
       return {
         ok: true,
-        message: `Rebased ${mission.branch} onto ${state.base} at ${newTip}; the previous review is invalidated, request a new review.`,
+        message: isArtifact
+          ? hadAcceptanceRecord
+            ? `Rebased ${mission.branch} onto ${state.base} at ${newTip}; artifact acceptance was cleared and must be recorded again for the new tip.`
+            : `Rebased ${mission.branch} onto ${state.base} at ${newTip}; no artifact acceptance was recorded for the old tip, so accept the new tip before merging.`
+          : `Rebased ${mission.branch} onto ${state.base} at ${newTip}; conflict-free rebase waives the previous clean review.`,
         data: { mission: updated, tip: newTip },
       };
     },
@@ -1357,29 +2324,26 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         };
       }
 
+      const force = input.force ?? false;
       const removed: string[] = [];
       for (const { mission, review } of removable) {
         try {
           if (mission.worktree) {
             if (await git.isRegisteredWorktree(mission.worktree)) {
-              await removeOrMissing(worktree, mission.worktree, input.force ?? false, (directory) =>
-                git.isRegisteredWorktree(directory),
-              );
+              await removeOrMissing(worktree, git, mission.worktree, force);
             }
             removed.push(mission.worktree);
           }
           if (review?.worktree) {
             if (await git.isRegisteredWorktree(review.worktree)) {
-              await removeOrMissing(worktree, review.worktree, input.force ?? false, (directory) =>
-                git.isRegisteredWorktree(directory),
-              );
+              await removeOrMissing(worktree, git, review.worktree, force);
             }
             removed.push(review.worktree);
           }
         } catch (error) {
           return fail(
             "worktree-remove-failed",
-            `Could not remove a worktree: ${error instanceof Error ? error.message : String(error)}`,
+            `Could not remove a worktree: ${errorMessage(error)}`,
           );
         }
 
@@ -1402,19 +2366,18 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       for (const directory of orphans) {
         try {
           if (await git.isRegisteredWorktree(directory)) {
-            await removeOrMissing(worktree, directory, input.force ?? false, (path) =>
-              git.isRegisteredWorktree(path),
-            );
+            await removeOrMissing(worktree, git, directory, force);
           }
           removed.push(directory);
         } catch (error) {
           return fail(
             "worktree-remove-failed",
-            `Could not remove an orphan review worktree: ${error instanceof Error ? error.message : String(error)}`,
+            `Could not remove an orphan review worktree: ${errorMessage(error)}`,
           );
         }
       }
 
+      await noteProgress();
       return {
         ok: true,
         message: `Removed ${removed.length} worktree(s); branches and .tower/comms were retained. Tower stays on.`,
@@ -1444,7 +2407,13 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("reviewer-missing", `Reviewer ${review.reviewerSessionID} is not in the mission roster.`);
       }
 
-      if (sessions.interrupt) await sessions.interrupt(review.reviewerSessionID).catch(() => undefined);
+      if (sessions.interrupt) {
+        await store.updateState((current) => {
+          const entry = current.roster[review.reviewerSessionID!];
+          if (entry) entry.expectedInterrupt = "retry-review";
+        });
+        await sessions.interrupt(review.reviewerSessionID).catch(() => undefined);
+      }
       const timestamp = now();
       const retriedReview: ReviewFile = {
         ...review,
@@ -1456,7 +2425,15 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         async (tx) => {
           await tx.writeReview(retriedReview);
           await tx.writeMission(updated);
-          tx.state.roster[review.reviewerSessionID!] = { role: "reviewer", mission: mission.id, status: "active" };
+          const current = tx.state.roster[review.reviewerSessionID!];
+          tx.state.roster[review.reviewerSessionID!] = {
+            role: "reviewer",
+            mission: mission.id,
+            status: "active",
+            ...(current?.expectedInterrupt !== undefined
+              ? { expectedInterrupt: current.expectedInterrupt }
+              : {}),
+          };
         },
         { type: "review-retried", missionID: mission.id, round: review.round, reviewerSessionID: review.reviewerSessionID, retryCount: retriedReview.retryCount },
       );
@@ -1467,8 +2444,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           delivery: "steer",
         });
       } catch (error) {
-        return fail("reviewer-prompt-failed", error instanceof Error ? error.message : String(error));
+        return fail("reviewer-prompt-failed", errorMessage(error));
       }
+      await noteProgress();
       return {
         ok: true,
         message: `Retried review round ${review.round} for ${mission.id} with the existing reviewer session.`,
@@ -1495,12 +2473,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             roster.status = "released";
             roster.lifecycle = "paused";
             roster.lifecycleAt = timestamp;
+            if (sessions.interrupt) roster.expectedInterrupt = "pause";
           }
         },
         { type: "mission-paused", missionID: mission.id, sessionID: mission.owner },
       );
       if (sessions.interrupt) await sessions.interrupt(mission.owner).catch(() => undefined);
       await notifyTower(`Mission ${mission.id} paused; worker ${mission.owner} was interrupted.`);
+      await noteProgress();
       return { ok: true, message: `Paused ${mission.id}; its worker, branch, and worktree were retained.`, data: { mission: updated } };
     },
 
@@ -1513,6 +2493,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("terminal-mission", `Mission ${mission.id} is already ${mission.status}.`);
       }
       const review = await store.readReview(mission.id);
+      const sessionsToStop = new Set<string>();
+      if (mission.owner) sessionsToStop.add(mission.owner);
+      if (review?.status === "pending" && review.reviewerSessionID) sessionsToStop.add(review.reviewerSessionID);
       const timestamp = now();
       const updated: Mission = { ...mission, status: "abandoned", updatedAt: timestamp };
       try {
@@ -1539,6 +2522,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
                 status: "released",
                 lifecycle: "mission-abandoned",
                 lifecycleAt: timestamp,
+                ...(sessions.interrupt && sessionsToStop.has(sessionID)
+                  ? { expectedInterrupt: "abandon" as const }
+                  : {}),
               };
             }
           },
@@ -1548,16 +2534,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("terminal-mission:")) {
           return fail("terminal-mission", error.message.slice("terminal-mission:".length).trim());
         }
-        return fail("store-error", error instanceof Error ? error.message : String(error));
+        return fail("store-error", errorMessage(error));
       }
 
-      const sessionsToStop = new Set<string>();
-      if (mission.owner) sessionsToStop.add(mission.owner);
-      if (review?.status === "pending" && review.reviewerSessionID) sessionsToStop.add(review.reviewerSessionID);
       for (const sessionID of sessionsToStop) {
         if (sessions.interrupt) await sessions.interrupt(sessionID).catch(() => undefined);
       }
       await notifyTower(`Mission ${mission.id} abandoned; branch ${mission.branch} and worktrees were retained.`);
+      await noteProgress();
       return { ok: true, message: `Abandoned ${mission.id}; branch and worktrees were retained.`, data: { mission: updated } };
     },
 
@@ -1583,6 +2567,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("worker-running", `Worker ${mission.owner} is still running.`);
       }
       if (sessions.interrupt) {
+        await store.updateState((current) => {
+          const roster = current.roster[mission.owner!];
+          if (roster) roster.expectedInterrupt = "resume";
+        });
         await sessions.interrupt(mission.owner).catch(() => undefined);
       }
       const timestamp = now();
@@ -1592,10 +2580,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           await tx.writeMission(updated);
           const roster = tx.state.roster[mission.owner!];
           if (roster) {
+            const expectedInterrupt = roster.expectedInterrupt;
             roster.status = "active";
-            delete roster.lifecycle;
-            delete roster.lifecycleAt;
-            delete roster.lifecycleDetail;
+            clearRosterLifecycle(roster);
+            if (expectedInterrupt !== undefined) roster.expectedInterrupt = expectedInterrupt;
           }
         },
         { type: "mission-resumed", missionID: mission.id, sessionID: mission.owner, previousStatus: mission.status },
@@ -1603,41 +2591,164 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         await sessions.prompt({ sessionID: mission.owner, text: resumeBrief(updated), delivery: "steer" });
       } catch (error) {
-        return fail("resume-failed", error instanceof Error ? error.message : String(error));
+        return fail("resume-failed", errorMessage(error));
       }
+      await noteProgress();
       return { ok: true, message: `Resumed worker ${mission.owner} for ${mission.id}.`, data: { mission: updated } };
     },
 
     async mission(input) {
-      if (input.action === "review" && input.missionID) {
-        return this.requestReview({ missionID: input.missionID, model: input.model });
+      const action = input.action;
+      if (action !== undefined && !MISSION_ACTIONS.includes(action)) {
+        return fail("invalid-action", `Unknown mission action: ${String(action)}.`);
       }
-      if (input.action === "resume" && input.missionID) {
-        return this.resume({ missionID: input.missionID });
+      if (action !== "steer" && typeof input.text === "string" && input.text.trim() !== "") {
+        return fail("invalid-input", 'text is only supported with action "steer".');
       }
-      if (input.action === "pause" && input.missionID) {
-        return this.pause({ missionID: input.missionID });
-      }
-      if (input.action === "abandon" && input.missionID) {
-        return this.abandon({ missionID: input.missionID });
-      }
-      if (input.action === "retry-review" && input.missionID) {
-        return this.retryReview({ missionID: input.missionID });
-      }
-      if ((input.action === "steer" || input.action === "status" || input.action === undefined) && input.text && input.missionID) {
+      if (action === "transcript") {
+        if (!input.missionID) return fail("missing-mission", "Mission id is required for action transcript.");
         const mission = await readMission(input.missionID);
         if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
         if (!mission.owner) return fail("no-worker", `Mission ${mission.id} has no worker session.`);
+        if (!sessions.transcript) {
+          return fail("transcript-unavailable", "Session transcript inspection is not available.");
+        }
+        let lines: string[];
+        try {
+          lines = await sessions.transcript(mission.owner);
+        } catch (error) {
+          return fail(
+            "transcript-failed",
+            `Could not read transcript for ${mission.owner}: ${errorMessage(error)}`,
+          );
+        }
+        return {
+          ok: true,
+          message: `Transcript for ${mission.id} (${mission.owner}): ${lines.length} line(s).`,
+          data: { missionID: mission.id, sessionID: mission.owner, lines },
+        };
+      }
+      if (action === "inbox") {
+        const allMessages = await store.listInbox();
+        const unread = allMessages.filter((message) => !message.read).length;
+        const messages = allMessages.slice(-MAX_INBOX_MESSAGES);
+        return {
+          ok: true,
+          message: `${allMessages.length} inbox message(s), ${unread} unread.`,
+          data: { unread, total: allMessages.length, messages },
+        };
+      }
+      if (action === "inbox-ack") {
+        const messageID = input.messageID?.trim() ?? "";
+        if (messageID === "") return fail("missing-message", "messageID is required for action inbox-ack.");
+        if (!SAFE_ID_PATTERN.test(messageID)) {
+          return fail("invalid-input", `Invalid messageID: ${messageID}`);
+        }
+        const found = await store.markInboxRead(messageID);
+        if (!found) return fail("not-found", `Inbox message not found: ${messageID}`);
+        const unread = (await store.listInbox()).filter((message) => !message.read).length;
+        return {
+          ok: true,
+          message: `Acknowledged inbox message ${messageID}; ${unread} unread remain.`,
+          data: { id: messageID, unread },
+        };
+      }
+      if (action === "accept") {
+        const state = await readState();
+        if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
+        if (!input.missionID) return fail("missing-mission", "Mission id is required for action accept.");
+        const mission = await readMission(input.missionID);
+        if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+        if (mission.kind !== "artifact") {
+          return fail("not-artifact", `Mission ${mission.id} is ${mission.kind}, not an artifact mission.`);
+        }
+        if (mission.status !== "completed") return fail("not-completed", `Mission ${mission.id} is ${mission.status}.`);
+        const acceptanceTip = typeof input.acceptanceTip === "string" ? input.acceptanceTip.trim() : "";
+        if (acceptanceTip === "") return fail("missing-acceptance-tip", "acceptanceTip is required for action accept.");
+        if (!(await git.branchExists(mission.branch))) {
+          return fail("tip-moved", `Mission ${mission.id} branch ${mission.branch} does not exist.`);
+        }
+        const branchTip = await git.branchTip(mission.branch);
+        if (branchTip !== mission.completionTip) {
+          return fail(
+            "tip-moved",
+            `Branch ${mission.branch} is at ${branchTip}, but mission ${mission.id} completed at ${mission.completionTip ?? "(none)"}.`,
+          );
+        }
+        if (acceptanceTip !== mission.completionTip) {
+          return fail(
+            "completion-tip-mismatch",
+            `acceptanceTip ${acceptanceTip} does not match completion tip ${mission.completionTip} for mission ${mission.id}.`,
+          );
+        }
+        const summary = typeof input.summary === "string" ? input.summary.trim() : "";
+        const acceptance: ArtifactAcceptance = {
+          acceptanceTip,
+          acceptedAt: now(),
+          ...(summary ? { summary } : {}),
+        };
+        const updated: Mission = { ...mission, acceptance, updatedAt: now() };
+        await store.transaction(
+          async (tx) => {
+            await tx.writeMission(updated);
+          },
+          {
+            type: "artifact-accepted",
+            missionID: mission.id,
+            acceptanceTip,
+            ...(summary ? { summary } : {}),
+          },
+        );
+        await noteProgress();
+        return {
+          ok: true,
+          message: `Accepted artifact mission ${mission.id} at tip ${acceptanceTip}.`,
+          data: { mission: updated, acceptance },
+        };
+      }
+      if (action === "review" || action === "resume" || action === "pause" || action === "abandon" || action === "retry-review") {
+        if (!input.missionID) return fail("missing-mission", `Mission id is required for action ${action}.`);
+        if (action === "review") return this.requestReview({ missionID: input.missionID, model: input.model });
+        if (action === "resume") return this.resume({ missionID: input.missionID });
+        if (action === "pause") return this.pause({ missionID: input.missionID });
+        if (action === "abandon") return this.abandon({ missionID: input.missionID });
+        return this.retryReview({ missionID: input.missionID });
+      }
+      if (action === "steer") {
+        if (!input.missionID) return fail("missing-mission", "Mission id is required for action steer.");
+        if (typeof input.text !== "string" || input.text.trim() === "") {
+          return fail("missing-text", "A non-empty steering text is required.");
+        }
+        const mission = await readMission(input.missionID);
+        if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+        if (mission.status !== "active" && mission.status !== "blocked") {
+          return fail(
+            "not-steerable",
+            `Mission ${mission.id} is ${mission.status}; only active or blocked missions can be steered.`,
+          );
+        }
+        if (!mission.owner) return fail("no-worker", `Mission ${mission.id} has no worker session.`);
+        const state = await readState();
+        const roster = state?.roster[mission.owner];
+        if (!roster || roster.role !== "worker") {
+          return fail("no-worker", `Mission ${mission.id} has no worker roster entry.`);
+        }
+        try {
+          await sessions.prompt({ sessionID: mission.owner, text: input.text, delivery: "steer" });
+        } catch (error) {
+          return fail(
+            "worker-prompt-failed",
+            `Worker session ${mission.owner} for ${mission.id} could not be prompted: ${errorMessage(error)}`,
+          );
+        }
         await store.updateState((state) => {
           const entry = state.roster[mission.owner!];
           if (entry) {
             entry.status = "active";
-            delete entry.lifecycle;
-            delete entry.lifecycleAt;
-            delete entry.lifecycleDetail;
+            clearRosterLifecycle(entry);
           }
         });
-        await sessions.prompt({ sessionID: mission.owner, text: input.text, delivery: "steer" });
+        await noteProgress();
         return { ok: true, message: `Sent steering message to the worker for ${mission.id}.` };
       }
       if (input.missionID) {
@@ -1660,7 +2771,6 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     },
 
     async finalize(input) {
-      if (!ticketGraph) return fail("ticket-graph-off", "Enable the ticketGraph plugin option before finalizing.");
       const state = await readState();
       if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
       const open = await openMissions();
@@ -1681,6 +2791,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         } else {
           const closed = await closeFinalTickets(existing);
           if (!closed.ok) return closed;
+          await noteProgress();
           return {
             ok: true,
             message: `Final review ${closed.data.status}; tickets closed=${closed.data.ticketsClosed}.`,
@@ -1692,6 +2803,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (!inspected.ok) return inspected;
       const { targetTip, integrationTip } = inspected.data;
       if (existing && sameReviewBinding(existing, { target: input.target, targetTip, integrationTip })) {
+        await noteProgress();
         return {
           ok: true,
           message: `Final review is already ${existing.status} for ${input.target} at ${integrationTip}.`,
@@ -1704,13 +2816,13 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         reviewerSessionID = await sessions.create({
           agent,
-          model: input.model ?? options.model,
+          model: options.reviewerModel ?? input.model ?? options.model,
           directory: store.canonical,
           title: `Tower final review ${input.target}`,
-          permissions: REVIEWER_PERMISSIONS,
+          permissions: FINAL_REVIEWER_PERMISSIONS,
         });
       } catch (error) {
-        return fail("final-reviewer-session-failed", error instanceof Error ? error.message : String(error));
+        return fail("final-reviewer-session-failed", errorMessage(error));
       }
       const pending: FinalReviewRecord = {
         target: input.target,
@@ -1732,16 +2844,17 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           { type: "final-review-requested", target: input.target, targetTip, integrationTip, reviewerSessionID },
         );
       } catch (error) {
-        return fail("store-error", error instanceof Error ? error.message : String(error));
+        return fail("store-error", errorMessage(error));
       }
       try {
         await sessions.prompt({
           sessionID: reviewerSessionID,
-          text: finalReviewerBrief(pending, state.base, missions.flatMap((mission) => mission.acceptance ?? [])),
+          text: finalReviewerBrief(pending, state.base, finalAcceptance(missions)),
         });
       } catch (error) {
-        return fail("final-reviewer-prompt-failed", error instanceof Error ? error.message : String(error));
+        return fail("final-reviewer-prompt-failed", errorMessage(error));
       }
+      await noteProgress();
       return {
         ok: true,
         message: `Started final review of ${input.target}..${integrationTip} in read-only session ${reviewerSessionID}.`,
@@ -1750,8 +2863,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     },
 
     async submitFinalReview(input) {
-      if (!ticketGraph) return fail("ticket-graph-off", "Enable the ticketGraph plugin option before submitting a final review.");
       if (input.status !== "clean" && input.status !== "hold") return fail("invalid-verdict", "Final review status must be clean or hold.");
+      const validated = validateFindings(input.findings ?? []);
+      if (!validated.ok) return fail("invalid-findings", validated.message);
+      const findings = validated.findings;
       const state = await readState();
       if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
       const review = state.finalReview;
@@ -1770,7 +2885,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         ...review,
         status: input.status,
         summary: input.summary,
-        findings: input.findings ?? [],
+        findings,
         reviewedAt: now(),
       };
       try {
@@ -1789,12 +2904,13 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("no-pending-final-review:")) {
           return fail("no-pending-final-review", error.message.slice("no-pending-final-review:".length).trim());
         }
-        return fail("store-error", error instanceof Error ? error.message : String(error));
+        return fail("store-error", errorMessage(error));
       }
       if (completed.status === "clean") {
         const closed = await closeFinalTickets(completed);
         if (!closed.ok) return closed;
         await notifyTower(`Final review clean for ${completed.target} at ${completed.integrationTip}; closed ${closed.data.closedTickets.length} ticket(s).`);
+        await noteProgress();
         return {
           ok: true,
           message: `Final review clean; closed ${closed.data.closedTickets.length} local ticket(s).`,
@@ -1802,11 +2918,246 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         };
       }
       await notifyTower(`Final review hold for ${completed.target} at ${completed.integrationTip}: ${completed.summary ?? ""}`.trim());
+      await noteProgress();
       return {
         ok: true,
         message: `Final review hold; local tickets were retained.`,
         data: await finalizeData(completed),
       };
+    },
+
+    async reconcile() {
+      const state = await readState();
+      if (!state || state.mode !== "on") {
+        pendingGaps.clear();
+        alertedGaps.clear();
+        return {
+          ok: true,
+          message: "Tower is off; reconcile skipped.",
+          data: { gaps: [], woke: false, skipped: "mode-off" },
+        };
+      }
+      const owner = state.ownerSessionID;
+      if (!owner) {
+        pendingGaps.clear();
+        alertedGaps.clear();
+        return {
+          ok: true,
+          message: "Tower has no owner session; reconcile skipped.",
+          data: { gaps: [], woke: false, skipped: "no-owner" },
+        };
+      }
+      if (await inspectRunningSafely(owner)) {
+        pendingGaps.clear();
+        return {
+          ok: true,
+          message: `Owner session ${owner} is running; reconcile skipped.`,
+          data: { gaps: [], woke: false, skipped: "owner-running" },
+        };
+      }
+
+      const current = options.now?.() ?? new Date();
+      const nowMs = current.getTime();
+      const timestamp = current.toISOString();
+      const missions = (await store.listMissions()) as Mission[];
+      const missionByID = new Map(missions.map((mission) => [mission.id, mission]));
+      const running = new Map<string, boolean>();
+      const runningOf = async (sessionID: string): Promise<boolean> => {
+        if (!running.has(sessionID)) running.set(sessionID, await inspectRunningSafely(sessionID));
+        return running.get(sessionID)!;
+      };
+
+      const gaps: ReconcileGap[] = [];
+      for (const mission of missions) {
+        if (mission.status === "active" && mission.owner && state.roster[mission.owner]) {
+          if (!(await runningOf(mission.owner))) {
+            gaps.push({
+              key: `worker-ended:${mission.id}`,
+              reason: "ended-without-complete",
+              missionID: mission.id,
+              sessionID: mission.owner,
+            });
+          }
+        }
+        if (mission.status === "completed") {
+          const review = await store.readReview(mission.id);
+          if (review?.status === "pending" && review.reviewerSessionID && state.roster[review.reviewerSessionID]) {
+            if (!(await runningOf(review.reviewerSessionID))) {
+              gaps.push({
+                key: `reviewer-ended:${mission.id}`,
+                reason: "ended-without-review",
+                missionID: mission.id,
+                sessionID: review.reviewerSessionID,
+              });
+            }
+          }
+        }
+      }
+      for (const [sessionID, entry] of Object.entries(state.roster)) {
+        if (
+          !isRosterDeathWarning(
+            entry,
+            (missionID) => missionByID.get(missionID)?.status,
+            (status) => store.isTerminalMission(status),
+          )
+        ) {
+          continue;
+        }
+        gaps.push({
+          key: `died:${sessionID}`,
+          reason: "died",
+          ...(entry.mission ? { missionID: entry.mission } : {}),
+          sessionID,
+        });
+      }
+
+      const currentKeys = new Set(gaps.map((gap) => gap.key));
+      for (const key of Array.from(pendingGaps.keys())) {
+        if (!currentKeys.has(key)) pendingGaps.delete(key);
+      }
+      for (const key of Array.from(alertedGaps)) {
+        if (!currentKeys.has(key)) alertedGaps.delete(key);
+      }
+
+      // Two-tick confirmation: keep the pending entry until a wake is actually
+      // delivered. Skips (backoff/paused) and notify failures must not promote
+      // the gap to alerted, otherwise a persistent gap could never wake again.
+      const confirmed: ReconcileGap[] = [];
+      for (const gap of gaps) {
+        if (alertedGaps.has(gap.key)) continue;
+        const fingerprint = gapFingerprint(gap);
+        if (pendingGaps.get(gap.key) === fingerprint) {
+          confirmed.push(gap);
+        } else {
+          pendingGaps.set(gap.key, fingerprint);
+        }
+      }
+
+      if (confirmed.length === 0) {
+        return {
+          ok: true,
+          message: gaps.length > 0 ? `${gaps.length} gap(s) pending confirmation.` : "No reconcile gaps.",
+          data: { gaps: [], woke: false },
+        };
+      }
+
+      const backoffUntil = state.autoWake?.backoffUntil;
+      const backoffUntilMs = typeof backoffUntil === "string" ? Date.parse(backoffUntil) : NaN;
+      if (Number.isFinite(backoffUntilMs) && nowMs < backoffUntilMs) {
+        return {
+          ok: true,
+          message: `Auto-wake is in backoff until ${backoffUntil}.`,
+          data: { gaps: confirmed, woke: false, skipped: "backoff" },
+        };
+      }
+
+      const consecutive = state.autoWake?.consecutive ?? 0;
+      let retryAfterCooldown = false;
+      if (consecutive >= MAX_AUTO_WAKES) {
+        const pausedAtMs =
+          typeof state.autoWake?.pausedAt === "string" ? Date.parse(state.autoWake.pausedAt) : NaN;
+        if (!Number.isFinite(pausedAtMs)) {
+          const pausedEvent: Record<string, unknown> = { type: "auto-wake-paused", gaps: confirmed };
+          await store.updateState(
+            (currentState) => {
+              const prev = currentState.autoWake ?? {};
+              const latestConsecutive = prev.consecutive ?? consecutive;
+              currentState.autoWake = {
+                ...prev,
+                consecutive: latestConsecutive,
+                pausedAt: prev.pausedAt ?? timestamp,
+              };
+              pausedEvent.consecutive = latestConsecutive;
+            },
+            pausedEvent,
+          );
+          return {
+            ok: true,
+            message: `Auto-wake paused after ${consecutive} wake(s) without progress.`,
+            data: { gaps: confirmed, woke: false, skipped: "paused" },
+          };
+        }
+        if (nowMs - pausedAtMs < AUTO_WAKE_COOLDOWN_MS) {
+          return {
+            ok: true,
+            message: `Auto-wake paused until ${new Date(pausedAtMs + AUTO_WAKE_COOLDOWN_MS).toISOString()}.`,
+            data: { gaps: confirmed, woke: false, skipped: "paused" },
+          };
+        }
+        retryAfterCooldown = true;
+      }
+
+      try {
+        await notifyTower(autoWakeDigest(confirmed));
+      } catch (error) {
+        for (const gap of confirmed) pendingGaps.delete(gap.key);
+        return fail(
+          "notify-failed",
+          `Auto-wake notification failed: ${errorMessage(error)}`,
+        );
+      }
+
+      for (const gap of confirmed) {
+        pendingGaps.delete(gap.key);
+        alertedGaps.add(gap.key);
+        while (alertedGaps.size > RECONCILE_ALERT_CAP) {
+          const oldest = alertedGaps.values().next().value;
+          if (oldest === undefined) break;
+          alertedGaps.delete(oldest);
+        }
+      }
+      const wakeEvent: Record<string, unknown> = { type: "auto-wake", gaps: confirmed };
+      let nextConsecutive = 0;
+      await store.updateState(
+        (currentState) => {
+          const latest = currentState.autoWake ?? {};
+          nextConsecutive = retryAfterCooldown ? MAX_AUTO_WAKES : (latest.consecutive ?? 0) + 1;
+          const next: TowerAutoWakeState = {
+            ...latest,
+            consecutive: nextConsecutive,
+            lastWakeAt: timestamp,
+          };
+          delete next.pausedAt;
+          delete next.backoffUntil;
+          delete next.backoffKind;
+          delete next.backoffFailures;
+          currentState.autoWake = next;
+          wakeEvent.consecutive = nextConsecutive;
+        },
+        wakeEvent,
+      );
+      return {
+        ok: true,
+        message: `Auto-wake notified the owner about ${confirmed.length} gap(s).`,
+        data: { gaps: confirmed, woke: true },
+      };
+    },
+
+    async noteWakeFailure(message: string, retryAfterMs?: number) {
+      const kind = classifyWakeFailure(message);
+      if (!kind) return;
+      const state = await readState();
+      if (!state || state.mode !== "on") return;
+      const current = options.now?.() ?? new Date();
+      const parsedRetryAfter = retryAfterMs ?? parseRetryAfterMs(message);
+      const event: Record<string, unknown> = { type: "auto-wake-backoff", kind };
+      await store.updateState(
+        (currentState) => {
+          const failures = (currentState.autoWake?.backoffFailures ?? 0) + 1;
+          const delayMs = wakeBackoffDelayMs(kind, failures, parsedRetryAfter);
+          const backoffUntil = new Date(current.getTime() + delayMs).toISOString();
+          currentState.autoWake = {
+            ...(currentState.autoWake ?? {}),
+            backoffKind: kind,
+            backoffFailures: failures,
+            backoffUntil,
+          };
+          event.failures = failures;
+          event.delayMs = delayMs;
+          event.backoffUntil = backoffUntil;
+        },
+        event,
+      );
     },
 
     async status() {

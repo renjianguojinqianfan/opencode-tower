@@ -2,8 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ALL_TOWER_TOOLS } from "../src/roles";
 import { TowerStore } from "../src/store";
-import { requireTowerOwner } from "../src/tools";
+import { registerTowerTools, requireTowerOwner } from "../src/tools";
 
 const dirs: string[] = [];
 
@@ -41,5 +42,162 @@ describe("Tower tool ownership", () => {
     });
 
     await expect(requireTowerOwner(tower, "ses_a")).resolves.toBeUndefined();
+  });
+});
+
+describe("Tower tool schemas", () => {
+  test("review and final review findings accept string or structured finding objects", async () => {
+    const tower = await store();
+    const tools = new Map<string, { input: Record<string, unknown> }>();
+    await registerTowerTools(
+      {
+        session: { get: async () => ({ model: undefined }) },
+        tool: {
+          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
+            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+        },
+      } as never,
+      { mission: {} as never, store: tower },
+    );
+
+    for (const name of ["TowerReview", "TowerFinalReview"]) {
+      const input = tools.get(name)!.input as {
+        properties: { findings: { type: string; items: { oneOf: unknown[] } } };
+      };
+      expect(input.properties.findings.type).toBe("array");
+      expect(input.properties.findings.items.oneOf).toEqual([
+        { type: "string" },
+        {
+          type: "object",
+          properties: {
+            type: { type: "string", enum: ["bug", "improve", "vuln", "idea"] },
+            title: { type: "string" },
+            severity: { type: "string" },
+            summary: { type: "string" },
+            location: { type: "string" },
+            details: { type: "string" },
+            suggestedFix: { type: "string" },
+          },
+          required: ["type", "title"],
+          additionalProperties: false,
+        },
+      ]);
+    }
+  });
+
+  test("registers all 15 Tower tools including TowerSend and TowerFinding", async () => {
+    const tower = await store();
+    const tools = new Map<string, { input: Record<string, unknown> }>();
+    await registerTowerTools(
+      {
+        session: { get: async () => ({ model: undefined }) },
+        tool: {
+          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
+            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+        },
+      } as never,
+      { mission: {} as never, store: tower },
+    );
+
+    expect(tools.size).toBe(15);
+    for (const name of ALL_TOWER_TOOLS) expect(tools.has(name)).toBe(true);
+    const sendInput = tools.get("TowerSend")!.input as { required: string[]; additionalProperties: boolean };
+    expect(sendInput.required).toEqual(["subject", "body"]);
+    expect(sendInput.additionalProperties).toBe(false);
+    const findingInput = tools.get("TowerFinding")!.input as {
+      required: string[];
+      additionalProperties: boolean;
+    };
+    expect(findingInput.required).toEqual(["type", "title", "details"]);
+    expect(findingInput.additionalProperties).toBe(false);
+  });
+
+  test("artifact schemas accept kind, keyArtifacts, and TowerMission accept fields", async () => {
+    const tower = await store();
+    const tools = new Map<string, { input: Record<string, unknown>; execute: (input: unknown, context: { sessionID: string }) => Promise<unknown> }>();
+    const calls: Array<{ name: string; input: unknown }> = [];
+    await registerTowerTools(
+      {
+        session: { get: async () => ({ model: undefined }) },
+        tool: {
+          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
+            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+        },
+      } as never,
+      {
+        mission: {
+          complete: async (input: unknown) => {
+            calls.push({ name: "complete", input });
+            return { ok: true, message: "completed" };
+          },
+          mission: async (input: unknown) => {
+            calls.push({ name: "mission", input });
+            return { ok: true, message: "accepted" };
+          },
+        } as never,
+        store: tower,
+      },
+    );
+
+    const planInput = tools.get("TowerPlan")!.input as {
+      properties: { missions: { items: { properties: { kind: { enum: string[] } } } } };
+    };
+    expect(planInput.properties.missions.items.properties.kind.enum).toEqual(["build", "survey", "artifact"]);
+    const itemsInput = tools.get("TowerPlanItems")!.input as {
+      properties: { items: { items: { properties: { kind: { enum: string[] } } } } };
+    };
+    expect(itemsInput.properties.items.items.properties.kind.enum).toEqual(["build", "survey", "artifact"]);
+
+    const missionInput = tools.get("TowerMission")!.input as {
+      properties: { action: { enum: string[] }; acceptanceTip: unknown; summary: unknown };
+    };
+    expect(missionInput.properties.action.enum).toContain("accept");
+    expect(missionInput.properties.acceptanceTip).toEqual({ type: "string" });
+    expect(missionInput.properties.summary).toEqual({ type: "string" });
+
+    const completeInput = tools.get("TowerComplete")!.input as {
+      required: string[];
+      properties: { keyArtifacts: { type: string; items: { type: string } } };
+    };
+    expect(completeInput.required).toEqual(["missionID", "summary", "tasksDone"]);
+    expect(completeInput.properties.keyArtifacts).toEqual({
+      type: "array",
+      items: { type: "string" },
+    });
+
+    await tower.updateState((state) => {
+      state.mode = "on";
+      state.ownerSessionID = "ses_a";
+    });
+    await tools.get("TowerComplete")!.execute(
+      { missionID: "a1", summary: "ready", tasksDone: ["t1"], keyArtifacts: ["dist/bundle.txt"] },
+      { sessionID: "ses_a" },
+    );
+    await tools.get("TowerMission")!.execute(
+      { missionID: "a1", action: "accept", acceptanceTip: "tip:a1", summary: "looks good" },
+      { sessionID: "ses_a" },
+    );
+    expect(calls).toEqual([
+      {
+        name: "complete",
+        input: {
+          sessionID: "ses_a",
+          missionID: "a1",
+          summary: "ready",
+          tasksDone: ["t1"],
+          keyArtifacts: ["dist/bundle.txt"],
+        },
+      },
+      {
+        name: "mission",
+        input: {
+          missionID: "a1",
+          action: "accept",
+          acceptanceTip: "tip:a1",
+          summary: "looks good",
+          model: undefined,
+        },
+      },
+    ]);
   });
 });

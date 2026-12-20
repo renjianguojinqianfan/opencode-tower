@@ -45,8 +45,12 @@ _避免_：worker
 _避免_：task、job
 
 **Mission kind**：
-`build`（代码 diff + 独立 review）、`survey`（只读）或 `artifact`（人工验收）。当前只实现 build。
+`build`（代码 diff + 独立 review）、`survey`（只读、零改动、merge noop）或 `artifact`（提交交付物 + 整 tip 验收）。
 _避免_：type
+
+**Artifact mission**：
+`kind: "artifact"` 的 mission：worker 提交交付物并在 `TowerComplete` 带非空 `keyArtifacts`（仓库内相对路径、在 scope 内、在 branch diff 中、tip 上是 blob）；controller 用 `TowerMission action:"accept"` 把 `acceptance.acceptanceTip` 绑定到 `completionTip` 验收整个 tip。新提交移动 branch tip 或 `TowerRebase` 更新 `completionTip` 后旧验收失效（rebase 清除 `acceptance`，需重新 accept）；merge 门禁不要求 review，独立 review 仅 advisory。
+_避免_：asset mission、artifact approval
 
 **Base**：
 Tower 把 mission 合并回去的本地分支。
@@ -57,11 +61,11 @@ mission 分支末端的 commit SHA。
 _避免_：head
 
 **Review**：
-绑定到具体 tip 的结论；只有 `clean` 且 `merge` 才批准。
+绑定到具体 tip 的结论；对 build mission，只有 `clean` 且 `merge` 才批准；对 artifact mission，独立 review 只是 advisory，merge 门禁要求的是 tip 绑定的 artifact acceptance。
 _避免_：approval
 
 **Merge gate**：
-合并 mission 分支前按顺序检查的前置条件集合。
+合并 mission 分支前按顺序检查的前置条件集合；artifact mission 用 tip 绑定的 acceptance 替代 build 的 clean review / waiver 检查。
 _避免_：review gate
 
 **Deps**：
@@ -75,6 +79,10 @@ _避免_：deps
 **Spawn**：
 创建 mission worktree/branch 及其 worker 会话。
 _避免_：launch
+
+**Spawn base（spawnBase）**：
+spawn 时主 checkout 有未提交改动（排除 `.tower` 与 gitignored 文件）而生成的 WIP snapshot commit；mission 分支以它为第一个 commit，它只是基础提交，不算 mission 自身提交，主 checkout/index/HEAD 保持不变。
+_避免_：base snapshot、WIP branch
 
 **Worktree**：
 专属于一个 mission 的 Git worktree，或一个 detached review worktree。
@@ -95,4 +103,38 @@ _避免_：session list
 **State**：
 作为协议事实源的 `.tower/comms` 文件。
 _避免_：storage
+
+**死亡诊断（Death diagnostics）**：
+会话 `failed` / `interrupted` 时写在 roster 上的 `diedAt` / `deathStatus` / `deathReason`；重新激活时清除。
+_避免_：crash log
+
+**Reconcile 巡检**：
+canonical location 插件实例按间隔扫描 mission/review/roster，找出 worker/reviewer 已结束但未完成或已死亡的 gap；两 tick 确认后才唤醒 owner。
+_避免_：watchdog、health check
+
+**Auto-wake**：
+reconcile 确认 gap 后通过 synthetic 消息唤醒空闲 owner；不代替 ack，也不直接恢复 worker。
+_避免_：auto-resume
+
+**Wake backoff**：
+owner 自动唤醒后的执行因 provider overload 或 quota 失败时，按指数退避推迟下一次自动唤醒。
+_避免_：retry delay
+
+### Findings、历史与 Inbox
+
+**Finding（结构化 finding）**：
+review、final review 或 `TowerFinding` 记录的结构化问题，字段为 `type`（`bug` / `improve` / `vuln` / `idea`）、`title` 及可选 `severity` / `summary` / `location` / `details` / `suggestedFix`；旧字符串 finding 仍兼容，展示时用 `formatFinding`。
+_避免_：note、comment
+
+**Review history（review 历史）**：
+每轮完成 review 的归档文件 `.tower/comms/reviews/history/<missionID>-r<round>.json`；下一轮 reviewer brief 带最近最多 5 轮。
+_避免_：review log、audit trail
+
+**Inbox**：
+`.tower/comms/inbox/*.json` 中由 active roster 成员通过 `TowerSend` 发给 Tower controller 的消息；controller 用 `TowerMission action:"inbox"` 读取、`action:"inbox-ack"` 确认。
+_避免_：chat、mailbox
+
+**Recorded finding**：
+`TowerFinding` 写入 `.tower/comms/findings/*.json` 的结构化 finding 记录；不写 inbox、不通知 controller。
+_避免_：inbox message、review finding
 

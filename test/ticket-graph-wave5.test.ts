@@ -199,13 +199,111 @@ async function finalize(service: MissionService, target = "target"): Promise<Fin
 }
 
 describe("ticket graph finalize", () => {
-  test("ticket-graph mode is required", async () => {
-    const { service } = await harness({ ticketGraph: false });
+  test("default build mode finalizes and keeps non-ticket missions retained", async () => {
+    const { service, store, sessions } = await harness({ ticketGraph: false });
+    const planned = await service.plan({
+      missions: [{ id: "alpha", title: "Alpha", scope: ["src/alpha.ts"], tasks: ["implement alpha"] }],
+    });
+    expect(planned.ok).toBe(true);
+    await store.transaction(async (tx) => {
+      const alpha = (await tx.readMission("alpha")) as Mission;
+      await tx.writeMission({ ...alpha, status: "merged", mergedTip: "integration-tip" });
+    });
 
-    const result = await service.finalize({ target: "target" });
+    const pending = await finalize(service);
+    expect(pending.finalReview.status).toBe("pending");
+    expect(sessions.created).toHaveLength(1);
+    expect(await store.readMission("alpha")).toMatchObject({ status: "merged" });
+    expect((await store.readMission("alpha"))?.ticketStatus).toBeUndefined();
 
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.reason).toBe("ticket-graph-off");
+    const submitted = await service.submitFinalReview({
+      sessionID: pending.finalReview.reviewerSessionID!,
+      status: "clean",
+    });
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok || !submitted.data) return;
+    expect(submitted.data.finalReview).toMatchObject({ ticketsClosed: true, closedTickets: [] });
+    expect(submitted.data.report).toMatchObject({ merged: ["alpha"], abandoned: [], status: "clean" });
+    expect(submitted.data.report.tickets).toEqual([
+      { missionID: "alpha", status: "retained" },
+    ]);
+    expect((await store.readMission("alpha"))?.ticketStatus).toBeUndefined();
+  });
+
+  test("repeated finalize without ticket missions does not rewrite state or append closeout logs", async () => {
+    const { service, store } = await harness({ ticketGraph: false });
+    await service.plan({
+      missions: [{ id: "alpha", title: "Alpha", scope: ["src/alpha.ts"], tasks: ["implement alpha"] }],
+    });
+    await store.transaction(async (tx) => {
+      const alpha = (await tx.readMission("alpha")) as Mission;
+      await tx.writeMission({ ...alpha, status: "merged", mergedTip: "integration-tip" });
+    });
+    const pending = await finalize(service);
+    const submitted = await service.submitFinalReview({
+      sessionID: pending.finalReview.reviewerSessionID!,
+      status: "clean",
+    });
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok || !submitted.data) return;
+
+    const logBefore = await readFile(store.paths.log, "utf8");
+    const stateBefore = await readFile(store.paths.state, "utf8");
+    expect(logBefore.match(/final-tickets-closed/g)).toHaveLength(1);
+
+    const repeated = await finalize(service);
+    expect(repeated.finalReview).toEqual(submitted.data.finalReview);
+    expect(repeated.report).toEqual(submitted.data.report);
+    expect(await readFile(store.paths.log, "utf8")).toBe(logBefore);
+    expect(await readFile(store.paths.state, "utf8")).toBe(stateBefore);
+  });
+
+  test("mixed ticket-backed and plain build missions close only ticket-backed missions", async () => {
+    const closes: string[] = [];
+    const adapter: TicketCloseAdapter = {
+      async close(input) {
+        closes.push(input.missionID);
+      },
+    };
+    const { service, store } = await harness({ closeTicket: adapter });
+    expect(
+      (
+        await service.planItems({
+          items: [{ id: "alpha", title: "Alpha", acceptance: ["alpha works"], scope: ["src/alpha.ts"] }],
+          apply: true,
+        })
+      ).ok,
+    ).toBe(true);
+    expect(
+      (
+        await service.plan({
+          missions: [{ id: "plain", title: "Plain build", scope: ["src/plain.ts"], tasks: ["implement plain"] }],
+        })
+      ).ok,
+    ).toBe(true);
+    await store.transaction(async (tx) => {
+      for (const id of ["alpha", "plain"]) {
+        const mission = (await tx.readMission(id)) as Mission;
+        await tx.writeMission({ ...mission, status: "merged", mergedTip: "integration-tip" });
+      }
+    });
+
+    const pending = await finalize(service);
+    const submitted = await service.submitFinalReview({
+      sessionID: pending.finalReview.reviewerSessionID!,
+      status: "clean",
+    });
+
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok || !submitted.data) return;
+    expect(closes).toEqual(["alpha"]);
+    expect(submitted.data.finalReview).toMatchObject({ ticketsClosed: true, closedTickets: ["alpha"] });
+    expect(submitted.data.report.tickets).toEqual([
+      { missionID: "alpha", ticketID: "alpha", status: "closed" },
+      { missionID: "plain", status: "retained" },
+    ]);
+    expect(await store.readMission("alpha")).toMatchObject({ ticketStatus: "closed" });
+    expect((await store.readMission("plain"))?.ticketStatus).toBeUndefined();
   });
 
   test("open missions are listed and no reviewer is created", async () => {
@@ -287,13 +385,16 @@ describe("ticket graph finalize", () => {
     expect(sessions.created).toHaveLength(1);
     expect(sessions.prompts).toHaveLength(1);
     expect(sessions.created[0]).toMatchObject({ directory: store.canonical, title: "Tower final review target" });
-    expect(sessions.created[0]!.permissions).toEqual(
+    const finalReviewerPermissions = sessions.created[0]!.permissions;
+    expect(finalReviewerPermissions).toEqual(
       expect.arrayContaining([
         { action: "edit", resource: "*", effect: "deny" },
         { action: "TowerFinalize", resource: "*", effect: "deny" },
+        { action: "TowerReview", resource: "*", effect: "deny" },
         { action: "subagent", resource: "*", effect: "deny" },
       ]),
     );
+    expect(finalReviewerPermissions.some((rule) => rule.action === "TowerFinalReview")).toBe(false);
     expect(sessions.prompts[0]!.text).toContain("git diff target..integration-tip");
     expect(sessions.prompts[0]!.text).toContain("TowerFinalReview");
     const status = await service.status();
