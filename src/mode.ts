@@ -2,6 +2,7 @@ import type { GitPort } from "./git";
 import type { FinalReviewRecord, MissionFile, RosterEntry, TowerState } from "./store";
 import { TowerStore } from "./store";
 import { missionFrontier, missionGraphState, nextFrontierWave, towerGraphCounts, type GraphMission } from "./graph";
+import { isRosterDeathWarning } from "./mission";
 
 export type { GitPort } from "./git";
 
@@ -220,15 +221,13 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
       const ownerSessionID = state?.ownerSessionID ?? null;
       const missionStatusByID = new Map(missions.map((mission) => [mission.id, mission.status]));
       const deathWarnings = Object.entries(state?.roster ?? {})
-        .filter(([, entry]) => {
-          if (entry.role !== "worker" && entry.role !== "reviewer") return false;
-          if (typeof entry.diedAt !== "string" || entry.diedAt.length === 0) return false;
-          if (typeof entry.mission === "string" && entry.mission.length > 0) {
-            const status = missionStatusByID.get(entry.mission);
-            if (status !== undefined && store.isTerminalMission(status)) return false;
-          }
-          return true;
-        })
+        .filter(([, entry]) =>
+          isRosterDeathWarning(
+            entry,
+            (missionID) => missionStatusByID.get(missionID),
+            (status) => store.isTerminalMission(status),
+          ),
+        )
         .slice(0, 10)
         .map(
           ([sessionID, entry]) =>

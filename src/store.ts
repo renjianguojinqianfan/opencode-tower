@@ -484,11 +484,17 @@ export class TowerStore {
     if (!Number.isInteger(review.round) || review.round < 1) {
       throw new Error(`invalid review round: ${String(review.round)}`);
     }
-    await mkdir(this.paths.reviewHistory, { recursive: true });
-    await writeJsonAtomic(
-      join(this.paths.reviewHistory, `${review.missionID}-r${review.round}.json`),
-      review,
-    );
+    await mkdir(this.paths.comms, { recursive: true });
+    const release = await this.acquireLock();
+    try {
+      await mkdir(this.paths.reviewHistory, { recursive: true });
+      await writeJsonAtomic(
+        join(this.paths.reviewHistory, `${review.missionID}-r${review.round}.json`),
+        review,
+      );
+    } finally {
+      await release();
+    }
   }
 
   private async listJsonFiles(directory: string): Promise<string[]> {
@@ -535,8 +541,14 @@ export class TowerStore {
 
   async writeInbox(message: InboxMessage): Promise<void> {
     if (!SAFE_ID_PATTERN.test(message.id)) throw new Error(`invalid inbox id: ${message.id}`);
-    await mkdir(this.paths.inbox, { recursive: true });
-    await writeJsonAtomic(join(this.paths.inbox, `${message.id}.json`), message);
+    await mkdir(this.paths.comms, { recursive: true });
+    const release = await this.acquireLock();
+    try {
+      await mkdir(this.paths.inbox, { recursive: true });
+      await writeJsonAtomic(join(this.paths.inbox, `${message.id}.json`), message);
+    } finally {
+      await release();
+    }
   }
 
   async listInbox(): Promise<InboxMessage[]> {
@@ -558,10 +570,16 @@ export class TowerStore {
     if (!SAFE_ID_PATTERN.test(id)) return false;
     const target = join(this.paths.inbox, `${id}.json`);
     try {
-      const result = await readJsonFile(target);
-      if (result.kind !== "ok" || !isValidInboxShape(result.value) || result.value.id !== id) return false;
-      if (!result.value.read) await writeJsonAtomic(target, { ...result.value, read: true });
-      return true;
+      await mkdir(this.paths.comms, { recursive: true });
+      const release = await this.acquireLock();
+      try {
+        const result = await readJsonFile(target);
+        if (result.kind !== "ok" || !isValidInboxShape(result.value) || result.value.id !== id) return false;
+        if (!result.value.read) await writeJsonAtomic(target, { ...result.value, read: true });
+        return true;
+      } finally {
+        await release();
+      }
     } catch {
       return false;
     }
@@ -569,8 +587,14 @@ export class TowerStore {
 
   async writeFinding(record: StoredFinding): Promise<void> {
     if (!SAFE_ID_PATTERN.test(record.id)) throw new Error(`invalid finding id: ${record.id}`);
-    await mkdir(this.paths.findings, { recursive: true });
-    await writeJsonAtomic(join(this.paths.findings, `${record.id}.json`), record);
+    await mkdir(this.paths.comms, { recursive: true });
+    const release = await this.acquireLock();
+    try {
+      await mkdir(this.paths.findings, { recursive: true });
+      await writeJsonAtomic(join(this.paths.findings, `${record.id}.json`), record);
+    } finally {
+      await release();
+    }
   }
 
   async listFindings(): Promise<StoredFinding[]> {

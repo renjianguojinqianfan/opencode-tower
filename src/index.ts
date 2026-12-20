@@ -373,9 +373,10 @@ export default Plugin.define({
         const current = (await store.readMission(entry.mission)) as Mission | undefined;
         const review = await store.readReview(entry.mission);
         if (current && review) {
+          const history = await store.listReviewHistory(current.id).catch(() => []);
           event.system.push({
             type: "text",
-            text: `Tower reviewer briefing:\n${reviewerBrief(current, review, current.base)}`,
+            text: `Tower reviewer briefing:\n${reviewerBrief(current, review, current.base, history)}`,
           });
         }
       }

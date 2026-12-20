@@ -269,6 +269,67 @@ test("context hook exposes only the role-appropriate Tower tool", async () => {
   }
 }, 30000);
 
+test("context hook injects recent review history into the reviewer brief", async () => {
+  const loaded = await load();
+  try {
+    const store = new TowerStore(loaded.dir);
+    await store.updateState((state) => {
+      state.roster["ses_review"] = { role: "reviewer", mission: "m1", status: "active" };
+    });
+    await store.transaction(async (tx) => {
+      await tx.writeMission({
+        id: "m1",
+        title: "Alpha",
+        status: "completed",
+        kind: "build",
+        base: "main",
+        branch: "feat/alpha",
+        slug: "alpha",
+        scope: ["src/a.ts"],
+        deps: [],
+        tasks: [{ id: "t1", text: "implement alpha", done: true }],
+        context: "",
+        notes: [],
+        blockers: [],
+        completionTip: "tip-2",
+        completionReport: "done",
+        reviewRound: 2,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        worktree: null,
+        owner: null,
+      });
+      await tx.writeReview({
+        missionID: "m1",
+        tip: "tip-2",
+        status: "pending",
+        merge: null,
+        reviewerSessionID: "ses_review",
+        round: 2,
+        findings: [],
+      });
+    });
+    await store.archiveReview({
+      missionID: "m1",
+      tip: "tip-1",
+      status: "hold",
+      merge: "hold",
+      reviewerSessionID: "ses_old",
+      round: 1,
+      findings: [],
+      summary: "fix the edge",
+    });
+
+    const event = await loaded.context("ses_review", [...ALL_TOWER_TOOLS]);
+    const brief = event.system.find((entry) => entry.text.includes("Tower reviewer briefing"))?.text ?? "";
+    expect(brief).toContain("Previous review rounds:");
+    expect(brief).toContain("- Round 1: hold — fix the edge");
+    expect(brief).toContain("Findings: (none)");
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
 test("TowerSend and TowerFinding work for active roster workers without owner access", async () => {
   const loaded = await load();
   try {

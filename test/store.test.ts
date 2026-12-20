@@ -429,6 +429,57 @@ describe("TowerStore", () => {
     await expect(store.writeFinding({ ...finding, id: "../escape" })).rejects.toThrow("invalid finding id");
   });
 
+  test("comms writes and inbox read-modify-write acquire the store lock", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir, {
+      isPidAlive: () => true,
+      staleLockMs: 1_000,
+      lockTimeoutMs: 50,
+    });
+    const review = {
+      missionID: "m1",
+      tip: "tip-1",
+      status: "clean" as const,
+      merge: "merge" as const,
+      reviewerSessionID: "ses_r",
+      round: 1,
+      findings: [],
+    };
+    const message: InboxMessage = {
+      id: "m-1",
+      from: "ses_worker",
+      fromRole: "worker",
+      subject: "subject",
+      body: "body",
+      sentAt: "2026-01-01T00:00:00.000Z",
+      read: false,
+    };
+    const finding: StoredFinding = {
+      id: "f-1",
+      from: "ses_worker",
+      fromRole: "worker",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      type: "bug",
+      title: "Broken edge",
+      details: "details",
+    };
+    await store.archiveReview(review);
+    await store.writeInbox(message);
+    await store.writeFinding(finding);
+    await mkdir(store.paths.comms, { recursive: true });
+    await writeFile(store.paths.lock, JSON.stringify({ pid: 424_242, at: Date.now() }), "utf8");
+
+    await expect(store.archiveReview({ ...review, round: 2 })).rejects.toThrow(/tower-lock-timeout/);
+    await expect(store.writeInbox({ ...message, id: "m-2" })).rejects.toThrow(/tower-lock-timeout/);
+    await expect(store.writeFinding({ ...finding, id: "f-2" })).rejects.toThrow(/tower-lock-timeout/);
+    expect(await store.markInboxRead("m-1")).toBe(false);
+    expect((await store.listInbox())[0]?.read).toBe(false);
+
+    await unlink(store.paths.lock);
+    expect(await store.markInboxRead("m-1")).toBe(true);
+    expect((await store.listInbox())[0]?.read).toBe(true);
+  });
+
   test("refuses to recover corrupt state when backup fails and the source remains", async () => {
     const dir = await tempDir();
     const store = new TowerStore(dir, {

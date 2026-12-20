@@ -326,6 +326,20 @@ export function needsWorkerConflictResolution(mission: Mission): boolean {
   return mission.status === "blocked" && mission.blockers.some(isConflictBlocker);
 }
 
+export function isRosterDeathWarning(
+  entry: Pick<RosterEntry, "role" | "mission" | "diedAt">,
+  missionStatusOf: (missionID: string) => string | undefined,
+  isTerminal: (status: string) => boolean,
+): boolean {
+  if (entry.role !== "worker" && entry.role !== "reviewer") return false;
+  if (typeof entry.diedAt !== "string" || entry.diedAt.length === 0) return false;
+  if (typeof entry.mission === "string" && entry.mission.length > 0) {
+    const status = missionStatusOf(entry.mission);
+    if (status !== undefined && isTerminal(status)) return false;
+  }
+  return true;
+}
+
 async function removeOrMissing(
   port: WorktreePort,
   git: Pick<GitPort, "isRegisteredWorktree">,
@@ -384,6 +398,11 @@ function briefHeader(mission: Mission): string {
 }
 
 export function workerBrief(mission: Mission): string {
+  const buildOnSnapshot = mission.spawnBase
+    ? [
+        `- Your branch starts from snapshot commit ${mission.spawnBase.slice(0, 7)}: the base checkout's uncommitted changes (WIP), captured at spawn so you can build on them. That commit is your foundation — never revert, amend, or claim it as your own work; your own commits go on top of it.`,
+      ]
+    : [];
   if (mission.kind === "survey") {
     return [
       "You are the Tower worker for this read-only survey mission.",
@@ -410,11 +429,7 @@ export function workerBrief(mission: Mission): string {
       briefHeader(mission),
       "",
       "Rules:",
-      ...(mission.spawnBase
-        ? [
-            `- Your branch starts from snapshot commit ${mission.spawnBase.slice(0, 7)}: the base checkout's uncommitted changes (WIP), captured at spawn so you can build on them. That commit is your foundation — never revert, amend, or claim it as your own work; your own commits go on top of it.`,
-          ]
-        : []),
+      ...buildOnSnapshot,
       "- Work only inside the mission worktree and the listed scope.",
       "- Do not spawn subagents and do not ask the user questions.",
       "- Do not merge or rebase; only Tower does that.",
@@ -429,11 +444,7 @@ export function workerBrief(mission: Mission): string {
     briefHeader(mission),
     "",
     "Rules:",
-    ...(mission.spawnBase
-      ? [
-          `- Your branch starts from snapshot commit ${mission.spawnBase.slice(0, 7)}: the base checkout's uncommitted changes (WIP), captured at spawn so you can build on them. That commit is your foundation — never revert, amend, or claim it as your own work; your own commits go on top of it.`,
-        ]
-      : []),
+    ...buildOnSnapshot,
     "- Work only inside the mission worktree and the listed scope.",
     "- Do not spawn subagents and do not ask the user questions.",
     "- Do not merge or rebase; only Tower does that.",
@@ -770,6 +781,8 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
   }
 
   async function noteProgress(): Promise<void> {
+    pendingGaps.clear();
+    alertedGaps.clear();
     try {
       const state = await readState();
       const autoWake = state?.autoWake;
@@ -1207,9 +1220,15 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       const state = await readState();
       if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
       const entry = state.roster[input.sessionID];
-      if (!entry || (entry.role !== "worker" && entry.role !== "reviewer") || !entry.mission) {
+      const isFinalReviewer =
+        entry?.role === "reviewer" &&
+        !entry.mission &&
+        state.finalReview?.status === "pending" &&
+        state.finalReview.reviewerSessionID === input.sessionID;
+      if (!entry || (entry.role !== "worker" && entry.role !== "reviewer") || (!entry.mission && !isFinalReviewer)) {
         return fail("not-roster", `Session ${input.sessionID} is not a Tower worker or reviewer.`);
       }
+      const rosterMissionID = entry.mission ?? "final-review";
       if (
         input.state === "interrupted" &&
         typeof entry.expectedInterrupt === "string" &&
@@ -1223,20 +1242,23 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           {
             type: "session-lifecycle-expected-interrupt",
             sessionID: input.sessionID,
-            missionID: entry.mission,
+            missionID: rosterMissionID,
             expected: entry.expectedInterrupt,
           },
         );
-        return { ok: true, message: `Ignored expected interrupt for ${entry.mission}.` };
+        return { ok: true, message: `Ignored expected interrupt for ${rosterMissionID}.` };
       }
-      const mission = await readMission(entry.mission);
+      const mission = entry.mission ? await readMission(entry.mission) : undefined;
       const isDeath = input.state === "failed" || input.state === "interrupted";
       if (!isDeath) {
+        if (isFinalReviewer) {
+          return { ok: true, message: "No lifecycle update is needed for the final reviewer." };
+        }
         if (!mission) return fail("not-found", `Mission not found: ${entry.mission}`);
         const expectsCompletion = entry.role === "worker" ? mission.status === "active" : mission.status === "completed";
         if (!expectsCompletion) return { ok: true, message: "No lifecycle update is needed." };
       }
-      const missionID = mission?.id ?? entry.mission;
+      const missionID = mission?.id ?? rosterMissionID;
       let lifecycle: NonNullable<RosterEntry["lifecycle"]>;
       if (input.state === "idle") {
         lifecycle = entry.role === "worker" ? "idle-without-complete" : "idle-without-review";
@@ -1260,6 +1282,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             roster.diedAt = now();
             roster.deathStatus = input.state;
             if (input.detail !== undefined) roster.deathReason = input.detail.slice(0, 500);
+            delete roster.expectedInterrupt;
           }
         },
         { type: "session-lifecycle", sessionID: input.sessionID, missionID, lifecycle, detail: input.detail },
@@ -1496,10 +1519,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           }
         }
       } else {
-        let commitBase = mission.base;
-        if (mission.spawnBase && (await git.isAncestor(mission.spawnBase, worktreeTip))) {
-          commitBase = mission.spawnBase;
-        }
+        const commitBase = await missionDiffBase(mission, mission.base, worktreeTip);
         if (!(await git.hasCommitsSince(commitBase, mission.worktree))) {
           return fail("no-commits", `No commits since ${commitBase}.`);
         }
@@ -2083,8 +2103,8 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail(
           "tip-moved",
           mission.kind === "artifact"
-            ? `Merged evaluated tip ${missionTip} for ${mission.id}, but branch ${mission.branch} advanced to ${branchNow}; run TowerRebase, then complete and accept the new tip before merging.`
-            : `Merged evaluated tip ${missionTip} for ${mission.id}, but branch ${mission.branch} advanced to ${branchNow}; run TowerRebase, then complete and review again before merging.`,
+            ? `Merged evaluated tip ${missionTip} for ${mission.id}, but branch ${mission.branch} advanced to ${branchNow}; run TowerRebase, then accept the new tip before merging.`
+            : `Merged evaluated tip ${missionTip} for ${mission.id}, but branch ${mission.branch} advanced to ${branchNow}; run TowerRebase, then review again before merging.`,
         );
       }
 
@@ -2387,7 +2407,6 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("reviewer-missing", `Reviewer ${review.reviewerSessionID} is not in the mission roster.`);
       }
 
-      const willInterrupt = Boolean(sessions.interrupt);
       if (sessions.interrupt) {
         await store.updateState((current) => {
           const entry = current.roster[review.reviewerSessionID!];
@@ -2406,11 +2425,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         async (tx) => {
           await tx.writeReview(retriedReview);
           await tx.writeMission(updated);
+          const current = tx.state.roster[review.reviewerSessionID!];
           tx.state.roster[review.reviewerSessionID!] = {
             role: "reviewer",
             mission: mission.id,
             status: "active",
-            ...(willInterrupt ? { expectedInterrupt: "retry-review" } : {}),
+            ...(current?.expectedInterrupt !== undefined
+              ? { expectedInterrupt: current.expectedInterrupt }
+              : {}),
           };
         },
         { type: "review-retried", missionID: mission.id, round: review.round, reviewerSessionID: review.reviewerSessionID, retryCount: retriedReview.retryCount },
@@ -2558,9 +2580,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           await tx.writeMission(updated);
           const roster = tx.state.roster[mission.owner!];
           if (roster) {
+            const expectedInterrupt = roster.expectedInterrupt;
             roster.status = "active";
             clearRosterLifecycle(roster);
-            if (sessions.interrupt) roster.expectedInterrupt = "resume";
+            if (expectedInterrupt !== undefined) roster.expectedInterrupt = expectedInterrupt;
           }
         },
         { type: "mission-resumed", missionID: mission.id, sessionID: mission.owner, previousStatus: mission.status },
@@ -2631,6 +2654,8 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         };
       }
       if (action === "accept") {
+        const state = await readState();
+        if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
         if (!input.missionID) return fail("missing-mission", "Mission id is required for action accept.");
         const mission = await readMission(input.missionID);
         if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
@@ -2970,15 +2995,13 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       }
       for (const [sessionID, entry] of Object.entries(state.roster)) {
         if (
-          (entry.role !== "worker" && entry.role !== "reviewer") ||
-          typeof entry.diedAt !== "string" ||
-          entry.diedAt.length === 0
+          !isRosterDeathWarning(
+            entry,
+            (missionID) => missionByID.get(missionID)?.status,
+            (status) => store.isTerminalMission(status),
+          )
         ) {
           continue;
-        }
-        if (entry.mission) {
-          const mission = missionByID.get(entry.mission);
-          if (mission && store.isTerminalMission(mission.status)) continue;
         }
         gaps.push({
           key: `died:${sessionID}`,

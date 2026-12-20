@@ -1006,6 +1006,20 @@ describe("mission service", () => {
     expect(log).toContain('"acceptanceTip":"tip:a1"');
   });
 
+  test("artifact accept is refused while Tower is off", async () => {
+    const { store, service, git } = await harness();
+    await service.plan({ missions: [ARTIFACT_MISSION] });
+    const completed = await artifactCompleted(service, store, git);
+    await store.updateState((state) => {
+      state.mode = "off";
+    });
+
+    expect(
+      await service.mission({ missionID: "a1", action: "accept", acceptanceTip: completed.completed.tip }),
+    ).toMatchObject({ ok: false, reason: "mode-off" });
+    expect((await store.readMission("a1"))?.acceptance).toBeUndefined();
+  });
+
   test("artifact acceptance is tip-bound: new commits and rebase require fresh acceptance", async () => {
     const { store, service, git } = await harness();
     await service.plan({ missions: [ARTIFACT_MISSION] });
@@ -2133,6 +2147,29 @@ describe("mission service", () => {
     expect(notifications).toHaveLength(2);
   });
 
+  test("progress clears in-memory alerted gaps so a persistent gap re-confirms", async () => {
+    const { service, sessions, notifications } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error("spawn failed");
+    const worker = spawned.data.sessionID;
+    sessions.live.set("ses_tower", false);
+    sessions.live.set(worker, false);
+
+    await service.reconcile();
+    expect(await service.reconcile()).toMatchObject({ ok: true, data: { woke: true } });
+    expect(notifications).toHaveLength(1);
+
+    const progressed = await service.plan({
+      missions: [{ id: "extra", title: "extra work", scope: ["src/extra.ts"], tasks: ["implement extra"] }],
+    });
+    expect(progressed.ok).toBe(true);
+
+    expect(await service.reconcile()).toMatchObject({ ok: true, data: { gaps: [], woke: false } });
+    expect(await service.reconcile()).toMatchObject({ ok: true, data: { woke: true } });
+    expect(notifications).toHaveLength(2);
+  });
+
   test("reconcile pauses after 8 wakes without progress and retries after the cooldown", async () => {
     let current = Date.parse("2026-01-01T00:00:00.000Z");
     const { service, store, sessions, notifications } = await harness({ now: () => new Date(current) });
@@ -3093,9 +3130,32 @@ describe("mission service", () => {
     expect(result).toMatchObject({ ok: false, reason: "tip-moved" });
     if (!result.ok) {
       expect(result.message).toContain("TowerRebase");
-      expect(result.message).toContain("review");
+      expect(result.message).toContain("run TowerRebase, then review again before merging");
+      expect(result.message).not.toContain("complete");
     }
     const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.status).toBe("completed");
+    expect(mission.mergedAt).toBeUndefined();
+    expect(await readFile(store.paths.log, "utf8")).toContain("merge-advanced");
+  });
+
+  test("artifact merge reports tip-moved with an accept hint when the branch advances during merge", async () => {
+    const { service, store, git } = await harness();
+    await service.plan({ missions: [ARTIFACT_MISSION] });
+    await acceptedArtifact(service, store, git);
+    const originalMerge = git.mergeNoFf.bind(git);
+    git.mergeNoFf = async (cwd, ref, message) => {
+      await originalMerge(cwd, ref, message);
+      git.branchTips.set("feat/release-bundle", "advanced-tip");
+    };
+
+    const result = await service.merge({ missionID: "a1" });
+    expect(result).toMatchObject({ ok: false, reason: "tip-moved" });
+    if (!result.ok) {
+      expect(result.message).toContain("run TowerRebase, then accept the new tip before merging");
+      expect(result.message).not.toContain("complete");
+    }
+    const mission = (await store.readMission("a1")) as Mission;
     expect(mission.status).toBe("completed");
     expect(mission.mergedAt).toBeUndefined();
     expect(await readFile(store.paths.log, "utf8")).toContain("merge-advanced");
@@ -3607,6 +3667,99 @@ describe("mission service", () => {
     expect(await service.finalize({ target: "main" })).toMatchObject({ ok: false, reason: "mode-off" });
   });
 
+  test("final reviewer failure records death diagnostics and reconcile died gap", async () => {
+    const { service, store, git, sessions, notifications } = await harness();
+    await service.plan({
+      missions: [{ id: "m1", title: "mission one", scope: ["src/one.ts"], tasks: ["implement one"] }],
+    });
+    await reviewedMission(service, store, git, "m1");
+    expect((await service.merge({ missionID: "m1" })).ok).toBe(true);
+    git.branchTips.set("main", "merge-tip");
+    git.branches.add("target");
+    git.branchTips.set("target", "target-tip");
+    const started = await service.finalize({ target: "target" });
+    if (!started.ok || !started.data) throw new Error(started.message);
+    const reviewerID = started.data.finalReview.reviewerSessionID!;
+    expect((await store.readState())?.roster[reviewerID]).toMatchObject({
+      role: "reviewer",
+      mission: null,
+      status: "active",
+    });
+
+    expect(await service.lifecycle({ sessionID: reviewerID, state: "idle" })).toMatchObject({ ok: true });
+    let entry = (await store.readState())?.roster[reviewerID];
+    expect(entry?.diedAt).toBeUndefined();
+
+    expect(
+      await service.lifecycle({ sessionID: reviewerID, state: "failed", detail: "final boom" }),
+    ).toMatchObject({ ok: true });
+    entry = (await store.readState())?.roster[reviewerID];
+    expect(entry).toMatchObject({
+      role: "reviewer",
+      mission: null,
+      status: "released",
+      lifecycle: "execution-failed",
+      deathStatus: "failed",
+      deathReason: "final boom",
+    });
+    expect(entry?.diedAt).toBeTruthy();
+    expect(entry?.expectedInterrupt).toBeUndefined();
+
+    const mode = createTowerMode({ store, git, isSessionActive: async () => false });
+    const status = await mode.status();
+    expect(status.deathWarnings?.some((line) => line.includes(reviewerID) && line.includes("final boom"))).toBe(true);
+    const log = await readFile(store.paths.log, "utf8");
+    expect(log).toContain('"missionID":"final-review"');
+    expect(notifications.some((text) => text.includes(`Session ${reviewerID} for final-review: execution-failed.`))).toBe(true);
+
+    sessions.live.set("ses_tower", false);
+    expect(await service.reconcile()).toMatchObject({ ok: true, data: { gaps: [], woke: false } });
+    const confirmed = await service.reconcile();
+    expect(confirmed.ok && confirmed.data?.woke).toBe(true);
+    if (!confirmed.ok || !confirmed.data) throw new Error("reconcile failed");
+    expect(confirmed.data.gaps.map((gap) => gap.key)).toContain(`died:${reviewerID}`);
+  });
+
+  test("final reviewer failure after submission is ignored and records no death gap", async () => {
+    const { service, store, git, sessions, notifications } = await harness();
+    await service.plan({
+      missions: [{ id: "m1", title: "mission one", scope: ["src/one.ts"], tasks: ["implement one"] }],
+    });
+    await reviewedMission(service, store, git, "m1");
+    expect((await service.merge({ missionID: "m1" })).ok).toBe(true);
+    git.branchTips.set("main", "merge-tip");
+    git.branches.add("target");
+    git.branchTips.set("target", "target-tip");
+    const started = await service.finalize({ target: "target" });
+    if (!started.ok || !started.data) throw new Error(started.message);
+    const reviewerID = started.data.finalReview.reviewerSessionID!;
+    const submitted = await service.submitFinalReview({
+      sessionID: reviewerID,
+      status: "hold",
+      summary: "regression",
+      findings: ["needs work"],
+    });
+    expect(submitted.ok).toBe(true);
+
+    expect(
+      await service.lifecycle({ sessionID: reviewerID, state: "failed", detail: "late failure" }),
+    ).toMatchObject({ ok: false, reason: "not-roster" });
+    const entry = (await store.readState())?.roster[reviewerID];
+    expect(entry).toMatchObject({ role: "reviewer", mission: null, status: "released" });
+    expect(entry?.diedAt).toBeUndefined();
+    expect(entry?.deathStatus).toBeUndefined();
+    expect(entry?.deathReason).toBeUndefined();
+
+    const mode = createTowerMode({ store, git, isSessionActive: async () => false });
+    const status = await mode.status();
+    expect(status.deathWarnings?.some((line) => line.includes(reviewerID))).toBeFalsy();
+    expect(notifications.some((text) => text.includes("late failure"))).toBe(false);
+
+    sessions.live.set("ses_tower", false);
+    expect(await service.reconcile()).toMatchObject({ ok: true, data: { gaps: [], woke: false } });
+    expect(await service.reconcile()).toMatchObject({ ok: true, data: { gaps: [], woke: false } });
+  });
+
   test("configured workerModel and reviewerModel override the owner model for spawn, review, and finalize", async () => {
     const workerModel: SessionModel = { providerID: "provider", id: "worker-model", variant: "high" };
     const reviewerModel: SessionModel = { providerID: "provider", id: "reviewer-model", variant: "low" };
@@ -4006,6 +4159,51 @@ describe("mission service", () => {
     expect(entry?.diedAt).toBeUndefined();
     expect(entry?.deathStatus).toBeUndefined();
     expect(entry?.expectedInterrupt).toBeUndefined();
+  });
+
+  test("retryReview does not re-attach expectedInterrupt consumed during the interrupt", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerID = request.data.sessionID;
+    const review = await store.readReview("t1");
+    if (!review) throw new Error("missing review");
+    await store.transaction(async (tx) => {
+      await tx.writeReview({ ...review, requestedAt: "2025-01-01T00:00:00.000Z" });
+    });
+    const interrupt = sessions.interrupt.bind(sessions);
+    sessions.interrupt = async (sessionID) => {
+      await interrupt(sessionID);
+      await service.lifecycle({ sessionID, state: "interrupted", detail: "consumed early" });
+    };
+
+    expect(await service.mission({ missionID: "t1", action: "retry-review" })).toMatchObject({ ok: true });
+    const entry = (await store.readState())?.roster[reviewerID];
+    expect(entry).toMatchObject({ role: "reviewer", mission: "t1", status: "active" });
+    expect(entry?.expectedInterrupt).toBeUndefined();
+    expect(entry?.diedAt).toBeUndefined();
+  });
+
+  test("resume does not re-attach expectedInterrupt consumed during the interrupt", async () => {
+    const { service, store, sessions } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const workerID = spawned.data.sessionID;
+    sessions.live.set(workerID, false);
+    const interrupt = sessions.interrupt.bind(sessions);
+    sessions.interrupt = async (sessionID) => {
+      await interrupt(sessionID);
+      await service.lifecycle({ sessionID, state: "interrupted", detail: "consumed early" });
+    };
+
+    expect(await service.mission({ missionID: "t1", action: "resume" })).toMatchObject({ ok: true });
+    const entry = (await store.readState())?.roster[workerID];
+    expect(entry).toMatchObject({ role: "worker", mission: "t1", status: "active" });
+    expect(entry?.expectedInterrupt).toBeUndefined();
+    expect(entry?.diedAt).toBeUndefined();
   });
 
   test("spawn re-dispatch clears old owner death diagnostics and reconcile gaps", async () => {
