@@ -21,7 +21,7 @@
 8. **worker 拓扑有硬限制。** `session.create({ parentID })` 的 child location 强制等于 parent；worker 在 worktree 里使用 top-level session（E2E 已验证）；child 后 `session.move` 仍未验证。插件必须在 worktree location 也可见（隔离全局配置或提交到样例仓库，不能只放主 checkout 的 `opencode.jsonc`），否则 worker 拿不到 `Tower*` 工具。
 9. **`session.wait` 只保证 idle，不保证成功。** 失败/中断不 throw；不要仅凭 `busy > idle` 判活，`busy` 会跨 server 重启保留。判定见 `src/liveness.ts`：`busy > idle` 且 `busy >=` 本插件实例加载时间；查询失败默认 alive，绝不立即判死。实测 server 重启不会自动 resume 卡在 shell 的 worker，用 `TowerMission action: "resume"`（接受 active/blocked/paused；worker 仍在跑时拒绝）。
 10. **版本对齐。** `@opencode/plugin` 与目标 `opencode` 同步升级；新 API 先查 V2 文档和类型，不靠记忆。
-11. **survey 只读、零改动、merge noop。** `kind:"survey"` 与 build 共用 plan/spawn/complete 状态机，但 `TowerComplete` 跳过 `no-commits` 改为校验相对 base 零改动（`read-only-survey`），`TowerMerge` 不查 review/stale-base/out-of-scope/base-dirty、不执行 `git merge`，直接标 `merged` 并写 `noop:true`；`requestReview` 返回 `not-reviewable`，`TowerRebase` 返回 `not-rebasable`。旧 mission 缺 `kind` 按 `"build"` 处理。
+11. **survey 只读、零改动、merge noop。** `kind:"survey"` 与 build 共用 plan/spawn/complete 状态机，但 `TowerComplete` 跳过 `no-commits` 改为校验相对 base 零改动（`read-only-survey`）且 worktree HEAD 等于 mission branch tip（不一致返回 `tip-moved`），`TowerMerge` 不查 review/stale-base/out-of-scope/base-dirty、不执行 `git merge`，直接标 `merged`、`mergedTip` 记当时 base tip 并写 `noop:true`；`requestReview` 返回 `not-reviewable`，`TowerRebase` 返回 `not-rebasable`。旧 mission 缺 `kind` 按 `"build"` 处理。
 12. **只有无冲突 rebase 才豁免重审。** `TowerRebase` 成功时追加 `rebaseWaivers` `{fromCommit,toCommit}` 链、更新 `completionTip`，不再把旧 review 置 hold；`TowerMerge` 用 `reviewBindingFor` 判定 `exact-tip` / `clean-rebase-waived` / `stale-tip`，到不了当前 tip 返回 `tip-moved`（日志记 `review_waived:"yes"`）。冲突、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不记 waiver，仍需重新 review。
 13. **自动唤醒有状态机约束。** reconcile 只在 canonical location 实例定时跑（默认 60s、`reconcile:false` 关闭），owner 运行/查询失败时跳过；gap 需连续两 tick 同 key 同 fingerprint 才 confirmed（`alerted` FIFO 上限 200，gap 消失清 pending/alerted）；连续 8 次唤醒无进展写 `pausedAt` 暂停 5min，到期后把 consecutive 设 7 再唤醒一次；`backoffUntil` 未到跳过唤醒；`noteWakeFailure` 按消息文本分类 overload/quota 写指数退避与日志。成功的状态推进操作经 `noteProgress()` 清空 autoWake 计数/暂停/退避（保留 `lastWakeAt`）。死亡诊断只写 roster 的 `diedAt/deathStatus/deathReason`，重新激活（spawn/reactivateWorker/resume/steer）必须清掉。
 
@@ -32,14 +32,14 @@
 - 扩展：`src/work-item.ts` + `src/graph.ts`（WorkItem 校验、frontier/blocked/wave）；`src/importer.ts` + `src/ticket-close.ts` + `src/closeout.ts`（本地 JSON/markdown 导入、关票、final 报告）；`src/scope.ts`、`src/liveness.ts`（纯函数）。
 - UI：`src/tui.tsx`（`session.panel` slot、prompt footer、`Ctrl+Shift+T`；只读）。
 - 文档：`GLOSSARY.md`（术语，命名/写文档前先读）、`docs/ticket-graph.md`、`docs/work-item-importer.md` + `docs/examples/`、`README.md`。
-- 测试/夹具：`test/`（`bun test`，287 个 / 25 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
+- 测试/夹具：`test/`（`bun test`，301 个 / 25 文件）；`.scratch/tower-ticket-graph/`（冻结 spec + 票，**测试直接读取，勿删改**）；`.spike/`（隔离 profile 与 E2E 证据，gitignored）；`scripts/e2e/`（手工模型驱动 E2E，见该目录 README）；`scripts/local-load.mjs`、`scripts/*-smoke.mjs`。
 
 ## 4. 常用命令
 
 ```bash
 bun install
 bun run typecheck                  # tsc --noEmit
-bun test                           # 287 pass / 25 files，约 50s
+bun test                           # 301 pass / 25 files，约 50s
 bun test test/mission.test.ts      # 单文件
 bun test -t "merge refuses"        # 单用例
 bun run test:tui-smoke             # 假 context 加载 TUI part，检查 slot/keymap
@@ -90,7 +90,7 @@ OPENCODE_SERVER=http://127.0.0.1:4099 OPENCODE_PASSWORD=<password> \
 - review waiver 只覆盖 Tower 发起的无冲突 rebase；冲突解决、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不会豁免重审。
 - 损坏的 `state.json` / mission / review 文件会改名备份为 `*.corrupt-<timestamp>` 并跳过；state 备份失败且原文件仍在会抛 `tower-state-corrupt-unbacked` 而不恢复/覆盖；state 丢失/损坏恢复只回退 `mode:"off"` + mission 索引，base/owner/roster 仍丢失；死/过期锁通过 `<lock>.reap` 独占认领后复核再回收，活 pid 不按 mtime 回收，无法解析 pid/陈旧 reap 回退 mtime 30s；pid 复用仍可能误判为活锁。
 - 插件 options 实际只读：`ticketGraph`、`autoSpawn`、`spawnRequiresDeps`、`reviewerTimeoutMs`、`maxRunning`、`workItemImporter`、`workItemSource`、`workItemPattern`、`workerModel`、`reviewerModel`、`reconcile`、`reconcileIntervalMs`（`src/index.ts`）；`maxRunning` 必须是正整数（默认 4），非法值忽略并打 `[tower]` warning；`workerModel`/`reviewerModel` 接受 `{ providerID, id, variant? }`，非法值忽略并打 `[tower]` warning；`agent`/`model` 未暴露（`agent` 固定 `general`；未配置角色模型时回退 owner 当前 model）。
-- `guards.ts` 只拦 `shell` 工具里的 `git merge|rebase` 字符串（Tower 开启且角色/租约不符时），不防 `git reset --hard` / `rm` 等；worktree 不是安全边界。
+- `guards.ts` 拦截 `shell` 工具里的 `git merge|rebase` 字符串（Tower 开启且角色/租约不符时），并 best-effort 拦截破坏性命令：任意目录 `rm` 删除 `.tower`（`tower-rm`）、主 checkout（非 `.tower/worktrees/` 槽）的 `git reset --hard`（`git-reset-hard`）与 `git clean -f -x`（`git-clean`）；session 目录查询失败时按非主 checkout 处理（只拦 `tower-rm`）。不防 `git reset --soft`、删除非 `.tower` 路径的 `rm`，也不解析任意破坏性 shell 脚本；worktree 不是安全边界。
 - 与 Kimi Tower 的差距（artifact、inbox/findings、并发/限流、bashGuard 等）尚无落盘文档；对齐前先读 `E:\code\kimi-code\packages\agent-core-v2\src\features\tower\`。
 
 ## 7. 行为边界

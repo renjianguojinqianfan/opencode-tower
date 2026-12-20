@@ -105,7 +105,7 @@ export interface FinalReport extends ReviewBinding {
   findings: string[];
   merged: string[];
   abandoned: string[];
-  tickets: Array<{ missionID: string; ticketID: string; status: "closed" | "retained" }>;
+  tickets: Array<{ missionID: string; ticketID?: string; status: "closed" | "retained" }>;
 }
 
 export interface FinalizeResult {
@@ -287,11 +287,13 @@ function workItemMission(plan: WorkItemMissionPlan, timestamp: string): Mission 
 }
 
 function briefHeader(mission: Mission): string {
+  const scopeLabel =
+    mission.kind === "survey" ? "Scope (read-only; inspect only)" : "Scope (edit only these paths)";
   return [
     `Mission ${mission.id}: ${mission.title}`,
     `Branch: ${mission.branch}`,
     `Base: ${mission.base}`,
-    `Scope (edit only these paths): ${mission.scope.join(", ")}`,
+    `${scopeLabel}: ${mission.scope.join(", ")}`,
     `Context: ${mission.context || "(none)"}`,
     `Tasks:\n${taskLines(mission) || "- (none)"}`,
   ].join("\n");
@@ -353,6 +355,23 @@ export function reviewerBrief(mission: Mission, review: ReviewFile, base: string
     "- Do not merge or rebase; only Tower does that.",
     `- Call TowerReview with missionID="${mission.id}", status "clean" only when the tip is mergeable, otherwise "hold" or "fix-then-merge", plus findings.`,
   ].join("\n");
+}
+
+export function finalAcceptance(missions: Mission[]): string[] {
+  return missions.flatMap((mission) => {
+    const acceptance = Array.isArray(mission.acceptance)
+      ? mission.acceptance.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+      : [];
+    if (acceptance.length > 0) return acceptance;
+    const tasks = Array.isArray(mission.tasks)
+      ? mission.tasks
+          .map((task) => (typeof task?.text === "string" ? task.text.trim() : ""))
+          .filter((text) => text !== "")
+      : [];
+    return [mission.title, ...tasks].filter(
+      (entry): entry is string => typeof entry === "string" && entry.trim() !== "",
+    );
+  });
 }
 
 export function finalReviewerBrief(review: FinalReviewRecord, base: string, acceptance: string[]): string {
@@ -1106,15 +1125,20 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       const done = new Set(input.tasksDone ?? []);
       const open = mission.tasks.filter((task) => !task.done && !done.has(task.id));
       if (open.length > 0) return fail("open-tasks", `Incomplete tasks: ${open.map((task) => task.id).join(", ")}.`);
+      const tip = await git.head(mission.worktree);
       if (mission.kind === "survey") {
         const diff = await surveyDiff(mission);
         if (diff.changed.length > 0) return surveyChangeFailure(mission, diff.changed);
+        if (diff.exists && diff.tip && tip !== diff.tip) {
+          return fail(
+            "tip-moved",
+            `Mission ${mission.id} worktree HEAD ${tip} does not match branch ${mission.branch} at ${diff.tip}.`,
+          );
+        }
       } else if (!(await git.hasCommitsSince(mission.base, mission.worktree))) {
         return fail("no-commits", `No commits since ${mission.base}.`);
       }
       if (!input.summary.trim()) return fail("no-report", "A completion summary is required.");
-
-      const tip = await git.head(mission.worktree);
       const updated: Mission = {
         ...mission,
         status: "completed",
@@ -1326,7 +1350,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
 
       if (mission.kind === "survey") {
         const branchExists = await git.branchExists(mission.branch);
-        let mergedTip = await git.branchTip(state.base);
+        const mergedTip = await git.branchTip(state.base);
         if (branchExists) {
           const branchOwners = ((await store.listMissions()) as Mission[]).filter(
             (candidate) => candidate.id !== mission.id && candidate.branch === mission.branch,
@@ -1339,7 +1363,6 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           }
           const diff = await surveyDiff(mission);
           if (diff.changed.length > 0) return surveyChangeFailure(mission, diff.changed);
-          mergedTip = diff.tip ?? mergedTip;
         }
         const updated: Mission = {
           ...mission,
@@ -2186,7 +2209,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         await sessions.prompt({
           sessionID: reviewerSessionID,
-          text: finalReviewerBrief(pending, state.base, missions.flatMap((mission) => mission.acceptance ?? [])),
+          text: finalReviewerBrief(pending, state.base, finalAcceptance(missions)),
         });
       } catch (error) {
         return fail("final-reviewer-prompt-failed", error instanceof Error ? error.message : String(error));

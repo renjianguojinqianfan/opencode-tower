@@ -14,6 +14,7 @@ import { createWorkItemImporter } from "./importer";
 import { isSessionRunning } from "./liveness";
 import {
   createMissionService,
+  finalAcceptance,
   finalReviewerBrief,
   needsWorkerConflictResolution,
   reviewerBrief,
@@ -50,9 +51,12 @@ export function parseSessionModelOption(name: string, value: unknown): SessionMo
     );
     return undefined;
   }
-  return record.variant !== undefined
-    ? { providerID: record.providerID, id: record.id, variant: record.variant }
-    : { providerID: record.providerID, id: record.id };
+  const providerID = record.providerID.trim();
+  const id = record.id.trim();
+  const variant = record.variant !== undefined ? record.variant.trim() : undefined;
+  return variant !== undefined
+    ? { providerID, id, variant }
+    : { providerID, id };
 }
 
 export default Plugin.define({
@@ -289,13 +293,10 @@ export default Plugin.define({
         }
       }
       if (isFinalReviewer && finalReview && state?.base) {
-        const missions = await store.listMissions();
-        const acceptance = missions.flatMap((mission) =>
-          Array.isArray(mission.acceptance) ? mission.acceptance.filter((entry): entry is string => typeof entry === "string") : [],
-        );
+        const missions = (await store.listMissions()) as Mission[];
         event.system.push({
           type: "text",
-          text: `Tower final reviewer briefing:\n${finalReviewerBrief(finalReview, state.base, acceptance)}`,
+          text: `Tower final reviewer briefing:\n${finalReviewerBrief(finalReview, state.base, finalAcceptance(missions))}`,
         });
       }
     });

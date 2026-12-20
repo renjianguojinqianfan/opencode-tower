@@ -479,6 +479,8 @@ describe("mission service", () => {
     if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
     const brief = sessions.prompts.find((prompt) => prompt.sessionID === spawned.data!.sessionID)?.text ?? "";
     expect(brief).toContain("read-only survey");
+    expect(brief).toContain("Scope (read-only; inspect only)");
+    expect(brief).not.toContain("Scope (edit only these paths)");
     expect(brief).toContain("Do not modify");
     expect(brief).toContain("TowerComplete");
 
@@ -498,7 +500,7 @@ describe("mission service", () => {
     const mission = (await store.readMission("s1")) as Mission;
     expect(mission.status).toBe("merged");
     expect(mission.mergedAt).toBeTruthy();
-    expect(mission.mergedTip).toBe("tip:feat/read-alpha");
+    expect(mission.mergedTip).toBe("base-tip");
     const log = await readFile(store.paths.log, "utf8");
     expect(log).toContain('"noop":true');
   });
@@ -561,7 +563,7 @@ describe("mission service", () => {
     expect(git.merged).toBe(false);
   });
 
-  test("survey rejects a branch tip equal to base even when changedFiles would report changes", async () => {
+  test("survey treats a branch tip equal to base as zero change even when changedFiles would report changes", async () => {
     const { service, git } = await harness();
     await service.plan({
       missions: [{ id: "s1", title: "read alpha", kind: "survey", scope: ["src/alpha.ts"], tasks: ["inspect"] }],
@@ -569,6 +571,7 @@ describe("mission service", () => {
     const spawned = await service.spawn({ missionID: "s1" });
     if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
     git.branchTips.set("feat/read-alpha", "base-tip");
+    git.heads.set(spawned.data.worktree, "base-tip");
     git.changed = ["src/alpha.ts"];
 
     const completed = await service.complete({
@@ -580,7 +583,27 @@ describe("mission service", () => {
     expect(completed.ok).toBe(true);
     const merged = await service.merge({ missionID: "s1" });
     expect(merged.ok).toBe(true);
+    if (!merged.ok) return;
+    expect((merged.data as { mergedTip: string }).mergedTip).toBe("base-tip");
     expect(git.merged).toBe(false);
+  });
+
+  test("survey complete refuses when the worktree HEAD differs from the mission branch tip", async () => {
+    const { service, git } = await harness();
+    await service.plan({
+      missions: [{ id: "s1", title: "read alpha", kind: "survey", scope: ["src/alpha.ts"], tasks: ["inspect"] }],
+    });
+    const spawned = await service.spawn({ missionID: "s1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    git.heads.set(spawned.data.worktree, "moved-tip");
+
+    const completed = await service.complete({
+      sessionID: spawned.data.sessionID,
+      missionID: "s1",
+      summary: "done",
+      tasksDone: ["t1"],
+    });
+    expect(completed).toMatchObject({ ok: false, reason: "tip-moved" });
   });
 
   test("worker briefing stays project-generic", async () => {
@@ -2218,6 +2241,10 @@ describe("mission service", () => {
       ]),
     );
     expect(sessions.prompts.at(-1)?.text).toContain("git diff target..merge-tip");
+    expect(sessions.prompts.at(-1)?.text).toContain(
+      "Acceptance criteria:\n- mission one\n- implement one\n- mission two\n- implement two",
+    );
+    expect(sessions.prompts.at(-1)?.text).not.toContain("- (none)");
 
     const submitted = await service.submitFinalReview({
       sessionID: started.data.finalReview.reviewerSessionID!,
@@ -2241,8 +2268,8 @@ describe("mission service", () => {
       findings: ["non-blocking note"],
     });
     expect(submitted.data.report.tickets).toEqual([
-      { missionID: "m1", ticketID: "m1", status: "retained" },
-      { missionID: "m2", ticketID: "m2", status: "retained" },
+      { missionID: "m1", status: "retained" },
+      { missionID: "m2", status: "retained" },
     ]);
     expect((await store.readMission("m1"))?.ticketStatus).toBeUndefined();
     expect((await store.readMission("m2"))?.ticketStatus).toBeUndefined();
@@ -2276,7 +2303,7 @@ describe("mission service", () => {
       status: "hold",
       findings: ["integration regression"],
       merged: ["m1"],
-      tickets: [{ missionID: "m1", ticketID: "m1", status: "retained" }],
+      tickets: [{ missionID: "m1", status: "retained" }],
     });
     expect((await store.readMission("m1"))?.ticketStatus).toBeUndefined();
   });

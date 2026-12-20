@@ -225,9 +225,85 @@ describe("ticket graph finalize", () => {
     expect(submitted.data.finalReview).toMatchObject({ ticketsClosed: true, closedTickets: [] });
     expect(submitted.data.report).toMatchObject({ merged: ["alpha"], abandoned: [], status: "clean" });
     expect(submitted.data.report.tickets).toEqual([
-      { missionID: "alpha", ticketID: "alpha", status: "retained" },
+      { missionID: "alpha", status: "retained" },
     ]);
     expect((await store.readMission("alpha"))?.ticketStatus).toBeUndefined();
+  });
+
+  test("repeated finalize without ticket missions does not rewrite state or append closeout logs", async () => {
+    const { service, store } = await harness({ ticketGraph: false });
+    await service.plan({
+      missions: [{ id: "alpha", title: "Alpha", scope: ["src/alpha.ts"], tasks: ["implement alpha"] }],
+    });
+    await store.transaction(async (tx) => {
+      const alpha = (await tx.readMission("alpha")) as Mission;
+      await tx.writeMission({ ...alpha, status: "merged", mergedTip: "integration-tip" });
+    });
+    const pending = await finalize(service);
+    const submitted = await service.submitFinalReview({
+      sessionID: pending.finalReview.reviewerSessionID!,
+      status: "clean",
+    });
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok || !submitted.data) return;
+
+    const logBefore = await readFile(store.paths.log, "utf8");
+    const stateBefore = await readFile(store.paths.state, "utf8");
+    expect(logBefore.match(/final-tickets-closed/g)).toHaveLength(1);
+
+    const repeated = await finalize(service);
+    expect(repeated.finalReview).toEqual(submitted.data.finalReview);
+    expect(repeated.report).toEqual(submitted.data.report);
+    expect(await readFile(store.paths.log, "utf8")).toBe(logBefore);
+    expect(await readFile(store.paths.state, "utf8")).toBe(stateBefore);
+  });
+
+  test("mixed ticket-backed and plain build missions close only ticket-backed missions", async () => {
+    const closes: string[] = [];
+    const adapter: TicketCloseAdapter = {
+      async close(input) {
+        closes.push(input.missionID);
+      },
+    };
+    const { service, store } = await harness({ closeTicket: adapter });
+    expect(
+      (
+        await service.planItems({
+          items: [{ id: "alpha", title: "Alpha", acceptance: ["alpha works"], scope: ["src/alpha.ts"] }],
+          apply: true,
+        })
+      ).ok,
+    ).toBe(true);
+    expect(
+      (
+        await service.plan({
+          missions: [{ id: "plain", title: "Plain build", scope: ["src/plain.ts"], tasks: ["implement plain"] }],
+        })
+      ).ok,
+    ).toBe(true);
+    await store.transaction(async (tx) => {
+      for (const id of ["alpha", "plain"]) {
+        const mission = (await tx.readMission(id)) as Mission;
+        await tx.writeMission({ ...mission, status: "merged", mergedTip: "integration-tip" });
+      }
+    });
+
+    const pending = await finalize(service);
+    const submitted = await service.submitFinalReview({
+      sessionID: pending.finalReview.reviewerSessionID!,
+      status: "clean",
+    });
+
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok || !submitted.data) return;
+    expect(closes).toEqual(["alpha"]);
+    expect(submitted.data.finalReview).toMatchObject({ ticketsClosed: true, closedTickets: ["alpha"] });
+    expect(submitted.data.report.tickets).toEqual([
+      { missionID: "alpha", ticketID: "alpha", status: "closed" },
+      { missionID: "plain", status: "retained" },
+    ]);
+    expect(await store.readMission("alpha")).toMatchObject({ ticketStatus: "closed" });
+    expect((await store.readMission("plain"))?.ticketStatus).toBeUndefined();
   });
 
   test("open missions are listed and no reviewer is created", async () => {

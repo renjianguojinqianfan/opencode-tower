@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import plugin from "../src/index";
+import plugin, { parseSessionModelOption } from "../src/index";
 import { ALL_TOWER_TOOLS } from "../src/roles";
 import { TowerStore } from "../src/store";
 
@@ -314,6 +314,69 @@ test("server plugin passes the reviewerModel option and variant to the final rev
       agent: "general",
       model: reviewerModel,
       location: { directory: loaded.dir },
+    });
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("parseSessionModelOption validates shapes and trims accepted values", () => {
+  const warns: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warns.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    expect(parseSessionModelOption("workerModel", undefined)).toBeUndefined();
+    const invalidValues: unknown[] = [
+      null,
+      ["provider", "id"],
+      {},
+      { providerID: "provider", id: "" },
+      { providerID: "provider", id: "   " },
+      { providerID: "  ", id: "id" },
+      { providerID: "provider", id: "id", variant: 3 },
+    ];
+    for (const value of invalidValues) {
+      const before = warns.length;
+      expect(parseSessionModelOption("workerModel", value)).toBeUndefined();
+      expect(warns).toHaveLength(before + 1);
+      expect(warns.at(-1)).toContain("workerModel");
+    }
+    expect(warns).toHaveLength(invalidValues.length);
+    expect(parseSessionModelOption("workerModel", { providerID: " provider ", id: " model " })).toEqual({
+      providerID: "provider",
+      id: "model",
+    });
+    expect(
+      parseSessionModelOption("workerModel", { providerID: " provider ", id: " model ", variant: " high " }),
+    ).toEqual({ providerID: "provider", id: "model", variant: "high" });
+    expect(warns).toHaveLength(invalidValues.length);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test("server plugin passes the workerModel option to the spawned worker session", async () => {
+  const workerModel = { providerID: "provider", id: "worker-model", variant: "high" };
+  const loaded = await load({ workerModel });
+  try {
+    const planned = await loaded.tools.get("TowerPlan")!.execute(
+      { missions: [{ id: "m1", title: "Worker model", scope: ["src/m1.ts"], tasks: ["implement"] }] },
+      { sessionID: "ses_tower" },
+    );
+    expect(planned.content).toContain("Planned 1 mission");
+    const spawned = await loaded.tools.get("TowerSpawn")!.execute(
+      { missionID: "m1" },
+      { sessionID: "ses_tower" },
+    );
+    expect(spawned.content).toContain("Spawned m1");
+    expect(loaded.createdSessions).toHaveLength(1);
+    expect(loaded.createdSessions[0]).toMatchObject({
+      agent: "general",
+      model: workerModel,
+      title: "Tower m1: Worker model",
+      location: { directory: join(loaded.dir, ".tower", "worktrees", "worker-model") },
     });
   } finally {
     await loaded.cleanup();

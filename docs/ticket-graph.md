@@ -5,9 +5,12 @@ Ticket-graph 模式是 Tower 现有 build runtime 的可选扩展。它直接接
 ## WorkItem 契约
 
 ```ts
+type MissionKind = "build" | "survey";
+
 interface WorkItem {
   id: string;
   title: string;
+  kind?: MissionKind;
   deps?: string[];
   acceptance: string[];
   scope: string[];
@@ -15,7 +18,9 @@ interface WorkItem {
 }
 ```
 
-`id`、`title`、`acceptance` 和非空 `scope` 必填。Tower 在预览或应用前校验整张图：ID 必须唯一，依赖必须存在，拒绝自依赖和环，acceptance 不能为空，scope 不能缺失或为空。Tower 从不推断 scope。
+`id`、`title`、`acceptance` 和非空 `scope` 必填；`kind` 可选，默认 `"build"`。Tower 在预览或应用前校验整张图：ID 必须唯一，依赖必须存在，拒绝自依赖和环，acceptance 不能为空，scope 不能缺失或为空。Tower 从不推断 scope。
+
+Survey mission（`kind: "survey"`）只读：`TowerComplete` 跳过 `no-commits`，要求相对 base 零改动且 worktree HEAD 与 mission branch tip 一致（有改动返回 `read-only-survey`，tip 不一致返回 `tip-moved`）；`TowerMerge` 不查 review/stale-base/out-of-scope/base-dirty、不执行 `git merge`，统一把 `mergedTip` 记为当时的 base tip 并写日志 `noop:true`。Survey 不参与 review（`requestReview` 返回 `not-reviewable`）和 rebase（`TowerRebase` 返回 `not-rebasable`）。
 
 控制端先不带 `apply` 调用 `TowerPlanItems`，得到完整 mission 预览且不写状态。预览只做中性的 WorkItem 图校验：不枚举现有 mission，也不检查 git branch。Mission-ID 和 branch 归属检查只在 `apply: true` 时进行。`apply: true` 在一个加锁事务里把每个 WorkItem 写成 mission。Acceptance 条目变成 mission tasks；deps、scope、context 和原始 `ticketID` 保留。任何校验或持久化失败都不会留下部分 plan。
 
@@ -29,7 +34,7 @@ V1 支持内联 items，以及可选的本地 JSON/markdown 导入。Importer �
 
 `TowerMerge` 的依赖门禁是原有 Tower 兼容行为。`TowerSpawn` 只在打开 `spawnRequiresDeps` 时检查依赖；ticket-graph 模式默认打开。`TowerSpawnFrontier` 要求 ticket-graph 模式，并且总是检查依赖。默认 build 模式仍可提前 spawn 依赖未满足的 mission，但不能在依赖满足前 merge。
 
-每个 worker 仍在自己的 git worktree 和 branch 中运行。完成绑定到精确 tip，独立只读 reviewer 必须返回 `clean`，`TowerMerge` 在执行 `git merge --no-ff` 前应用现有 review、scope、dependency、stale-base 和 dirty-base 门禁。
+每个 worker 仍在自己的 git worktree 和 branch 中运行。完成绑定到精确 tip，独立只读 reviewer 必须返回 `clean`，`TowerMerge` 在执行 `git merge --no-ff` 前应用现有 review、scope、dependency、stale-base 和 dirty-base 门禁。Review waiver 只覆盖 build mission 且仅限 Tower 发起的无冲突 `TowerRebase`（记录 `rebaseWaivers` 链，merge 日志 `review_waived:"yes"`）；冲突解决、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不会豁免重审（`tip-moved`）。Survey mission 不走 review/waiver 流程，直接按零改动 noop 合并。
 
 ## 事件驱动生命周期
 
@@ -43,9 +48,9 @@ Tower 注册 `session.hook("experimental.idle")` 接收 idle 通知，也监听 
 
 最终 reviewer 是 canonical integration checkout 上的全新只读会话。它用 `git diff <target>..<base>` 对照所有 mission acceptance criteria 审查，并通过仅限 pending reviewer 的 `TowerFinalReview` 工具提交 `clean` 或 `hold`。Tower 不从 prompt 文本推断成功。`TowerStatus` 暴露持久化的 `finalReview`，包括 target/tips、verdict、findings、reviewer 和关票状态。
 
-`clean` verdict 只会关闭来自 ticket（带 `ticketID`/`source`/`ticketSource`）的已 merge mission 的本地票，并返回包含 merged/abandoned mission、findings 和 ticket 结果的报告。Abandoned mission 的票保留，不记为 closed。普通 build mission 不会走 ticket closeout，也不会被标记 `ticketStatus:"closed"`，在报告 `tickets` 中列为 `retained`。默认 Tower 在每个 ticket-backed merged mission 上记录 `ticketStatus:"closed"`；如果 mission 来自 canonical 项目 checkout 内的 markdown 文件，还会原子地把该文件匹配的 `# id:` 或 `## id:` section 改为 `Status: closed`，并保留标题级别、字段格式和换行风格。JSON 导入和非 markdown 来源在 V1 只关闭 mission 元数据。本地集成可以向 `createMissionService` 注入 `TicketCloseAdapter`；它接收 `ticketID`、`missionID`、`target`、`integrationTip`、`source` 和确定性的 `idempotencyKey`，并且必须遵守该 key。每个票在自己的事务中关闭。如果 adapter 失败，clean verdict 仍持久化，重试 finalize 只补关未关闭的票。
+`clean` verdict 只会关闭来自 ticket（带 `ticketID`/`source`/`ticketSource`）的已 merge mission 的本地票，并返回包含 merged/abandoned mission、findings 和 ticket 结果的报告。Abandoned mission 的票保留，不记为 closed。普通 build mission 不会走 ticket closeout，也不会被标记 `ticketStatus:"closed"`，在报告 `tickets` 中输出为 `{ missionID, status: "retained" }`（不伪造 `ticketID`）。默认 Tower 在每个 ticket-backed merged mission 上记录 `ticketStatus:"closed"`；如果 mission 来自 canonical 项目 checkout 内的 markdown 文件，还会原子地把该文件匹配的 `# id:` 或 `## id:` section 改为 `Status: closed`，并保留标题级别、字段格式和换行风格。JSON 导入和非 markdown 来源在 V1 只关闭 mission 元数据。本地集成可以向 `createMissionService` 注入 `TicketCloseAdapter`；它接收 `ticketID`、`missionID`、`target`、`integrationTip`、`source` 和确定性的 `idempotencyKey`，并且必须遵守该 key。每个票在自己的事务中关闭。如果 adapter 失败，clean verdict 仍持久化，重试 finalize 只补关未关闭的票。
 
-重复 finalize 是幂等的：pending review 复用其 reviewer，已完成的 clean review 只补关未关闭的票，hold review 保持 hold 且不关票。Clean review 容忍它自己的 closeout 写出的 ticket 文件改动；无关的 dirty 文件仍会拒绝 finalize。target 或 integration tip 改变会开始新的 final review，同时保留已关闭的 mission ID。
+重复 finalize 是幂等的：pending review 复用其 reviewer，已完成的 clean review 只补关未关闭的票，`ticketsClosed` 已为 true 时直接返回（不重写 state、不追加 `final-tickets-closed` 日志），hold review 保持 hold 且不关票。Clean review 容忍它自己的 closeout 写出的 ticket 文件改动；无关的 dirty 文件仍会拒绝 finalize。target 或 integration tip 改变会开始新的 final review，同时保留已关闭的 mission ID。
 
 ## Standalone 回归守卫
 
