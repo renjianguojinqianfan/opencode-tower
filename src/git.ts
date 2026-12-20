@@ -19,6 +19,7 @@ export interface GitPort {
   mergeInProgress?(cwd: string): Promise<boolean>;
   baseDirtyEntries?(cwd: string): Promise<BaseDirtyEntries>;
   snapshotBaseWip?(cwd: string, baseRef: string, message: string): Promise<string | null>;
+  isBlob?(rev: string, path: string): Promise<boolean>;
   isClean(cwd: string): Promise<boolean>;
   isAncestor(ancestor: string, descendant: string): Promise<boolean>;
   hasCommitsSince(base: string, cwd: string): Promise<boolean>;
@@ -159,6 +160,14 @@ export function createGitPort(cwd: string): GitPort {
 
     async snapshotBaseWip(cwd, baseRef, message) {
       return createBaseWipSnapshot(cwd, baseRef, message);
+    },
+
+    async isBlob(rev, path) {
+      try {
+        return (await git(cwd, ["cat-file", "-t", `${rev}:${path}`])) === "blob";
+      } catch {
+        return false;
+      }
     },
 
     async isClean(worktree) {

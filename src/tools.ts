@@ -41,7 +41,7 @@ const MISSION_INPUT = {
   properties: {
     id: { type: "string" },
     title: { type: "string" },
-    kind: { type: "string", enum: ["build", "survey"] },
+    kind: { type: "string", enum: ["build", "survey", "artifact"] },
     scope: { type: "array", items: { type: "string" } },
     deps: { type: "array", items: { type: "string" } },
     tasks: {
@@ -69,7 +69,7 @@ const WORK_ITEM_INPUT = {
   properties: {
     id: { type: "string" },
     title: { type: "string" },
-    kind: { type: "string", enum: ["build", "survey"] },
+    kind: { type: "string", enum: ["build", "survey", "artifact"] },
     deps: { type: "array", items: { type: "string" } },
     acceptance: { type: "array", items: { type: "string" } },
     scope: { type: "array", items: { type: "string" } },
@@ -116,7 +116,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerPlan",
       description:
-        "Tower controller only. Create build or survey missions with scope, tasks, and deps. Survey missions are read-only and merge as a noop. Overlapping scopes get an automatic merge dep.",
+        "Tower controller only. Create build, survey, or artifact missions with scope, tasks, and deps. Survey missions are read-only and merge as a noop. Artifact missions deliver committed keyArtifacts accepted as a whole tip before merging. Overlapping scopes get an automatic merge dep.",
       input: {
         type: "object",
         properties: {
@@ -208,7 +208,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerMission",
       description:
-        "Tower controller only. Inspect, review, steer, pause, resume, abandon, retry a timed-out review, read the worker transcript, or read/acknowledge inbox messages for a mission.",
+        "Tower controller only. Inspect, review, accept an artifact tip, steer, pause, resume, abandon, retry a timed-out review, read the worker transcript, or read/acknowledge inbox messages for a mission.",
       input: {
         type: "object",
         properties: {
@@ -226,10 +226,13 @@ export async function registerTowerTools(
               "transcript",
               "inbox",
               "inbox-ack",
+              "accept",
             ],
           },
           text: { type: "string" },
           messageID: { type: "string" },
+          acceptanceTip: { type: "string" },
+          summary: { type: "string" },
         },
         additionalProperties: false,
       },
@@ -249,9 +252,12 @@ export async function registerTowerTools(
                 | "retry-review"
                 | "transcript"
                 | "inbox"
-                | "inbox-ack";
+                | "inbox-ack"
+                | "accept";
               text?: string;
               messageID?: string;
+              acceptanceTip?: string;
+              summary?: string;
             }),
             model: await ownerModel(ctx, context.sessionID),
           }),
@@ -262,7 +268,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerMerge",
       description:
-        "Tower controller only. Merge a completed, clean-reviewed build mission into the base with --no-ff after all gates pass; survey missions merge as a noop without review or git merge.",
+        "Tower controller only. Merge a completed, clean-reviewed build mission into the base with --no-ff after all gates pass; artifact missions merge after tip-bound acceptance without a required review; survey missions merge as a noop without review or git merge.",
       input: {
         type: "object",
         properties: { missionID: { type: "string" } },
@@ -282,7 +288,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerRebase",
       description:
-        "Tower controller only. Rebase a completed build mission branch onto the base when it is stale. A conflict aborts the rebase and blocks the mission; a conflict-free rebase records a review waiver so the previous clean review stays valid. Survey missions are refused.",
+        "Tower controller only. Rebase a completed build or artifact mission branch onto the base when it is stale. A conflict aborts the rebase and blocks the mission; a conflict-free rebase records a review waiver for build missions, while artifact missions clear acceptance so the new tip must be accepted again. Survey missions are refused.",
       input: {
         type: "object",
         properties: { missionID: { type: "string" } },
@@ -350,13 +356,14 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerComplete",
       description:
-        "Worker only. Report a clean, committed worktree (or zero-diff survey branch) and mark every task done. Tower is woken automatically.",
+        "Worker only. Report a clean, committed worktree (or zero-diff survey branch) and mark every task done. Artifact missions must also pass keyArtifacts: repository-relative paths inside scope, in the branch diff, and present as blobs at the tip. Tower is woken automatically.",
       input: {
         type: "object",
         properties: {
           missionID: { type: "string" },
           summary: { type: "string" },
           tasksDone: { type: "array", items: { type: "string" } },
+          keyArtifacts: { type: "array", items: { type: "string" } },
         },
         required: ["missionID", "summary", "tasksDone"],
         additionalProperties: false,
@@ -365,7 +372,12 @@ export async function registerTowerTools(
         return toResult(
           await mission.complete({
             sessionID: context.sessionID,
-            ...(input as { missionID: string; summary: string; tasksDone: string[] }),
+            ...(input as {
+              missionID: string;
+              summary: string;
+              tasksDone: string[];
+              keyArtifacts?: string[];
+            }),
           }),
         );
       },

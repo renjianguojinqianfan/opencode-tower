@@ -5,7 +5,7 @@ Ticket-graph 模式是 Tower 现有 build runtime 的可选扩展。它直接接
 ## WorkItem 契约
 
 ```ts
-type MissionKind = "build" | "survey";
+type MissionKind = "build" | "survey" | "artifact";
 
 interface WorkItem {
   id: string;
@@ -18,9 +18,11 @@ interface WorkItem {
 }
 ```
 
-`id`、`title`、`acceptance` 和非空 `scope` 必填；`kind` 可选，默认 `"build"`。Tower 在预览或应用前校验整张图：ID 必须唯一，依赖必须存在，拒绝自依赖和环，acceptance 不能为空，scope 不能缺失或为空。Tower 从不推断 scope。
+`id`、`title`、`acceptance` 和非空 `scope` 必填；`kind` 可选（`"build"` / `"survey"` / `"artifact"`），默认 `"build"`。Tower 在预览或应用前校验整张图：ID 必须唯一，依赖必须存在，拒绝自依赖和环，acceptance 不能为空，scope 不能缺失或为空。Tower 从不推断 scope。
 
 Survey mission（`kind: "survey"`）只读：`TowerComplete` 跳过 `no-commits`，要求相对 base 零改动且 worktree HEAD 与 mission branch tip 一致（有改动返回 `read-only-survey`，tip 不一致返回 `tip-moved`）；`TowerMerge` 不查 review/stale-base/out-of-scope/base-dirty、不执行 `git merge`，统一把 `mergedTip` 记为当时的 base tip 并写日志 `noop:true`。Survey 不参与 review（`requestReview` 返回 `not-reviewable`）和 rebase（`TowerRebase` 返回 `not-rebasable`）。
+
+Artifact mission（`kind: "artifact"`）要求 `TowerComplete` 带非空 `keyArtifacts`（仓库内相对路径，在 scope 内、在 diff 中、tip 上是 blob），由 controller 通过 `TowerMission action:"accept"` 将 `acceptanceTip` 绑定到 `completionTip` 验收整个 tip；merge 不要求 review（独立 review 仅 advisory），新提交或 rebase 后需重新 accept。
 
 控制端先不带 `apply` 调用 `TowerPlanItems`，得到完整 mission 预览且不写状态。预览只做中性的 WorkItem 图校验：不枚举现有 mission，也不检查 git branch。Mission-ID 和 branch 归属检查只在 `apply: true` 时进行。`apply: true` 在一个加锁事务里把每个 WorkItem 写成 mission。Acceptance 条目变成 mission tasks；deps、scope、context 和原始 `ticketID` 保留。任何校验或持久化失败都不会留下部分 plan。
 

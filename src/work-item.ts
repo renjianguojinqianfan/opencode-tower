@@ -3,7 +3,7 @@ import { isValidBranchName } from "./git";
 import { normalizeScope, validateScope } from "./scope";
 import { MISSION_ID_PATTERN } from "./store";
 
-export type MissionKind = "build" | "survey";
+export type MissionKind = "build" | "survey" | "artifact";
 
 export interface WorkItem {
   id: string;
@@ -123,8 +123,8 @@ export class TicketGraphPlanner {
       if (typeof value.title !== "string" || !value.title.trim()) {
         return fail("missing-title", `Work item ${id} requires a title.`);
       }
-      if (value.kind !== undefined && value.kind !== "build" && value.kind !== "survey") {
-        return fail("invalid-kind", `Work item ${id} kind must be "build" or "survey".`);
+      if (value.kind !== undefined && value.kind !== "build" && value.kind !== "survey" && value.kind !== "artifact") {
+        return fail("invalid-kind", `Work item ${id} kind must be "build", "survey", or "artifact".`);
       }
       if (!Array.isArray(value.scope)) return fail("missing-scope", `Work item ${id} requires scope.`);
       if (value.scope.length === 0) return fail("empty-scope", `Work item ${id} has empty scope.`);

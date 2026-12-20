@@ -45,8 +45,12 @@ _避免_：worker
 _避免_：task、job
 
 **Mission kind**：
-`build`（代码 diff + 独立 review）、`survey`（只读、零改动、merge noop）或 `artifact`（人工验收）。当前实现 build 与 survey，artifact 未实现。
+`build`（代码 diff + 独立 review）、`survey`（只读、零改动、merge noop）或 `artifact`（提交交付物 + 整 tip 验收）。
 _避免_：type
+
+**Artifact mission**：
+`kind: "artifact"` 的 mission：worker 提交交付物并在 `TowerComplete` 带非空 `keyArtifacts`（仓库内相对路径、在 scope 内、在 branch diff 中、tip 上是 blob）；controller 用 `TowerMission action:"accept"` 把 `acceptance.acceptanceTip` 绑定到 `completionTip` 验收整个 tip。新提交移动 branch tip 或 `TowerRebase` 更新 `completionTip` 后旧验收失效（rebase 清除 `acceptance`，需重新 accept）；merge 门禁不要求 review，独立 review 仅 advisory。
+_避免_：asset mission、artifact approval
 
 **Base**：
 Tower 把 mission 合并回去的本地分支。
@@ -57,11 +61,11 @@ mission 分支末端的 commit SHA。
 _避免_：head
 
 **Review**：
-绑定到具体 tip 的结论；只有 `clean` 且 `merge` 才批准。
+绑定到具体 tip 的结论；对 build mission，只有 `clean` 且 `merge` 才批准；对 artifact mission，独立 review 只是 advisory，merge 门禁要求的是 tip 绑定的 artifact acceptance。
 _避免_：approval
 
 **Merge gate**：
-合并 mission 分支前按顺序检查的前置条件集合。
+合并 mission 分支前按顺序检查的前置条件集合；artifact mission 用 tip 绑定的 acceptance 替代 build 的 clean review / waiver 检查。
 _避免_：review gate
 
 **Deps**：

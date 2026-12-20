@@ -53,7 +53,7 @@ describe("TicketGraphPlanner", () => {
     });
   });
 
-  test("defaults kind to build and accepts survey", () => {
+  test("defaults kind to build and accepts survey and artifact", () => {
     const build = planner.preview([item()], { base: "main" });
     expect(build.ok).toBe(true);
     if (!build.ok) return;
@@ -63,10 +63,15 @@ describe("TicketGraphPlanner", () => {
     expect(survey.ok).toBe(true);
     if (!survey.ok) return;
     expect(survey.data.missions[0]?.kind).toBe("survey");
+
+    const artifact = planner.preview([item({ kind: "artifact" })], { base: "main" });
+    expect(artifact.ok).toBe(true);
+    if (!artifact.ok) return;
+    expect(artifact.data.missions[0]?.kind).toBe("artifact");
   });
 
   test("rejects invalid kind", () => {
-    expect(reason([item({ kind: "artifact" as never })])).toBe("invalid-kind");
+    expect(reason([item({ kind: "other" as never })])).toBe("invalid-kind");
     expect(reason([item({ kind: 42 as never })])).toBe("invalid-kind");
   });
 

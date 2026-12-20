@@ -48,6 +48,8 @@ class FakeGit implements GitPort {
   switchCalls: Array<{ cwd: string; branch: string; startPoint?: string }> = [];
   hasCommitsSinceCalls: Array<{ base: string; cwd: string }> = [];
   changedFilesCalls: Array<{ from: string; to: string }> = [];
+  isBlobCalls: Array<{ rev: string; path: string }> = [];
+  blobs = new Map<string, boolean>();
   ancestorCalls: Array<{ ancestor: string; descendant: string }> = [];
   ancestorOverride?: (ancestor: string, descendant: string) => boolean | undefined;
   missing = new Set<string>();
@@ -116,6 +118,11 @@ class FakeGit implements GitPort {
   async changedFiles(from: string, to: string): Promise<string[]> {
     this.changedFilesCalls.push({ from, to });
     return this.changedPairs.get(`${from}..${to}`) ?? this.changed;
+  }
+
+  async isBlob(rev: string, path: string): Promise<boolean> {
+    this.isBlobCalls.push({ rev, path });
+    return this.blobs.get(`${rev}:${path}`) ?? true;
   }
 
   async dirtyFiles(): Promise<string[]> {
@@ -388,6 +395,59 @@ async function reviewedMission(
   return result;
 }
 
+async function artifactCompleted(
+  service: MissionService,
+  store: TowerStore,
+  git: FakeGit,
+  missionID = "a1",
+  keyArtifacts: string[] = ["dist/bundle.txt"],
+  changed: string[] = ["dist/bundle.txt"],
+) {
+  const mission = (await store.readMission(missionID)) as Mission;
+  const spawned = await service.spawn({ missionID });
+  if (!spawned.ok || !spawned.data) throw new Error(spawned.ok ? "no-data" : `${spawned.reason}: ${spawned.message}`);
+  git.commits.add(spawned.data.worktree);
+  git.heads.set(spawned.data.worktree, `tip:${missionID}`);
+  git.branchTips.set(mission.branch, `tip:${missionID}`);
+  git.changed = changed;
+  const completed = await service.complete({
+    sessionID: spawned.data.sessionID,
+    missionID,
+    summary: `${missionID} delivered`,
+    tasksDone: mission.tasks.map((task) => task.id),
+    keyArtifacts,
+  });
+  if (!completed.ok) throw new Error(`${completed.reason}: ${completed.message}`);
+  return { mission, spawned: spawned.data, completed: completed.data! };
+}
+
+async function acceptedArtifact(
+  service: MissionService,
+  store: TowerStore,
+  git: FakeGit,
+  missionID = "a1",
+  keyArtifacts: string[] = ["dist/bundle.txt"],
+  changed: string[] = ["dist/bundle.txt"],
+) {
+  const result = await artifactCompleted(service, store, git, missionID, keyArtifacts, changed);
+  const accepted = await service.mission({
+    missionID,
+    action: "accept",
+    acceptanceTip: result.completed.tip,
+    summary: "accepted by controller",
+  });
+  if (!accepted.ok) throw new Error(`${accepted.reason}: ${accepted.message}`);
+  return result;
+}
+
+const ARTIFACT_MISSION = {
+  id: "a1",
+  title: "release bundle",
+  kind: "artifact" as const,
+  scope: ["dist/", "src/report.ts"],
+  tasks: ["produce bundle"],
+};
+
 async function mergedBuild(
   service: MissionService,
   store: TowerStore,
@@ -473,7 +533,7 @@ describe("mission service", () => {
     expect(await store.readMission("s1")).toMatchObject({ status: "planned", kind: "survey" });
 
     const invalid = await service.plan({
-      missions: [{ id: "s2", title: "bad kind", kind: "artifact" as never, scope: ["src/beta.ts"] }],
+      missions: [{ id: "s2", title: "bad kind", kind: "other" as never, scope: ["src/beta.ts"] }],
     });
     expect(invalid).toMatchObject({ ok: false, reason: "invalid-kind" });
   });
@@ -489,7 +549,7 @@ describe("mission service", () => {
     expect(preview.data.missions[0]?.kind).toBe("survey");
 
     const invalid = await service.planItems({
-      items: [{ id: "s2", title: "bad", kind: "artifact" as never, acceptance: ["x"], scope: ["src/beta.ts"] }],
+      items: [{ id: "s2", title: "bad", kind: "other" as never, acceptance: ["x"], scope: ["src/beta.ts"] }],
     });
     expect(invalid).toMatchObject({ ok: false, reason: "invalid-kind" });
 
@@ -673,6 +733,415 @@ describe("mission service", () => {
       tasksDone: ["t1"],
     });
     expect(completed).toMatchObject({ ok: false, reason: "branch-missing" });
+  });
+
+  test("plans artifact missions, planItems carries artifact kind, and briefs keyArtifacts rules", async () => {
+    const { store, service, sessions } = await harness({ ticketGraph: true });
+    const planned = await service.plan({ missions: [ARTIFACT_MISSION] });
+    expect(planned.ok).toBe(true);
+    expect(await store.readMission("a1")).toMatchObject({ status: "planned", kind: "artifact" });
+
+    const preview = await service.planItems({
+      items: [{ id: "a2", title: "artifact item", kind: "artifact", acceptance: ["deliver"], scope: ["dist/"] }],
+    });
+    expect(preview.ok).toBe(true);
+    if (preview.ok && preview.data) expect(preview.data.missions[0]?.kind).toBe("artifact");
+
+    const spawned = await service.spawn({ missionID: "a1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const brief = sessions.prompts.find((entry) => entry.sessionID === spawned.data!.sessionID)?.text ?? "";
+    expect(brief).toContain("artifact mission");
+    expect(brief).toContain("keyArtifacts");
+    expect(brief).toContain("entire mission tip");
+    expect(brief).toContain("blob");
+  });
+
+  test("artifact complete requires valid keyArtifacts in scope, diff, and tip blobs", async () => {
+    const { store, service, git } = await harness();
+    await service.plan({ missions: [ARTIFACT_MISSION] });
+    const spawned = await service.spawn({ missionID: "a1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const { sessionID, worktree } = spawned.data;
+    git.commits.add(worktree);
+    git.heads.set(worktree, "tip:a1");
+    git.branchTips.set("feat/release-bundle", "tip:a1");
+    const base = { sessionID, missionID: "a1", summary: "bundle ready", tasksDone: ["t1"] };
+
+    expect(await service.complete(base)).toMatchObject({ ok: false, reason: "missing-artifacts" });
+    expect(await service.complete({ ...base, keyArtifacts: [] })).toMatchObject({
+      ok: false,
+      reason: "missing-artifacts",
+    });
+
+    for (const bad of ["/etc/passwd", "C:/temp/a.txt", "../outside.txt", "dist/../escape.txt", "   ", ""]) {
+      expect(await service.complete({ ...base, keyArtifacts: [bad] })).toMatchObject({
+        ok: false,
+        reason: "invalid-artifacts",
+      });
+    }
+
+    git.changed = ["dist/bundle.txt", "src/report.ts", "dist/extra.bin", "other/out.txt"];
+    expect(await service.complete({ ...base, keyArtifacts: ["other/out.txt"] })).toMatchObject({
+      ok: false,
+      reason: "invalid-artifacts",
+    });
+    expect(await service.complete({ ...base, keyArtifacts: ["dist/missing.txt"] })).toMatchObject({
+      ok: false,
+      reason: "invalid-artifacts",
+    });
+
+    git.blobs.set("tip:a1:dist/bundle.txt", false);
+    const notBlob = await service.complete({ ...base, keyArtifacts: ["dist/bundle.txt"] });
+    expect(notBlob).toMatchObject({ ok: false, reason: "invalid-artifacts" });
+    if (!notBlob.ok) expect(notBlob.message).toContain("blob");
+    git.blobs.set("tip:a1:dist/bundle.txt", true);
+
+    expect((await store.readMission("a1"))?.status).toBe("active");
+    const completed = await service.complete({
+      ...base,
+      keyArtifacts: ["dist/bundle.txt", "./dist/bundle.txt", "src\\report.ts"],
+    });
+    expect(completed.ok).toBe(true);
+    if (!completed.ok || !completed.data) return;
+    expect(completed.data.tip).toBe("tip:a1");
+    const updated = (await store.readMission("a1")) as Mission;
+    expect(updated.status).toBe("completed");
+    expect(updated.completionTip).toBe("tip:a1");
+    expect(updated.keyArtifacts).toEqual(["dist/bundle.txt", "src/report.ts"]);
+    expect(updated.completionReport).toContain("Key artifacts");
+    expect(updated.completionReport).toContain("- dist/bundle.txt");
+    expect(updated.completionReport).toContain("Completion tip: tip:a1");
+    expect(updated.completionReport).toContain("entire");
+    expect(updated.completionReport).toContain("Additional committed files included in this tip: 2");
+    const log = await readFile(store.paths.log, "utf8");
+    expect(log).toContain('"kind":"artifact"');
+    expect(log).toContain('"keyArtifacts":["dist/bundle.txt","src/report.ts"]');
+  });
+
+  test("artifact complete refuses a missing branch and measures keyArtifacts against the spawn snapshot diff", async () => {
+    const SPAWN_BASE = "abc1234def567890abc1234def567890abc1234d";
+    const first = await harness();
+    await first.service.plan({ missions: [ARTIFACT_MISSION] });
+    const spawned = await first.service.spawn({ missionID: "a1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    first.git.commits.add(spawned.data.worktree);
+    first.git.heads.set(spawned.data.worktree, "tip:a1");
+    first.git.branchTips.set("feat/release-bundle", "tip:a1");
+    first.git.branches.delete("feat/release-bundle");
+    expect(
+      await first.service.complete({
+        sessionID: spawned.data.sessionID,
+        missionID: "a1",
+        summary: "ready",
+        tasksDone: ["t1"],
+        keyArtifacts: ["dist/bundle.txt"],
+      }),
+    ).toMatchObject({ ok: false, reason: "branch-missing" });
+
+    const second = await harness();
+    await second.service.plan({ missions: [ARTIFACT_MISSION] });
+    second.git.baseDirty = { paths: ["snapshot-only.txt"], unmerged: [] };
+    second.git.snapshotCommit = SPAWN_BASE;
+    const snapSpawned = await second.service.spawn({ missionID: "a1" });
+    if (!snapSpawned.ok || !snapSpawned.data) throw new Error(snapSpawned.message);
+    expect(snapSpawned.data.mission.spawnBase).toBe(SPAWN_BASE);
+    second.git.commits.add(snapSpawned.data.worktree);
+    second.git.heads.set(snapSpawned.data.worktree, "tip:a1");
+    second.git.branchTips.set("feat/release-bundle", "tip:a1");
+    second.git.changed = ["snapshot-only.txt"];
+    second.git.changedPairs.set(`${SPAWN_BASE}..tip:a1`, ["dist/bundle.txt"]);
+    second.git.changedPairs.set("base-tip..tip:a1", ["dist/bundle.txt", "snapshot-only.txt"]);
+    second.git.changedFilesCalls.length = 0;
+    const completed = await second.service.complete({
+      sessionID: snapSpawned.data.sessionID,
+      missionID: "a1",
+      summary: "ready",
+      tasksDone: ["t1"],
+      keyArtifacts: ["dist/bundle.txt"],
+    });
+    expect(completed.ok).toBe(true);
+    expect(second.git.changedFilesCalls).toEqual([{ from: SPAWN_BASE, to: "tip:a1" }]);
+    expect(second.git.isBlobCalls).toEqual([{ rev: "tip:a1", path: "dist/bundle.txt" }]);
+  });
+
+  test("build and survey missions reject non-empty keyArtifacts", async () => {
+    const { store, service, git } = await harness();
+    await plan(service);
+    await service.plan({
+      missions: [{ id: "s1", title: "read alpha", kind: "survey", scope: ["src/alpha.ts"], tasks: ["inspect"] }],
+    });
+    const build = await service.spawn({ missionID: "t1" });
+    if (!build.ok || !build.data) throw new Error(build.message);
+    const buildMission = (await store.readMission("t1")) as Mission;
+    git.commits.add(build.data.worktree);
+    git.heads.set(build.data.worktree, "tip:t1");
+    git.branchTips.set(buildMission.branch, "tip:t1");
+    expect(
+      await service.complete({
+        sessionID: build.data.sessionID,
+        missionID: "t1",
+        summary: "done",
+        tasksDone: buildMission.tasks.map((task) => task.id),
+        keyArtifacts: ["src/alpha.ts"],
+      }),
+    ).toMatchObject({ ok: false, reason: "invalid-artifacts" });
+
+    const survey = await service.spawn({ missionID: "s1" });
+    if (!survey.ok || !survey.data) throw new Error(survey.message);
+    expect(
+      await service.complete({
+        sessionID: survey.data.sessionID,
+        missionID: "s1",
+        summary: "done",
+        tasksDone: ["t1"],
+        keyArtifacts: ["src/alpha.ts"],
+      }),
+    ).toMatchObject({ ok: false, reason: "invalid-artifacts" });
+  });
+
+  test("artifact accept validates mission state and records tip-bound acceptance", async () => {
+    const { store, service, git } = await harness();
+    await plan(service);
+    await service.plan({ missions: [ARTIFACT_MISSION] });
+    await service.plan({
+      missions: [{ id: "b1", title: "build alpha", scope: ["src/other.ts"], tasks: ["build"] }],
+    });
+
+    expect(await service.mission({ action: "accept", acceptanceTip: "tip:a1" })).toMatchObject({
+      ok: false,
+      reason: "missing-mission",
+    });
+    expect(await service.mission({ missionID: "nope", action: "accept", acceptanceTip: "tip:a1" })).toMatchObject({
+      ok: false,
+      reason: "not-found",
+    });
+    expect(await service.mission({ missionID: "b1", action: "accept", acceptanceTip: "tip:b1" })).toMatchObject({
+      ok: false,
+      reason: "not-artifact",
+    });
+
+    const spawned = await service.spawn({ missionID: "a1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    expect(await service.mission({ missionID: "a1", action: "accept", acceptanceTip: "tip:a1" })).toMatchObject({
+      ok: false,
+      reason: "not-completed",
+    });
+
+    const mission = (await store.readMission("a1")) as Mission;
+    git.commits.add(spawned.data.worktree);
+    git.heads.set(spawned.data.worktree, "tip:a1");
+    git.branchTips.set("feat/release-bundle", "tip:a1");
+    git.changed = ["dist/bundle.txt"];
+    const completed = await service.complete({
+      sessionID: spawned.data.sessionID,
+      missionID: "a1",
+      summary: "bundle ready",
+      tasksDone: mission.tasks.map((task) => task.id),
+      keyArtifacts: ["dist/bundle.txt"],
+    });
+    expect(completed.ok).toBe(true);
+
+    expect(await service.mission({ missionID: "a1", action: "accept" })).toMatchObject({
+      ok: false,
+      reason: "missing-acceptance-tip",
+    });
+    expect(
+      await service.mission({ missionID: "a1", action: "accept", acceptanceTip: "   " }),
+    ).toMatchObject({ ok: false, reason: "missing-acceptance-tip" });
+    expect(
+      await service.mission({ missionID: "a1", action: "accept", acceptanceTip: "tip:a1", text: "note" }),
+    ).toMatchObject({ ok: false, reason: "invalid-input" });
+    expect(
+      await service.mission({ missionID: "a1", action: "accept", acceptanceTip: "other-tip" }),
+    ).toMatchObject({ ok: false, reason: "completion-tip-mismatch" });
+
+    git.branchTips.set("feat/release-bundle", "moved-tip");
+    expect(
+      await service.mission({ missionID: "a1", action: "accept", acceptanceTip: "tip:a1" }),
+    ).toMatchObject({ ok: false, reason: "tip-moved" });
+    git.branches.delete("feat/release-bundle");
+    expect(
+      await service.mission({ missionID: "a1", action: "accept", acceptanceTip: "tip:a1" }),
+    ).toMatchObject({ ok: false, reason: "tip-moved" });
+    git.branches.add("feat/release-bundle");
+    git.branchTips.set("feat/release-bundle", "tip:a1");
+
+    await store.updateState((state) => {
+      state.autoWake = { consecutive: 3, pausedAt: "2026-01-01T00:00:00.000Z" };
+    });
+    const accepted = await service.mission({
+      missionID: "a1",
+      action: "accept",
+      acceptanceTip: "tip:a1",
+      summary: "  looks good  ",
+    });
+    expect(accepted.ok).toBe(true);
+    const updated = (await store.readMission("a1")) as Mission;
+    expect(updated.acceptance).toEqual({
+      acceptanceTip: "tip:a1",
+      acceptedAt: expect.any(String),
+      summary: "looks good",
+    });
+    expect((await store.readState())?.autoWake?.consecutive).toBeUndefined();
+    expect((await store.readState())?.autoWake?.pausedAt).toBeUndefined();
+    const log = await readFile(store.paths.log, "utf8");
+    expect(log).toContain("artifact-accepted");
+    expect(log).toContain('"acceptanceTip":"tip:a1"');
+  });
+
+  test("artifact acceptance is tip-bound: new commits and rebase require fresh acceptance", async () => {
+    const { store, service, git } = await harness();
+    await service.plan({ missions: [ARTIFACT_MISSION] });
+    await acceptedArtifact(service, store, git);
+
+    git.branchTips.set("feat/release-bundle", "new-tip");
+    expect(
+      await service.mission({ missionID: "a1", action: "accept", acceptanceTip: "tip:a1" }),
+    ).toMatchObject({ ok: false, reason: "tip-moved" });
+    expect(await service.merge({ missionID: "a1" })).toMatchObject({ ok: false, reason: "tip-moved" });
+    git.branchTips.set("feat/release-bundle", "tip:a1");
+
+    git.ancestor = false;
+    const rebased = await service.rebase({ missionID: "a1" });
+    expect(rebased.ok).toBe(true);
+    let mission = (await store.readMission("a1")) as Mission;
+    expect(mission.completionTip).toBe("rebase-tip");
+    expect(mission.acceptance).toBeUndefined();
+    expect(mission.rebaseWaivers).toBeUndefined();
+    expect(await readFile(store.paths.log, "utf8")).toContain('"acceptanceCleared":true');
+
+    git.ancestor = true;
+    expect(await service.merge({ missionID: "a1" })).toMatchObject({ ok: false, reason: "no-acceptance" });
+    expect(
+      await service.mission({ missionID: "a1", action: "accept", acceptanceTip: "tip:a1" }),
+    ).toMatchObject({ ok: false, reason: "completion-tip-mismatch" });
+    const reaccepted = await service.mission({ missionID: "a1", action: "accept", acceptanceTip: "rebase-tip" });
+    expect(reaccepted.ok).toBe(true);
+    mission = (await store.readMission("a1")) as Mission;
+    expect(mission.acceptance).toMatchObject({ acceptanceTip: "rebase-tip" });
+
+    const merged = await service.merge({ missionID: "a1" });
+    expect(merged.ok).toBe(true);
+    expect(git.mergeCalls).toHaveLength(1);
+    expect(git.mergeCalls[0]?.ref).toBe("rebase-tip");
+    expect((await store.readMission("a1"))?.status).toBe("merged");
+    expect(await readFile(store.paths.log, "utf8")).toContain('"kind":"artifact"');
+  });
+
+  test("artifact merge requires acceptance even with a clean review, and needs no review after acceptance", async () => {
+    const { store, service, git } = await harness();
+    await service.plan({ missions: [ARTIFACT_MISSION] });
+    await artifactCompleted(service, store, git);
+    const request = await service.requestReview({ missionID: "a1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const verdict = await service.review({
+      sessionID: request.data.sessionID,
+      missionID: "a1",
+      status: "clean",
+      summary: "advisory clean",
+    });
+    expect(verdict.ok).toBe(true);
+    expect(await store.readReview("a1")).toMatchObject({ status: "clean", merge: "merge", tip: "tip:a1" });
+
+    expect(await service.merge({ missionID: "a1" })).toMatchObject({ ok: false, reason: "no-acceptance" });
+    expect(git.merged).toBe(false);
+
+    const accepted = await service.mission({ missionID: "a1", action: "accept", acceptanceTip: "tip:a1" });
+    expect(accepted.ok).toBe(true);
+    const merged = await service.merge({ missionID: "a1" });
+    expect(merged.ok).toBe(true);
+    expect(git.mergeCalls).toHaveLength(1);
+    expect(git.mergeCalls[0]?.ref).toBe("tip:a1");
+    expect((await store.readMission("a1"))?.status).toBe("merged");
+
+    await service.plan({
+      missions: [{ ...ARTIFACT_MISSION, id: "a2", title: "second bundle", scope: ["out/"] }],
+    });
+    await acceptedArtifact(service, store, git, "a2", ["out/result.txt"], ["out/result.txt"]);
+    expect(await store.readReview("a2")).toBeUndefined();
+    git.merged = false;
+    git.mergeCalls.length = 0;
+    const second = await service.merge({ missionID: "a2" });
+    expect(second.ok).toBe(true);
+    expect(git.mergeCalls[0]?.ref).toBe("tip:a2");
+    expect((await store.readMission("a2"))?.status).toBe("merged");
+  });
+
+  test("artifact merge enforces completion-tip match, stale base, scope, and base-dirty", async () => {
+    const { store, service, git } = await harness();
+    await service.plan({ missions: [ARTIFACT_MISSION] });
+    await acceptedArtifact(service, store, git);
+
+    const mission = (await store.readMission("a1")) as Mission;
+    await store.transaction(async (tx) => {
+      await tx.writeMission({
+        ...mission,
+        acceptance: { acceptanceTip: "wrong-tip", acceptedAt: "2026-01-01T00:00:00.000Z" },
+      });
+    });
+    expect(await service.merge({ missionID: "a1" })).toMatchObject({
+      ok: false,
+      reason: "completion-tip-mismatch",
+    });
+    await store.transaction(async (tx) => {
+      await tx.writeMission({ ...mission, completionTip: null });
+    });
+    expect(await service.merge({ missionID: "a1" })).toMatchObject({ ok: false, reason: "tip-moved" });
+    await store.transaction(async (tx) => {
+      await tx.writeMission(mission);
+    });
+
+    git.ancestor = false;
+    expect(await service.merge({ missionID: "a1" })).toMatchObject({ ok: false, reason: "stale-base" });
+    git.ancestor = true;
+
+    git.changed = ["dist/bundle.txt", "outside.txt"];
+    expect(await service.merge({ missionID: "a1" })).toMatchObject({ ok: false, reason: "out-of-scope" });
+    git.changed = ["dist/bundle.txt"];
+
+    git.dirty = ["dist/bundle.txt"];
+    expect(await service.merge({ missionID: "a1" })).toMatchObject({ ok: false, reason: "base-dirty" });
+    git.dirty = [];
+
+    expect((await service.merge({ missionID: "a1" })).ok).toBe(true);
+  });
+
+  test("artifact merge uses spawnBase diff for out-of-scope and base diff for base-dirty", async () => {
+    const SPAWN_BASE = "abc1234def567890abc1234def567890abc1234d";
+    const { store, service, git } = await harness();
+    await service.plan({ missions: [ARTIFACT_MISSION] });
+    git.baseDirty = { paths: ["snapshot-only.txt"], unmerged: [] };
+    git.snapshotCommit = SPAWN_BASE;
+    const spawned = await service.spawn({ missionID: "a1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const mission = (await store.readMission("a1")) as Mission;
+    expect(mission.spawnBase).toBe(SPAWN_BASE);
+    git.commits.add(spawned.data.worktree);
+    git.heads.set(spawned.data.worktree, "tip:a1");
+    git.branchTips.set("feat/release-bundle", "tip:a1");
+    git.changedPairs.set(`${SPAWN_BASE}..tip:a1`, ["dist/bundle.txt"]);
+    git.changedPairs.set("base-tip..tip:a1", ["dist/bundle.txt", "snapshot-only.txt"]);
+    git.changed = ["dist/bundle.txt", "snapshot-only.txt"];
+    const completed = await service.complete({
+      sessionID: spawned.data.sessionID,
+      missionID: "a1",
+      summary: "ready",
+      tasksDone: mission.tasks.map((task) => task.id),
+      keyArtifacts: ["dist/bundle.txt"],
+    });
+    expect(completed.ok).toBe(true);
+    expect((await service.mission({ missionID: "a1", action: "accept", acceptanceTip: "tip:a1" })).ok).toBe(true);
+
+    git.dirty = ["snapshot-only.txt"];
+    expect(await service.merge({ missionID: "a1" })).toMatchObject({ ok: false, reason: "base-dirty" });
+    git.dirty = [];
+    git.changedFilesCalls.length = 0;
+    const merged = await service.merge({ missionID: "a1" });
+    expect(merged.ok).toBe(true);
+    expect(git.changedFilesCalls).toEqual([
+      { from: SPAWN_BASE, to: "tip:a1" },
+      { from: "base-tip", to: "tip:a1" },
+    ]);
   });
 
   test("worker briefing stays project-generic", async () => {

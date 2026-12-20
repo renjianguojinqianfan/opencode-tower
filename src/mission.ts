@@ -55,6 +55,12 @@ export interface RebaseWaiver {
   toCommit: string;
 }
 
+export interface ArtifactAcceptance {
+  acceptanceTip: string;
+  acceptedAt: string;
+  summary?: string;
+}
+
 export interface Mission extends MissionFile {
   id: string;
   title: string;
@@ -73,6 +79,7 @@ export interface Mission extends MissionFile {
   blockers: string[];
   completionTip: string | null;
   completionReport?: string;
+  keyArtifacts?: string[];
   spawnBase?: string;
   reviewRound: number;
   createdAt: string;
@@ -90,7 +97,8 @@ export interface Mission extends MissionFile {
   ticketSource?: string;
   /** Producer kind, for example "work-item"; not a file path. */
   source?: string;
-  acceptance?: string[];
+  /** Work-item acceptance criteria (string[]) or an artifact acceptance record. */
+  acceptance?: string[] | ArtifactAcceptance;
 }
 
 export interface TicketCloseInput {
@@ -220,6 +228,60 @@ function fail(reason: string, message: string): { ok: false; reason: string; mes
   return { ok: false, reason, message };
 }
 
+function normalizeArtifactPaths(paths: string[]): { ok: true; paths: string[] } | { ok: false; message: string } {
+  const normalized: string[] = [];
+  for (const raw of paths) {
+    if (typeof raw !== "string") {
+      return {
+        ok: false,
+        message: `keyArtifacts entries must be non-empty relative file paths inside the repository; received ${String(raw)}.`,
+      };
+    }
+    const trimmed = raw.trim();
+    if (trimmed === "" || /[\0\r\n]/.test(trimmed)) {
+      return {
+        ok: false,
+        message: `keyArtifacts entries must be non-empty relative file paths inside the repository; received "${raw}".`,
+      };
+    }
+    const candidate = normalizeRepoPath(trimmed);
+    if (
+      candidate === "" ||
+      candidate === "." ||
+      candidate.startsWith("/") ||
+      /^[A-Za-z]:/.test(candidate) ||
+      candidate.split("/").some((segment) => segment === ".." || segment === "")
+    ) {
+      return {
+        ok: false,
+        message: `keyArtifacts entries must be non-empty relative file paths inside the repository; received "${raw}".`,
+      };
+    }
+    if (!normalized.includes(candidate)) normalized.push(candidate);
+  }
+  return { ok: true, paths: normalized };
+}
+
+function artifactCompletionReport(
+  report: string,
+  keyArtifacts: string[],
+  changed: string[],
+  completionTip: string,
+): string {
+  const key = new Set(keyArtifacts);
+  const additional = changed.filter((path) => !key.has(path));
+  return [
+    "Key artifacts for acceptance:",
+    ...keyArtifacts.map((path) => `- ${path}`),
+    "",
+    `Completion tip: ${completionTip}`,
+    "Acceptance covers the entire current mission tip presented here, not only these key artifacts.",
+    `Additional committed files included in this tip: ${additional.length}.`,
+    "",
+    report,
+  ].join("\n");
+}
+
 export function isConflictBlocker(blocker: string): boolean {
   return blocker.startsWith("merge-conflict:") || blocker.startsWith("rebase-conflict:");
 }
@@ -327,6 +389,26 @@ export function workerBrief(mission: Mission): string {
       `- When finished, call TowerComplete with missionID="${mission.id}", a summary of your findings, and tasksDone listing every task id.`,
     ].join("\n");
   }
+  if (mission.kind === "artifact") {
+    return [
+      "You are the Tower worker for this artifact mission.",
+      briefHeader(mission),
+      "",
+      "Rules:",
+      ...(mission.spawnBase
+        ? [
+            `- Your branch starts from snapshot commit ${mission.spawnBase.slice(0, 7)}: the base checkout's uncommitted changes (WIP), captured at spawn so you can build on them. That commit is your foundation — never revert, amend, or claim it as your own work; your own commits go on top of it.`,
+          ]
+        : []),
+      "- Work only inside the mission worktree and the listed scope.",
+      "- Do not spawn subagents and do not ask the user questions.",
+      "- Do not merge or rebase; only Tower does that.",
+      "- Use the project's existing toolchain; do not install dependencies unless the mission requires it.",
+      "- Produce and commit the deliverables on your mission branch; the worktree must be clean when you complete.",
+      `- When finished, call TowerComplete with missionID="${mission.id}", a summary, tasksDone listing every task id, and keyArtifacts: an array of repository-relative paths of the key deliverables. Each path must be inside the mission scope, appear in this branch's committed diff, and exist as a file (blob) at the branch tip.`,
+      "- Acceptance covers the entire mission tip (all commits on the branch), not only the listed keyArtifacts; keep every change inside the scope.",
+    ].join("\n");
+  }
   return [
     "You are the Tower worker for this mission.",
     briefHeader(mission),
@@ -351,7 +433,9 @@ function resumeBrief(mission: Mission): string {
   return [
     `Resume mission ${mission.id}.`,
     `Work in ${mission.worktree} and stay inside scope ${mission.scope.join(", ")}.`,
-    `When finished, call TowerComplete with missionID="${mission.id}", a summary, and tasksDone=${JSON.stringify(tasks)}.`,
+    mission.kind === "artifact"
+      ? `When finished, call TowerComplete with missionID="${mission.id}", a summary, tasksDone=${JSON.stringify(tasks)}, and keyArtifacts (repository-relative paths inside scope, present in the branch diff and as blobs at the tip).`
+      : `When finished, call TowerComplete with missionID="${mission.id}", a summary, and tasksDone=${JSON.stringify(tasks)}.`,
     "If the previous shell tool was interrupted, continue from the current worktree state.",
   ].join("\n");
 }
@@ -467,7 +551,8 @@ export type MissionAction =
   | "retry-review"
   | "transcript"
   | "inbox"
-  | "inbox-ack";
+  | "inbox-ack"
+  | "accept";
 
 export const MAX_AUTO_WAKES = 8;
 export const AUTO_WAKE_COOLDOWN_MS = 300_000;
@@ -517,6 +602,7 @@ export interface MissionService {
     missionID: string;
     summary: string;
     tasksDone?: string[];
+    keyArtifacts?: string[];
   }): Promise<ServiceResult<{ mission: Mission; tip: string }>>;
   requestReview(input: { missionID: string; model?: SessionModel }): Promise<ServiceResult<{ mission: Mission; review: ReviewFile; sessionID: string }>>;
   review(input: {
@@ -538,6 +624,8 @@ export interface MissionService {
     action?: MissionAction;
     text?: string;
     messageID?: string;
+    acceptanceTip?: string;
+    summary?: string;
     model?: SessionModel;
   }): Promise<ServiceResult>;
   sendMessage(input: { sessionID: string; subject: string; body: string }): Promise<ServiceResult<{ id: string }>>;
@@ -579,7 +667,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     if (!raw) return undefined;
     return {
       ...raw,
-      kind: raw.kind === "survey" ? "survey" : "build",
+      kind: raw.kind === "survey" ? "survey" : raw.kind === "artifact" ? "artifact" : "build",
     } as Mission;
   }
 
@@ -1173,8 +1261,13 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (!MISSION_ID_PATTERN.test(entry.id)) return fail("invalid-id", `Invalid mission id: ${entry.id}`);
         if (seen.has(entry.id) || existingById.has(entry.id)) return fail("duplicate-id", `Mission id already exists: ${entry.id}`);
         if (!/^[\x20-\x7E]+$/.test(entry.title)) return fail("title-not-ascii", `Mission title must be ASCII: ${entry.title}`);
-        if (entry.kind !== undefined && entry.kind !== "build" && entry.kind !== "survey") {
-          return fail("invalid-kind", `Mission ${entry.id} kind must be "build" or "survey".`);
+        if (
+          entry.kind !== undefined &&
+          entry.kind !== "build" &&
+          entry.kind !== "survey" &&
+          entry.kind !== "artifact"
+        ) {
+          return fail("invalid-kind", `Mission ${entry.id} kind must be "build", "survey", or "artifact".`);
         }
 
         const scope = normalizeScope(entry.scope);
@@ -1305,27 +1398,78 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (!roster || roster.role !== "worker" || roster.mission !== mission.id) {
         return fail("not-worker", `Session ${input.sessionID} is not the worker for ${mission.id}.`);
       }
+      if (input.keyArtifacts !== undefined && !Array.isArray(input.keyArtifacts)) {
+        return fail("invalid-artifacts", "keyArtifacts must be an array of repository-relative paths.");
+      }
+      const rawKeyArtifacts = input.keyArtifacts ?? [];
+      if (mission.kind !== "artifact" && rawKeyArtifacts.length > 0) {
+        return fail("invalid-artifacts", `Mission ${mission.id} is a ${mission.kind} mission and does not accept keyArtifacts.`);
+      }
+      if (mission.kind === "artifact" && rawKeyArtifacts.length === 0) {
+        return fail("missing-artifacts", `Artifact mission ${mission.id} requires at least one keyArtifacts path.`);
+      }
       if (!mission.worktree) return fail("no-worktree", `Mission ${mission.id} has no worktree.`);
       if (!(await git.isClean(mission.worktree))) return fail("worktree-dirty", "The mission worktree has uncommitted changes.");
       const done = new Set(input.tasksDone ?? []);
       const open = mission.tasks.filter((task) => !task.done && !done.has(task.id));
       if (open.length > 0) return fail("open-tasks", `Incomplete tasks: ${open.map((task) => task.id).join(", ")}.`);
-      const tip = await git.head(mission.worktree);
+      const worktreeTip = await git.head(mission.worktree);
+      let completionTip = worktreeTip;
+      let keyArtifacts: string[] | undefined;
+      let artifactChanged: string[] = [];
       if (mission.kind === "survey") {
         const diff = await surveyDiff(mission);
         if (!diff.exists) {
           return fail("branch-missing", `Mission ${mission.id} branch ${mission.branch} does not exist.`);
         }
         if (diff.changed.length > 0) return surveyChangeFailure(mission, diff.changed);
-        if (diff.tip && tip !== diff.tip) {
+        if (diff.tip && worktreeTip !== diff.tip) {
           return fail(
             "tip-moved",
-            `Mission ${mission.id} worktree HEAD ${tip} does not match branch ${mission.branch} at ${diff.tip}.`,
+            `Mission ${mission.id} worktree HEAD ${worktreeTip} does not match branch ${mission.branch} at ${diff.tip}.`,
           );
+        }
+      } else if (mission.kind === "artifact") {
+        const parsed = normalizeArtifactPaths(rawKeyArtifacts);
+        if (!parsed.ok) return fail("invalid-artifacts", parsed.message);
+        keyArtifacts = parsed.paths;
+        if (!(await git.branchExists(mission.branch))) {
+          return fail("branch-missing", `Mission ${mission.id} branch ${mission.branch} does not exist.`);
+        }
+        completionTip = await git.branchTip(mission.branch);
+        const baseTip = await git.branchTip(mission.base);
+        const diffBase = await missionDiffBase(mission, baseTip, completionTip);
+        artifactChanged = (await git.changedFiles(diffBase, completionTip)).map(normalizeRepoPath);
+        const changedSet = new Set(artifactChanged);
+        const outsideScope = keyArtifacts.filter((path) => !isInScope(path, mission.scope));
+        if (outsideScope.length > 0) {
+          return fail(
+            "invalid-artifacts",
+            `keyArtifacts for mission ${mission.id} must stay inside scope (${mission.scope.join(", ")}): ${outsideScope.join(", ")}.`,
+          );
+        }
+        const notInDiff = keyArtifacts.filter((path) => !changedSet.has(path));
+        if (notInDiff.length > 0) {
+          return fail(
+            "invalid-artifacts",
+            `keyArtifacts for mission ${mission.id} must appear in the committed branch diff ${diffBase}..${completionTip}: ${notInDiff.join(", ")}.`,
+          );
+        }
+        if (git.isBlob) {
+          const notBlobs: string[] = [];
+          for (const path of keyArtifacts) {
+            if (!(await git.isBlob(completionTip, path))) notBlobs.push(path);
+          }
+          if (notBlobs.length > 0) {
+            return fail(
+              "invalid-artifacts",
+              `keyArtifacts for mission ${mission.id} must name files present as blobs at tip ${completionTip}: ${notBlobs.join(", ")}.`,
+            );
+          }
         }
       } else {
         let commitBase = mission.base;
-        if (mission.spawnBase && (await git.isAncestor(mission.spawnBase, tip))) {
+        if (mission.spawnBase && (await git.isAncestor(mission.spawnBase, worktreeTip))) {
           commitBase = mission.spawnBase;
         }
         if (!(await git.hasCommitsSince(commitBase, mission.worktree))) {
@@ -1333,11 +1477,16 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         }
       }
       if (!input.summary.trim()) return fail("no-report", "A completion summary is required.");
+      const completionReport =
+        mission.kind === "artifact" && keyArtifacts
+          ? artifactCompletionReport(input.summary.trim(), keyArtifacts, artifactChanged, completionTip)
+          : input.summary.trim();
       const updated: Mission = {
         ...mission,
         status: "completed",
-        completionTip: tip,
-        completionReport: input.summary.trim(),
+        completionTip,
+        completionReport,
+        ...(mission.kind === "artifact" && keyArtifacts ? { keyArtifacts } : {}),
         blockers: mission.blockers.filter((blocker) => !isConflictBlocker(blocker)),
         tasks: mission.tasks.map((task) => ({ ...task, done: true })),
         updatedAt: now(),
@@ -1347,12 +1496,19 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           await tx.writeMission(updated);
           tx.state.roster[input.sessionID] = { ...roster, status: "released" };
         },
-        { type: "mission-completed", missionID: mission.id, sessionID: input.sessionID, tip },
+        {
+          type: "mission-completed",
+          missionID: mission.id,
+          sessionID: input.sessionID,
+          tip: completionTip,
+          kind: mission.kind,
+          ...(mission.kind === "artifact" && keyArtifacts ? { keyArtifacts } : {}),
+        },
       );
 
-      await notifyTower(`Mission ${mission.id} completed at ${tip}: ${updated.completionReport}`);
+      await notifyTower(`Mission ${mission.id} completed at ${completionTip}: ${updated.completionReport}`);
       await noteProgress();
-      return { ok: true, message: `Mission ${mission.id} completed at ${tip}.`, data: { mission: updated, tip } };
+      return { ok: true, message: `Mission ${mission.id} completed at ${completionTip}.`, data: { mission: updated, tip: completionTip } };
     },
 
     async sendMessage(input) {
@@ -1712,17 +1868,40 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return fail("stale-base", `${state.base} has commits that ${mission.branch} does not contain.`);
       }
 
-      const review = await store.readReview(mission.id);
-      if (!review) return fail("no-review", `Mission ${mission.id} has no review.`);
-      if (review.status === "hold" || review.status === "fix-then-merge") {
-        return fail("review-hold", `Review is ${review.status}.`);
-      }
-      if (review.status !== "clean") return fail("not-clean", `Review is ${review.status}.`);
-      if (review.merge !== "merge") return fail("review-not-approved", "Review did not approve a merge.");
-      if (missionTip !== mission.completionTip) return fail("tip-moved", `Branch tip ${missionTip} moved after completion.`);
-      const reviewBinding = reviewBindingFor(mission, review.tip, missionTip);
-      if (reviewBinding === "stale-tip") {
-        return fail("tip-moved", `Review tip ${review.tip} does not match ${missionTip}.`);
+      let reviewBinding: ReviewBindingKind | undefined;
+      if (mission.kind === "artifact") {
+        const acceptance = mission.acceptance;
+        if (!acceptance || Array.isArray(acceptance)) {
+          return fail(
+            "no-acceptance",
+            `Artifact mission ${mission.id} has no acceptance; record one with TowerMission action "accept" before merging.`,
+          );
+        }
+        if (!mission.completionTip || missionTip !== mission.completionTip) {
+          return fail(
+            "tip-moved",
+            `Branch tip ${missionTip} moved after completion ${mission.completionTip ?? "(none)"} for artifact mission ${mission.id}.`,
+          );
+        }
+        if (acceptance.acceptanceTip !== mission.completionTip) {
+          return fail(
+            "completion-tip-mismatch",
+            `Acceptance tip ${acceptance.acceptanceTip} does not match completion tip ${mission.completionTip} for mission ${mission.id}.`,
+          );
+        }
+      } else {
+        const review = await store.readReview(mission.id);
+        if (!review) return fail("no-review", `Mission ${mission.id} has no review.`);
+        if (review.status === "hold" || review.status === "fix-then-merge") {
+          return fail("review-hold", `Review is ${review.status}.`);
+        }
+        if (review.status !== "clean") return fail("not-clean", `Review is ${review.status}.`);
+        if (review.merge !== "merge") return fail("review-not-approved", "Review did not approve a merge.");
+        if (missionTip !== mission.completionTip) return fail("tip-moved", `Branch tip ${missionTip} moved after completion.`);
+        reviewBinding = reviewBindingFor(mission, review.tip, missionTip);
+        if (reviewBinding === "stale-tip") {
+          return fail("tip-moved", `Review tip ${review.tip} does not match ${missionTip}.`);
+        }
       }
 
       const diffBase = await missionDiffBase(mission, baseTip, missionTip);
@@ -1834,7 +2013,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         );
         await handOffToWorker(
           mission,
-          `Merge conflict for ${mission.id} on ${state.base}. TowerMerge aborted the merge. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again.`,
+          mission.kind === "artifact"
+            ? `Merge conflict for ${mission.id} on ${state.base}. TowerMerge aborted the merge. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again with keyArtifacts.`
+            : `Merge conflict for ${mission.id} on ${state.base}. TowerMerge aborted the merge. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again.`,
         );
         return fail("merge-conflict", `Merge conflict; merge was aborted: ${message}`);
       }
@@ -1876,7 +2057,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           .catch(() => undefined);
         return fail(
           "tip-moved",
-          `Merged evaluated tip ${missionTip} for ${mission.id}, but branch ${mission.branch} advanced to ${branchNow}; run TowerRebase, then complete and review again before merging.`,
+          mission.kind === "artifact"
+            ? `Merged evaluated tip ${missionTip} for ${mission.id}, but branch ${mission.branch} advanced to ${branchNow}; run TowerRebase, then complete and accept the new tip before merging.`
+            : `Merged evaluated tip ${missionTip} for ${mission.id}, but branch ${mission.branch} advanced to ${branchNow}; run TowerRebase, then complete and review again before merging.`,
         );
       }
 
@@ -1897,6 +2080,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           missionID: mission.id,
           branch: mission.branch,
           mergedTip,
+          kind: mission.kind,
           ...(reviewBinding === "clean-rebase-waived" ? { review_waived: "yes" } : {}),
         },
       );
@@ -1978,24 +2162,37 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           `Rebase of ${mission.id} finished but postconditions failed (${problems.join("; ")}); no review waiver was recorded.`,
         );
       }
+      const isArtifact = mission.kind === "artifact";
+      const hadAcceptanceRecord = mission.acceptance !== undefined && !Array.isArray(mission.acceptance);
       const rebaseWaivers: RebaseWaiver[] = [...(mission.rebaseWaivers ?? []), { fromCommit, toCommit: newTip }];
       const updated: Mission = {
         ...mission,
         completionTip: newTip,
         lastRebaseAt: now(),
-        rebaseWaivers,
+        ...(isArtifact ? {} : { rebaseWaivers }),
         updatedAt: now(),
       };
+      if (isArtifact && hadAcceptanceRecord) delete updated.acceptance;
       await store.transaction(
         async (tx) => {
           await tx.writeMission(updated);
         },
-        { type: "mission-rebased", missionID: mission.id, fromCommit, toCommit: newTip, tip: newTip },
+        {
+          type: "mission-rebased",
+          missionID: mission.id,
+          fromCommit,
+          toCommit: newTip,
+          tip: newTip,
+          kind: mission.kind,
+          ...(isArtifact ? { acceptanceCleared: hadAcceptanceRecord } : {}),
+        },
       );
       await noteProgress();
       return {
         ok: true,
-        message: `Rebased ${mission.branch} onto ${state.base} at ${newTip}; conflict-free rebase waives the previous clean review.`,
+        message: isArtifact
+          ? `Rebased ${mission.branch} onto ${state.base} at ${newTip}; artifact acceptance was cleared and must be recorded again for the new tip.`
+          : `Rebased ${mission.branch} onto ${state.base} at ${newTip}; conflict-free rebase waives the previous clean review.`,
         data: { mission: updated, tip: newTip },
       };
     },
@@ -2372,6 +2569,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         "transcript",
         "inbox",
         "inbox-ack",
+        "accept",
       ];
       if (action !== undefined && !validActions.includes(action)) {
         return fail("invalid-action", `Unknown mission action: ${String(action)}.`);
@@ -2425,6 +2623,57 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           ok: true,
           message: `Acknowledged inbox message ${messageID}; ${unread} unread remain.`,
           data: { id: messageID, unread },
+        };
+      }
+      if (action === "accept") {
+        if (!input.missionID) return fail("missing-mission", "Mission id is required for action accept.");
+        const mission = await readMission(input.missionID);
+        if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+        if (mission.kind !== "artifact") {
+          return fail("not-artifact", `Mission ${mission.id} is ${mission.kind}, not an artifact mission.`);
+        }
+        if (mission.status !== "completed") return fail("not-completed", `Mission ${mission.id} is ${mission.status}.`);
+        const acceptanceTip = typeof input.acceptanceTip === "string" ? input.acceptanceTip.trim() : "";
+        if (acceptanceTip === "") return fail("missing-acceptance-tip", "acceptanceTip is required for action accept.");
+        if (!(await git.branchExists(mission.branch))) {
+          return fail("tip-moved", `Mission ${mission.id} branch ${mission.branch} does not exist.`);
+        }
+        const branchTip = await git.branchTip(mission.branch);
+        if (branchTip !== mission.completionTip) {
+          return fail(
+            "tip-moved",
+            `Branch ${mission.branch} is at ${branchTip}, but mission ${mission.id} completed at ${mission.completionTip ?? "(none)"}.`,
+          );
+        }
+        if (acceptanceTip !== mission.completionTip) {
+          return fail(
+            "completion-tip-mismatch",
+            `acceptanceTip ${acceptanceTip} does not match completion tip ${mission.completionTip} for mission ${mission.id}.`,
+          );
+        }
+        const summary = typeof input.summary === "string" ? input.summary.trim() : "";
+        const acceptance: ArtifactAcceptance = {
+          acceptanceTip,
+          acceptedAt: now(),
+          ...(summary ? { summary } : {}),
+        };
+        const updated: Mission = { ...mission, acceptance, updatedAt: now() };
+        await store.transaction(
+          async (tx) => {
+            await tx.writeMission(updated);
+          },
+          {
+            type: "artifact-accepted",
+            missionID: mission.id,
+            acceptanceTip,
+            ...(summary ? { summary } : {}),
+          },
+        );
+        await noteProgress();
+        return {
+          ok: true,
+          message: `Accepted artifact mission ${mission.id} at tip ${acceptanceTip}.`,
+          data: { mission: updated, acceptance },
         };
       }
       if (action === "review" || action === "resume" || action === "pause" || action === "abandon" || action === "retry-review") {
