@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runTowerCommand } from "../src/command";
@@ -11,6 +11,7 @@ import {
   MAX_AUTO_WAKES,
   RECONCILE_ALERT_CAP,
   REVIEWER_PERMISSIONS,
+  reviewerBrief,
   WORKER_PERMISSIONS,
   workerBrief,
   type Mission,
@@ -21,7 +22,7 @@ import {
   type WorktreePort,
 } from "../src/mission";
 import { createTowerMode } from "../src/mode";
-import { TowerStore } from "../src/store";
+import { TowerStore, type ReviewFile } from "../src/store";
 
 const dirs: string[] = [];
 
@@ -939,6 +940,100 @@ describe("mission service", () => {
 
     git.changed = ["src/alpha.ts", "src/registry.ts"];
     expect((await service.merge({ missionID: "t1" })).ok).toBe(true);
+  });
+
+  test("two review rounds archive history and brief the next reviewer with previous findings", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    const { spawned } = await completeMission(service, store, git, "t1");
+    const first = await service.requestReview({ missionID: "t1" });
+    if (!first.ok || !first.data) throw new Error(first.message);
+    const hold = await service.review({
+      sessionID: first.data.sessionID,
+      missionID: "t1",
+      status: "hold",
+      summary: "missing coverage",
+      findings: [
+        "missing test",
+        { type: "bug", title: "Edge case", severity: "high", summary: "empty input breaks" },
+      ],
+    });
+    expect(hold.ok).toBe(true);
+    expect((await store.listReviewHistory("t1")).map((review) => [review.round, review.status])).toEqual([
+      [1, "hold"],
+    ]);
+
+    const worktree = spawned.worktree;
+    git.commits.add(worktree);
+    git.heads.set(worktree, "tip:t1-rework");
+    git.branchTips.set("feat/alpha-feature", "tip:t1-rework");
+    const mission = (await store.readMission("t1")) as Mission;
+    const rework = await service.complete({
+      sessionID: spawned.sessionID,
+      missionID: "t1",
+      summary: "added test",
+      tasksDone: mission.tasks.map((task) => task.id),
+    });
+    expect(rework.ok).toBe(true);
+    const second = await service.requestReview({ missionID: "t1" });
+    if (!second.ok || !second.data) throw new Error(second.message);
+    const brief = sessions.prompts.find((prompt) => prompt.sessionID === second.data!.sessionID)?.text ?? "";
+    expect(brief).toContain("Previous review rounds:");
+    expect(brief).toContain("Round 1: hold — missing coverage");
+    expect(brief).toContain("missing test");
+    expect(brief).toContain("[bug/high] Edge case — empty input breaks");
+
+    const clean = await service.review({
+      sessionID: second.data.sessionID,
+      missionID: "t1",
+      status: "clean",
+      summary: "fixed",
+    });
+    expect(clean.ok).toBe(true);
+    const history = await store.listReviewHistory("t1");
+    expect(history.map((review) => [review.round, review.status])).toEqual([
+      [1, "hold"],
+      [2, "clean"],
+    ]);
+    expect((await store.readReview("t1"))?.status).toBe("clean");
+    expect((await readdir(store.paths.reviewHistory)).sort()).toEqual(["t1-r1.json", "t1-r2.json"]);
+  });
+
+  test("reviewerBrief shows only the five most recent previous rounds and tolerates missing history", async () => {
+    const { service, store } = await harness();
+    const planned = await service.plan({ missions: [PLAN[0]!] });
+    if (!planned.ok) throw new Error(planned.message);
+    const mission = (await store.readMission("t1")) as Mission;
+    const current: ReviewFile = {
+      missionID: "t1",
+      tip: "tip-8",
+      status: "pending",
+      merge: null,
+      reviewerSessionID: "ses_r8",
+      round: 8,
+      findings: [],
+    };
+    const legacy = reviewerBrief(mission, current, "main");
+    expect(legacy).not.toContain("Previous review rounds");
+
+    const history: ReviewFile[] = Array.from({ length: 7 }, (_, index) => ({
+      missionID: "t1",
+      tip: `tip-${index + 1}`,
+      status: "hold",
+      merge: "hold",
+      reviewerSessionID: "ses_r",
+      round: index + 1,
+      findings: [`finding-${index + 1}`],
+      summary: `summary-${index + 1}`,
+    }));
+    const brief = reviewerBrief(mission, current, "main", history);
+    expect(brief).toContain("Previous review rounds:");
+    expect(brief).not.toContain("Round 1:");
+    expect(brief).not.toContain("Round 2:");
+    expect(brief).not.toContain("finding-1");
+    expect(brief).toContain("Round 3: hold — summary-3");
+    expect(brief).toContain("Round 7: hold — summary-7");
+    expect(brief.indexOf("Round 3:")).toBeLessThan(brief.indexOf("Round 7:"));
   });
 
   test("caps review rounds at five", async () => {

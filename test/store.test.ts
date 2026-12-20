@@ -255,6 +255,66 @@ describe("TowerStore", () => {
     }
   });
 
+  test("archiveReview stores one file per round and listReviewHistory returns rounds ascending", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir);
+    const baseReview = {
+      missionID: "m1",
+      tip: "tip-1",
+      status: "hold" as const,
+      merge: "hold" as const,
+      reviewerSessionID: "ses_r",
+      round: 1,
+      findings: ["missing test"],
+    };
+    await store.archiveReview(baseReview);
+    await store.archiveReview({
+      ...baseReview,
+      round: 2,
+      status: "clean",
+      merge: "merge",
+      tip: "tip-2",
+      findings: [],
+    });
+    await store.archiveReview({ ...baseReview, findings: ["updated"] });
+
+    expect((await readdir(store.paths.reviewHistory)).sort()).toEqual(["m1-r1.json", "m1-r2.json"]);
+    const history = await store.listReviewHistory("m1");
+    expect(history.map((review) => review.round)).toEqual([1, 2]);
+    expect(history[0]?.findings).toEqual(["updated"]);
+    expect(history[1]?.status).toBe("clean");
+    expect(await store.readReview("m1")).toBeUndefined();
+    expect(await store.listReviewHistory("other")).toEqual([]);
+  });
+
+  test("listReviewHistory skips corrupt history files without throwing", async () => {
+    const dir = await tempDir();
+    let tick = 0;
+    const store = new TowerStore(dir, { now: () => Date.UTC(2026, 0, 1, 0, 0, tick++) });
+    await store.archiveReview({
+      missionID: "m1",
+      tip: "tip-1",
+      status: "clean",
+      merge: "merge",
+      reviewerSessionID: "ses_r",
+      round: 1,
+      findings: [],
+    });
+    await mkdir(store.paths.reviewHistory, { recursive: true });
+    await writeFile(join(store.paths.reviewHistory, "m1-r2.json"), "{broken", "utf8");
+    await writeFile(join(store.paths.reviewHistory, "m1-r3.json"), JSON.stringify({ status: 7 }), "utf8");
+    await writeFile(join(store.paths.reviewHistory, "m1-rx.json"), "{}", "utf8");
+    await writeFile(
+      join(store.paths.reviewHistory, "m1-r4.json"),
+      JSON.stringify({ missionID: "m2", status: "clean", round: 4, findings: [] }),
+      "utf8",
+    );
+
+    const history = await store.listReviewHistory("m1");
+    expect(history.map((review) => review.round)).toEqual([1]);
+    expect(await store.listReviewHistory("m2")).toEqual([]);
+  });
+
   test("refuses to recover corrupt state when backup fails and the source remains", async () => {
     const dir = await tempDir();
     const store = new TowerStore(dir, {

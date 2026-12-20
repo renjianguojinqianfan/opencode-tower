@@ -340,7 +340,27 @@ function resumeBrief(mission: Mission): string {
   ].join("\n");
 }
 
-export function reviewerBrief(mission: Mission, review: ReviewFile, base: string): string {
+export function reviewerBrief(
+  mission: Mission,
+  review: ReviewFile,
+  base: string,
+  history: ReviewFile[] = [],
+): string {
+  const previous = history.slice(-5);
+  const historyLines =
+    previous.length === 0
+      ? []
+      : [
+          "",
+          "Previous review rounds:",
+          ...previous.flatMap((round) => {
+            const header = `- Round ${round.round}: ${round.status}${round.summary ? ` — ${round.summary}` : ""}`;
+            const findings = (round.findings ?? []).map(formatFinding);
+            return findings.length === 0
+              ? [header, "  Findings: (none)"]
+              : [header, "  Findings:", ...findings.map((finding) => `  - ${finding}`)];
+          }),
+        ];
   return [
     "You are the independent Tower reviewer for this mission.",
     briefHeader(mission),
@@ -348,6 +368,7 @@ export function reviewerBrief(mission: Mission, review: ReviewFile, base: string
     `Exact tip under review: ${review.tip}`,
     `Round: ${review.round}`,
     `Author report: ${mission.completionReport ?? "(none)"}`,
+    ...historyLines,
     "",
     "Rules:",
     `- Inspect the committed diff with: git diff ${base}..${review.tip}`,
@@ -1235,7 +1256,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       );
 
       try {
-        await sessions.prompt({ sessionID: reviewerSessionID, text: reviewerBrief(updated, review, mission.base) });
+        const history = (await store.listReviewHistory(mission.id)).slice(-5);
+        await sessions.prompt({
+          sessionID: reviewerSessionID,
+          text: reviewerBrief(updated, review, mission.base, history),
+        });
       } catch (error) {
         return fail(
           "reviewer-prompt-failed",
@@ -1307,6 +1332,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         },
         { type: "review-completed", missionID: mission.id, status: input.status, round: review.round, tip: review.tip },
       );
+      // State is committed first; archiving is idempotent per round and only
+      // adds reviewer context for the next round.
+      await store.archiveReview(completedReview);
 
       await notifyTower(
         `Review ${input.status} for ${mission.id} at ${review.tip}. ${input.summary ?? ""}`.trim(),

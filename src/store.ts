@@ -104,6 +104,7 @@ export interface TowerPaths {
   state: string;
   missions: string;
   reviews: string;
+  reviewHistory: string;
   log: string;
   lock: string;
 }
@@ -243,11 +244,13 @@ export class TowerStore {
 
   get paths(): TowerPaths {
     const comms = join(this.canonical, ".tower", "comms");
+    const reviews = join(comms, "reviews");
     return {
       comms,
       state: join(comms, "state.json"),
       missions: join(comms, "missions"),
-      reviews: join(comms, "reviews"),
+      reviews,
+      reviewHistory: join(reviews, "history"),
       log: join(comms, "log.jsonl"),
       lock: join(comms, "lock"),
     };
@@ -414,6 +417,52 @@ export class TowerStore {
   async readReview(id: string): Promise<ReviewFile | undefined> {
     if (!MISSION_ID_PATTERN.test(id)) throw new Error(`invalid mission id: ${id}`);
     return this.readValidatedFile(join(this.paths.reviews, `${id}.json`), isValidReviewShape);
+  }
+
+  async archiveReview(review: ReviewFile): Promise<void> {
+    if (!MISSION_ID_PATTERN.test(review.missionID)) throw new Error(`invalid mission id: ${review.missionID}`);
+    if (!Number.isInteger(review.round) || review.round < 1) {
+      throw new Error(`invalid review round: ${String(review.round)}`);
+    }
+    await mkdir(this.paths.reviewHistory, { recursive: true });
+    await writeJsonAtomic(
+      join(this.paths.reviewHistory, `${review.missionID}-r${review.round}.json`),
+      review,
+    );
+  }
+
+  async listReviewHistory(missionID: string): Promise<ReviewFile[]> {
+    if (!MISSION_ID_PATTERN.test(missionID)) return [];
+    let names: string[];
+    try {
+      names = await readdir(this.paths.reviewHistory);
+    } catch (error) {
+      if (isErrno(error, "ENOENT")) return [];
+      throw error;
+    }
+    const prefix = `${missionID}-r`;
+    const history: ReviewFile[] = [];
+    for (const name of names) {
+      if (!name.endsWith(".json") || !name.startsWith(prefix)) continue;
+      const roundText = name.slice(prefix.length, -".json".length);
+      if (!/^\d+$/.test(roundText)) continue;
+      const target = join(this.paths.reviewHistory, name);
+      try {
+        const result = await readJsonFile(target);
+        if (result.kind !== "ok") {
+          if (result.kind === "corrupt") await this.backupCorruptFile(target);
+          continue;
+        }
+        if (!isValidReviewShape(result.value) || result.value.missionID !== missionID) {
+          await this.backupCorruptFile(target);
+          continue;
+        }
+        history.push(result.value);
+      } catch {
+        // History is reviewer context; unreadable entries are skipped, never fatal.
+      }
+    }
+    return history.sort((a, b) => a.round - b.round);
   }
 
   async listMissions(): Promise<MissionFile[]> {
