@@ -9,7 +9,6 @@ import {
   reviewerBrief,
   workerBrief,
   type Mission,
-  type MissionService,
   type PermissionRule,
   type SessionPort,
   type WorktreePort,

@@ -7,6 +7,7 @@ import {
   isConflictResolutionCommand,
   isForbiddenWorkerGitCommand,
   manualGitRefusal,
+  type DestructiveCommandKind,
 } from "./guards";
 import { gitLeaseActive } from "./lease";
 import { createWorkItemImporter } from "./importer";
@@ -126,6 +127,13 @@ export interface OwnerWakeFailureEvent {
   message: string;
   retryAfterMs?: number;
 }
+
+const DESTRUCTIVE_REFUSALS: Record<DestructiveCommandKind, string> = {
+  "tower-rm": "Tower refused (tower-rm): do not delete .tower protocol data.",
+  "git-reset-hard":
+    "Tower refused (git-reset-hard): git reset --hard is blocked in the main checkout while Tower is on.",
+  "git-clean": "Tower refused (git-clean): git clean -f -x is blocked in the main checkout while Tower is on.",
+};
 
 export interface OwnerWakeFailureDeps {
   readState: () => Promise<TowerState | undefined>;
@@ -402,14 +410,8 @@ export default Plugin.define({
         ...(directory !== undefined ? { sessionDirectory: directory } : {}),
         canonical: store.canonical,
       });
-      if (destructive === "tower-rm") {
-        throw new Error("Tower refused (tower-rm): do not delete .tower protocol data.");
-      }
-      if (destructive === "git-reset-hard") {
-        throw new Error("Tower refused (git-reset-hard): git reset --hard is blocked in the main checkout while Tower is on.");
-      }
-      if (destructive === "git-clean") {
-        throw new Error("Tower refused (git-clean): git clean -f -x is blocked in the main checkout while Tower is on.");
+      if (destructive) {
+        throw new Error(DESTRUCTIVE_REFUSALS[destructive]);
       }
 
       if (!isForbiddenWorkerGitCommand(command)) return;

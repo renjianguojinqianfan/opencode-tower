@@ -205,10 +205,6 @@ function gitInvocation(tokens: string[], currentDirectory: string | undefined): 
   return null;
 }
 
-function isGitResetHardArgs(args: string[]): boolean {
-  return args.includes("--hard");
-}
-
 function isGitCleanForceWithIncludes(args: string[]): boolean {
   let force = false;
   let includes = false;
@@ -251,9 +247,9 @@ export function detectDestructiveCommand(
     if (isTowerRmCommand(tokens)) return "tower-rm";
 
     const commandIndex = commandTokenIndex(tokens);
-    const command = tokens[commandIndex];
-    if (!command) continue;
-    const base = tokenBasename(command);
+    const executable = tokens[commandIndex];
+    if (!executable) continue;
+    const base = tokenBasename(executable);
     if (base === "cd" || base === "pushd") {
       let target = tokens[commandIndex + 1];
       if (target === "--") target = tokens[commandIndex + 2];
@@ -271,7 +267,7 @@ export function detectDestructiveCommand(
     if (targetDirectory === undefined || !isMainCheckoutDirectory(targetDirectory, options.canonical)) {
       continue;
     }
-    if (invocation.subcommand === "reset" && isGitResetHardArgs(invocation.args)) return "git-reset-hard";
+    if (invocation.subcommand === "reset" && invocation.args.includes("--hard")) return "git-reset-hard";
     if (invocation.subcommand === "clean" && isGitCleanForceWithIncludes(invocation.args)) return "git-clean";
   }
   return null;

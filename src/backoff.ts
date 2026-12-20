@@ -42,20 +42,16 @@ export function wakeBackoffDelayMs(
 
 export function parseRetryAfterMs(message: string): number | undefined {
   if (typeof message !== "string") return undefined;
-  const direct = /retryAfterMs["']?\s*[:=]\s*(\d+(?:\.\d+)?)/i.exec(message);
-  if (direct) {
-    const value = Number(direct[1]);
-    return Number.isFinite(value) && value > 0 ? value : undefined;
-  }
-  const headerMs = /retry-after-ms["']?\s*[:=]\s*(\d+(?:\.\d+)?)/i.exec(message);
-  if (headerMs) {
-    const value = Number(headerMs[1]);
-    return Number.isFinite(value) && value > 0 ? value : undefined;
-  }
-  const seconds = /retry-after["']?\s*[:=]\s*(\d+(?:\.\d+)?)/i.exec(message);
-  if (seconds) {
-    const value = Number(seconds[1]);
-    return Number.isFinite(value) && value > 0 ? value * 1000 : undefined;
+  const patterns: Array<[RegExp, number]> = [
+    [/retryAfterMs["']?\s*[:=]\s*(\d+(?:\.\d+)?)/i, 1],
+    [/retry-after-ms["']?\s*[:=]\s*(\d+(?:\.\d+)?)/i, 1],
+    [/retry-after["']?\s*[:=]\s*(\d+(?:\.\d+)?)/i, 1000],
+  ];
+  for (const [pattern, scale] of patterns) {
+    const match = pattern.exec(message);
+    if (!match) continue;
+    const value = Number(match[1]);
+    return Number.isFinite(value) && value > 0 ? value * scale : undefined;
   }
   return undefined;
 }

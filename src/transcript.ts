@@ -30,11 +30,7 @@ function previewOf(record: Record<string, unknown>): string {
     const value = record[key];
     if (typeof value === "string" && value.trim() !== "") return value;
   }
-  try {
-    return JSON.stringify(record) ?? "";
-  } catch {
-    return "";
-  }
+  return safeJsonStringify(record);
 }
 
 function safeJsonStringify(value: unknown): string {

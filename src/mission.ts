@@ -10,6 +10,7 @@ import {
   type FinalReviewRecord,
   type InboxMessage,
   type MissionFile,
+  type RosterEntry,
   type ReviewBinding,
   type ReviewFile,
   type StoredFinding,
@@ -228,6 +229,20 @@ function fail(reason: string, message: string): { ok: false; reason: string; mes
   return { ok: false, reason, message };
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function clearRosterLifecycle(entry: RosterEntry): void {
+  delete entry.lifecycle;
+  delete entry.lifecycleAt;
+  delete entry.lifecycleDetail;
+  delete entry.diedAt;
+  delete entry.deathStatus;
+  delete entry.deathReason;
+  delete entry.expectedInterrupt;
+}
+
 function normalizeArtifactPaths(paths: string[]): { ok: true; paths: string[] } | { ok: false; message: string } {
   const normalized: string[] = [];
   for (const raw of paths) {
@@ -313,14 +328,14 @@ export function needsWorkerConflictResolution(mission: Mission): boolean {
 
 async function removeOrMissing(
   port: WorktreePort,
+  git: Pick<GitPort, "isRegisteredWorktree">,
   directory: string,
   force: boolean,
-  isRegistered: (directory: string) => Promise<boolean>,
 ): Promise<void> {
   try {
     await port.remove({ directory, force });
   } catch (error) {
-    if (!(await isRegistered(directory))) {
+    if (!(await git.isRegisteredWorktree(directory))) {
       // The strategy may delete the directory and then fail its bookkeeping on Windows.
       return;
     }
@@ -541,18 +556,21 @@ export interface MergeResult {
   skipped: MergeAdvanceData["skipped"];
 }
 
-export type MissionAction =
-  | "status"
-  | "review"
-  | "steer"
-  | "resume"
-  | "abandon"
-  | "pause"
-  | "retry-review"
-  | "transcript"
-  | "inbox"
-  | "inbox-ack"
-  | "accept";
+const MISSION_ACTIONS = [
+  "status",
+  "review",
+  "steer",
+  "resume",
+  "abandon",
+  "pause",
+  "retry-review",
+  "transcript",
+  "inbox",
+  "inbox-ack",
+  "accept",
+] as const;
+
+export type MissionAction = (typeof MISSION_ACTIONS)[number];
 
 export const MAX_AUTO_WAKES = 8;
 export const AUTO_WAKE_COOLDOWN_MS = 300_000;
@@ -1001,7 +1019,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       } catch (error) {
         return fail(
           "base-snapshot-failed",
-          `Failed to snapshot uncommitted base changes: ${error instanceof Error ? error.message : String(error)}`,
+          `Failed to snapshot uncommitted base changes: ${errorMessage(error)}`,
         );
       }
     }
@@ -1012,7 +1030,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       const created = await worktree.create({ name: mission.slug, ref: mission.base });
       directory = created.directory;
       if (!(await git.isRegisteredWorktree(directory))) {
-        await worktree.remove({ directory, force: true }).catch(() => undefined);
+        await cleanupSpawnArtifacts(directory);
         return fail("worktree-unregistered", `Created directory is not a registered git worktree: ${directory}`);
       }
       branchCreated = true;
@@ -1023,14 +1041,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       }
       await worktree.refresh();
       if ((await git.currentBranch(directory)) !== mission.branch) {
-        await worktree.remove({ directory, force: true }).catch(() => undefined);
+        await cleanupSpawnArtifacts(directory);
         await removeCreatedBranch(mission.branch);
         return fail("branch-missing", `Worktree is not on ${mission.branch}.`);
       }
     } catch (error) {
-      if (directory) await worktree.remove({ directory, force: true }).catch(() => undefined);
+      await cleanupSpawnArtifacts(directory);
       if (branchCreated) await removeCreatedBranch(mission.branch);
-      return fail("worktree-failed", error instanceof Error ? error.message : String(error));
+      return fail("worktree-failed", errorMessage(error));
     }
 
     let sessionID: string;
@@ -1043,9 +1061,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         permissions: WORKER_PERMISSIONS,
       });
     } catch (error) {
-      await worktree.remove({ directory, force: true }).catch(() => undefined);
+      await cleanupSpawnArtifacts(directory);
       if (branchCreated) await removeCreatedBranch(mission.branch);
-      return fail("session-failed", error instanceof Error ? error.message : String(error));
+      return fail("session-failed", errorMessage(error));
     }
 
     const timestamp = now();
@@ -1075,15 +1093,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           await tx.writeMission(updated);
           if (mission.owner && mission.owner !== sessionID) {
             const previous = tx.state.roster[mission.owner];
-            if (previous) {
-              delete previous.diedAt;
-              delete previous.deathStatus;
-              delete previous.deathReason;
-              delete previous.expectedInterrupt;
-              delete previous.lifecycle;
-              delete previous.lifecycleAt;
-              delete previous.lifecycleDetail;
-            }
+            if (previous) clearRosterLifecycle(previous);
           }
           tx.state.roster[sessionID] = { role: "worker", mission: mission.id, status: "active" };
         },
@@ -1092,7 +1102,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     } catch (error) {
       await cleanupSpawnArtifacts(directory, sessionID);
       if (branchCreated) await removeCreatedBranch(mission.branch);
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorMessage(error);
       if (message.startsWith("max-running:")) {
         return fail("max-running", message.slice("max-running:".length).trim());
       }
@@ -1104,7 +1114,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     } catch (error) {
       return fail(
         "prompt-failed",
-        `Worker session ${sessionID} was created but the briefing failed: ${error instanceof Error ? error.message : String(error)}`,
+        `Worker session ${sessionID} was created but the briefing failed: ${errorMessage(error)}`,
       );
     }
 
@@ -1183,7 +1193,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("mission-exists:")) {
           return fail("mission-exists", error.message.slice("mission-exists:".length).trim());
         }
-        return fail("store-error", error instanceof Error ? error.message : String(error));
+        return fail("store-error", errorMessage(error));
       }
       await noteProgress();
       return {
@@ -1227,14 +1237,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (!expectsCompletion) return { ok: true, message: "No lifecycle update is needed." };
       }
       const missionID = mission?.id ?? entry.mission;
-      const lifecycle =
-        input.state === "idle"
-          ? entry.role === "worker"
-            ? "idle-without-complete"
-            : "idle-without-review"
-          : input.state === "failed"
-            ? "execution-failed"
-            : "execution-interrupted";
+      let lifecycle: NonNullable<RosterEntry["lifecycle"]>;
+      if (input.state === "idle") {
+        lifecycle = entry.role === "worker" ? "idle-without-complete" : "idle-without-review";
+      } else if (input.state === "failed") {
+        lifecycle = "execution-failed";
+      } else {
+        lifecycle = "execution-interrupted";
+      }
       if (entry.status === "released" && entry.lifecycle === lifecycle && (!isDeath || entry.diedAt)) {
         return { ok: true, message: `Lifecycle state ${lifecycle} was already recorded.` };
       }
@@ -1649,7 +1659,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           return fail("tip-moved", `Review worktree is not at ${mission.completionTip}.`);
         }
       } catch (error) {
-        return fail("review-worktree-failed", error instanceof Error ? error.message : String(error));
+        return fail("review-worktree-failed", errorMessage(error));
       }
 
       let reviewerSessionID: string;
@@ -1663,7 +1673,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         });
       } catch (error) {
         await worktree.remove({ directory: reviewDirectory, force: true }).catch(() => undefined);
-        return fail("reviewer-session-failed", error instanceof Error ? error.message : String(error));
+        return fail("reviewer-session-failed", errorMessage(error));
       }
 
       const review: ReviewFile = {
@@ -1688,7 +1698,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       );
 
       try {
-        const history = (await store.listReviewHistory(mission.id)).slice(-5);
+        const history = await store.listReviewHistory(mission.id);
         await sessions.prompt({
           sessionID: reviewerSessionID,
           text: reviewerBrief(updated, review, mission.base, history),
@@ -1696,7 +1706,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       } catch (error) {
         return fail(
           "reviewer-prompt-failed",
-          `Reviewer session ${reviewerSessionID} was created but the briefing failed: ${error instanceof Error ? error.message : String(error)}`,
+          `Reviewer session ${reviewerSessionID} was created but the briefing failed: ${errorMessage(error)}`,
         );
       }
 
@@ -1775,7 +1785,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             type: "review-archive-failed",
             missionID: mission.id,
             round: review.round,
-            error: error instanceof Error ? error.message : String(error),
+            error: errorMessage(error),
           })
           .catch(() => undefined);
       }
@@ -1793,7 +1803,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         } catch (error) {
           return fail(
             "worker-prompt-failed",
-            `Review ${input.status} was recorded for ${mission.id}, but the worker could not be prompted: ${error instanceof Error ? error.message : String(error)}`,
+            `Review ${input.status} was recorded for ${mission.id}, but the worker could not be prompted: ${errorMessage(error)}`,
           );
         }
       }
@@ -1923,10 +1933,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       }
 
       const diffBase = await missionDiffBase(mission, baseTip, missionTip);
-      const scopeChanged =
-        diffBase === baseTip
-          ? (await git.changedFiles(baseTip, missionTip)).map(normalizeRepoPath)
-          : (await git.changedFiles(diffBase, missionTip)).map(normalizeRepoPath);
+      const scopeChanged = (await git.changedFiles(diffBase, missionTip)).map(normalizeRepoPath);
       const outside = scopeChanged.filter((path) => !isInScope(path, mission.scope));
       if (outside.length > 0) {
         return fail("out-of-scope", `Out-of-scope files: ${outside.join(", ")}.`);
@@ -1957,7 +1964,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         await git.mergeNoFf(store.canonical, missionTip, `merge: ${mission.id} ${mission.title}`);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = errorMessage(error);
         const inProgress = git.mergeInProgress ? await git.mergeInProgress(store.canonical) : true;
         if (!inProgress) {
           return fail("merge-failed", `Merge failed before a merge state was created: ${message}`);
@@ -1966,7 +1973,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         try {
           await git.abortMerge(store.canonical);
         } catch (abortFailure) {
-          abortError = abortFailure instanceof Error ? abortFailure.message : String(abortFailure);
+          abortError = errorMessage(abortFailure);
         }
         let recovery: {
           ok: boolean;
@@ -1991,7 +1998,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         } catch (validationError) {
           recovery = {
             ok: false,
-            detail: validationError instanceof Error ? validationError.message : String(validationError),
+            detail: errorMessage(validationError),
           };
         }
         if (!recovery.ok) {
@@ -2146,7 +2153,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         await git.rebase(mission.worktree, state.base);
       } catch (error) {
         await git.abortRebase(mission.worktree);
-        const message = error instanceof Error ? error.message : String(error);
+        const message = errorMessage(error);
         await store.transaction(
           async (tx) => {
             const current = (await tx.readMission(mission.id)) as Mission;
@@ -2297,29 +2304,26 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         };
       }
 
+      const force = input.force ?? false;
       const removed: string[] = [];
       for (const { mission, review } of removable) {
         try {
           if (mission.worktree) {
             if (await git.isRegisteredWorktree(mission.worktree)) {
-              await removeOrMissing(worktree, mission.worktree, input.force ?? false, (directory) =>
-                git.isRegisteredWorktree(directory),
-              );
+              await removeOrMissing(worktree, git, mission.worktree, force);
             }
             removed.push(mission.worktree);
           }
           if (review?.worktree) {
             if (await git.isRegisteredWorktree(review.worktree)) {
-              await removeOrMissing(worktree, review.worktree, input.force ?? false, (directory) =>
-                git.isRegisteredWorktree(directory),
-              );
+              await removeOrMissing(worktree, git, review.worktree, force);
             }
             removed.push(review.worktree);
           }
         } catch (error) {
           return fail(
             "worktree-remove-failed",
-            `Could not remove a worktree: ${error instanceof Error ? error.message : String(error)}`,
+            `Could not remove a worktree: ${errorMessage(error)}`,
           );
         }
 
@@ -2342,15 +2346,13 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       for (const directory of orphans) {
         try {
           if (await git.isRegisteredWorktree(directory)) {
-            await removeOrMissing(worktree, directory, input.force ?? false, (path) =>
-              git.isRegisteredWorktree(path),
-            );
+            await removeOrMissing(worktree, git, directory, force);
           }
           removed.push(directory);
         } catch (error) {
           return fail(
             "worktree-remove-failed",
-            `Could not remove an orphan review worktree: ${error instanceof Error ? error.message : String(error)}`,
+            `Could not remove an orphan review worktree: ${errorMessage(error)}`,
           );
         }
       }
@@ -2420,7 +2422,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           delivery: "steer",
         });
       } catch (error) {
-        return fail("reviewer-prompt-failed", error instanceof Error ? error.message : String(error));
+        return fail("reviewer-prompt-failed", errorMessage(error));
       }
       await noteProgress();
       return {
@@ -2510,7 +2512,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("terminal-mission:")) {
           return fail("terminal-mission", error.message.slice("terminal-mission:".length).trim());
         }
-        return fail("store-error", error instanceof Error ? error.message : String(error));
+        return fail("store-error", errorMessage(error));
       }
 
       for (const sessionID of sessionsToStop) {
@@ -2557,14 +2559,8 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           const roster = tx.state.roster[mission.owner!];
           if (roster) {
             roster.status = "active";
-            delete roster.lifecycle;
-            delete roster.lifecycleAt;
-            delete roster.lifecycleDetail;
-            delete roster.diedAt;
-            delete roster.deathStatus;
-            delete roster.deathReason;
+            clearRosterLifecycle(roster);
             if (sessions.interrupt) roster.expectedInterrupt = "resume";
-            else delete roster.expectedInterrupt;
           }
         },
         { type: "mission-resumed", missionID: mission.id, sessionID: mission.owner, previousStatus: mission.status },
@@ -2572,7 +2568,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         await sessions.prompt({ sessionID: mission.owner, text: resumeBrief(updated), delivery: "steer" });
       } catch (error) {
-        return fail("resume-failed", error instanceof Error ? error.message : String(error));
+        return fail("resume-failed", errorMessage(error));
       }
       await noteProgress();
       return { ok: true, message: `Resumed worker ${mission.owner} for ${mission.id}.`, data: { mission: updated } };
@@ -2580,20 +2576,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
 
     async mission(input) {
       const action = input.action;
-      const validActions: ReadonlyArray<NonNullable<typeof action>> = [
-        "status",
-        "review",
-        "steer",
-        "resume",
-        "abandon",
-        "pause",
-        "retry-review",
-        "transcript",
-        "inbox",
-        "inbox-ack",
-        "accept",
-      ];
-      if (action !== undefined && !validActions.includes(action)) {
+      if (action !== undefined && !MISSION_ACTIONS.includes(action)) {
         return fail("invalid-action", `Unknown mission action: ${String(action)}.`);
       }
       if (action !== "steer" && typeof input.text === "string" && input.text.trim() !== "") {
@@ -2613,7 +2596,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         } catch (error) {
           return fail(
             "transcript-failed",
-            `Could not read transcript for ${mission.owner}: ${error instanceof Error ? error.message : String(error)}`,
+            `Could not read transcript for ${mission.owner}: ${errorMessage(error)}`,
           );
         }
         return {
@@ -2730,20 +2713,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         } catch (error) {
           return fail(
             "worker-prompt-failed",
-            `Worker session ${mission.owner} for ${mission.id} could not be prompted: ${error instanceof Error ? error.message : String(error)}`,
+            `Worker session ${mission.owner} for ${mission.id} could not be prompted: ${errorMessage(error)}`,
           );
         }
         await store.updateState((state) => {
           const entry = state.roster[mission.owner!];
           if (entry) {
             entry.status = "active";
-            delete entry.lifecycle;
-            delete entry.lifecycleAt;
-            delete entry.lifecycleDetail;
-            delete entry.diedAt;
-            delete entry.deathStatus;
-            delete entry.deathReason;
-            delete entry.expectedInterrupt;
+            clearRosterLifecycle(entry);
           }
         });
         await noteProgress();
@@ -2820,7 +2797,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           permissions: FINAL_REVIEWER_PERMISSIONS,
         });
       } catch (error) {
-        return fail("final-reviewer-session-failed", error instanceof Error ? error.message : String(error));
+        return fail("final-reviewer-session-failed", errorMessage(error));
       }
       const pending: FinalReviewRecord = {
         target: input.target,
@@ -2842,7 +2819,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           { type: "final-review-requested", target: input.target, targetTip, integrationTip, reviewerSessionID },
         );
       } catch (error) {
-        return fail("store-error", error instanceof Error ? error.message : String(error));
+        return fail("store-error", errorMessage(error));
       }
       try {
         await sessions.prompt({
@@ -2850,7 +2827,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           text: finalReviewerBrief(pending, state.base, finalAcceptance(missions)),
         });
       } catch (error) {
-        return fail("final-reviewer-prompt-failed", error instanceof Error ? error.message : String(error));
+        return fail("final-reviewer-prompt-failed", errorMessage(error));
       }
       await noteProgress();
       return {
@@ -2902,7 +2879,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("no-pending-final-review:")) {
           return fail("no-pending-final-review", error.message.slice("no-pending-final-review:".length).trim());
         }
-        return fail("store-error", error instanceof Error ? error.message : String(error));
+        return fail("store-error", errorMessage(error));
       }
       if (completed.status === "clean") {
         const closed = await closeFinalTickets(completed);
@@ -3056,9 +3033,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (consecutive >= MAX_AUTO_WAKES) {
         const pausedAtMs =
           typeof state.autoWake?.pausedAt === "string" ? Date.parse(state.autoWake.pausedAt) : NaN;
-        if (Number.isFinite(pausedAtMs) && nowMs - pausedAtMs >= AUTO_WAKE_COOLDOWN_MS) {
-          retryAfterCooldown = true;
-        } else if (!Number.isFinite(pausedAtMs)) {
+        if (!Number.isFinite(pausedAtMs)) {
           const pausedEvent: Record<string, unknown> = { type: "auto-wake-paused", gaps: confirmed };
           await store.updateState(
             (currentState) => {
@@ -3078,13 +3053,15 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             message: `Auto-wake paused after ${consecutive} wake(s) without progress.`,
             data: { gaps: confirmed, woke: false, skipped: "paused" },
           };
-        } else {
+        }
+        if (nowMs - pausedAtMs < AUTO_WAKE_COOLDOWN_MS) {
           return {
             ok: true,
             message: `Auto-wake paused until ${new Date(pausedAtMs + AUTO_WAKE_COOLDOWN_MS).toISOString()}.`,
             data: { gaps: confirmed, woke: false, skipped: "paused" },
           };
         }
+        retryAfterCooldown = true;
       }
 
       try {
@@ -3093,7 +3070,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         for (const gap of confirmed) pendingGaps.delete(gap.key);
         return fail(
           "notify-failed",
-          `Auto-wake notification failed: ${error instanceof Error ? error.message : String(error)}`,
+          `Auto-wake notification failed: ${errorMessage(error)}`,
         );
       }
 

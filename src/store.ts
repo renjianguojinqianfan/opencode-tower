@@ -412,11 +412,13 @@ export class TowerStore {
       const previousState = structuredClone(state);
       const previousMissions = new Map<string, MissionFile | undefined>();
       const previousReviews = new Map<string, ReviewFile | undefined>();
-      const logExisted = await stat(this.paths.log).then(() => true, (error) => {
-        if (isErrno(error, "ENOENT")) return false;
-        throw error;
-      });
-      const logSize = logExisted ? (await stat(this.paths.log)).size : 0;
+      const restoredLogSize = await stat(this.paths.log).then(
+        (info) => info.size,
+        (error) => {
+          if (isErrno(error, "ENOENT")) return undefined;
+          throw error;
+        },
+      );
       const tx: TowerTransaction = {
         state,
         readMission: (id) => this.readMission(id),
@@ -453,18 +455,17 @@ export class TowerStore {
         if (event) await this.appendLogUnlocked(event);
         return result;
       } catch (error) {
-        for (const [id, previous] of previousMissions) {
-          const target = join(this.paths.missions, `${id}.json`);
-          if (previous) await writeJsonAtomic(target, previous).catch(() => undefined);
-          else await unlink(target).catch(() => undefined);
-        }
-        for (const [id, previous] of previousReviews) {
-          const target = join(this.paths.reviews, `${id}.json`);
-          if (previous) await writeJsonAtomic(target, previous).catch(() => undefined);
-          else await unlink(target).catch(() => undefined);
-        }
+        const restore = async <T,>(entries: Map<string, T | undefined>, directory: string) => {
+          for (const [id, previous] of entries) {
+            const target = join(directory, `${id}.json`);
+            if (previous) await writeJsonAtomic(target, previous).catch(() => undefined);
+            else await unlink(target).catch(() => undefined);
+          }
+        };
+        await restore(previousMissions, this.paths.missions);
+        await restore(previousReviews, this.paths.reviews);
         await writeJsonAtomic(this.paths.state, previousState).catch(() => undefined);
-        if (logExisted) await truncate(this.paths.log, logSize).catch(() => undefined);
+        if (restoredLogSize !== undefined) await truncate(this.paths.log, restoredLogSize).catch(() => undefined);
         else await unlink(this.paths.log).catch(() => undefined);
         throw error;
       }
@@ -490,19 +491,22 @@ export class TowerStore {
     );
   }
 
-  async listReviewHistory(missionID: string): Promise<ReviewFile[]> {
-    if (!MISSION_ID_PATTERN.test(missionID)) return [];
-    let names: string[];
+  private async listJsonFiles(directory: string): Promise<string[]> {
     try {
-      names = await readdir(this.paths.reviewHistory);
+      return (await readdir(directory)).filter((name) => name.endsWith(".json"));
     } catch (error) {
       if (isErrno(error, "ENOENT")) return [];
       throw error;
     }
+  }
+
+  async listReviewHistory(missionID: string): Promise<ReviewFile[]> {
+    if (!MISSION_ID_PATTERN.test(missionID)) return [];
+    const names = await this.listJsonFiles(this.paths.reviewHistory);
     const prefix = `${missionID}-r`;
     const history: ReviewFile[] = [];
     for (const name of names) {
-      if (!name.endsWith(".json") || !name.startsWith(prefix)) continue;
+      if (!name.startsWith(prefix)) continue;
       const roundText = name.slice(prefix.length, -".json".length);
       if (!/^\d+$/.test(roundText)) continue;
       const target = join(this.paths.reviewHistory, name);
@@ -536,16 +540,8 @@ export class TowerStore {
   }
 
   async listInbox(): Promise<InboxMessage[]> {
-    let names: string[];
-    try {
-      names = await readdir(this.paths.inbox);
-    } catch (error) {
-      if (isErrno(error, "ENOENT")) return [];
-      throw error;
-    }
     const messages: InboxMessage[] = [];
-    for (const name of names) {
-      if (!name.endsWith(".json")) continue;
+    for (const name of await this.listJsonFiles(this.paths.inbox)) {
       try {
         const result = await readJsonFile(join(this.paths.inbox, name));
         if (result.kind === "ok" && isValidInboxShape(result.value)) messages.push(result.value);
@@ -578,16 +574,8 @@ export class TowerStore {
   }
 
   async listFindings(): Promise<StoredFinding[]> {
-    let names: string[];
-    try {
-      names = await readdir(this.paths.findings);
-    } catch (error) {
-      if (isErrno(error, "ENOENT")) return [];
-      throw error;
-    }
     const findings: StoredFinding[] = [];
-    for (const name of names) {
-      if (!name.endsWith(".json")) continue;
+    for (const name of await this.listJsonFiles(this.paths.findings)) {
       try {
         const result = await readJsonFile(join(this.paths.findings, name));
         if (result.kind === "ok" && isValidStoredFindingShape(result.value)) findings.push(result.value);
@@ -601,17 +589,9 @@ export class TowerStore {
   }
 
   async listMissions(): Promise<MissionFile[]> {
-    let names: string[];
-    try {
-      names = await readdir(this.paths.missions);
-    } catch (error) {
-      if (isErrno(error, "ENOENT")) return [];
-      throw error;
-    }
-
+    const names = await this.listJsonFiles(this.paths.missions);
     const missions: MissionFile[] = [];
     for (const name of names) {
-      if (!name.endsWith(".json")) continue;
       const target = join(this.paths.missions, name);
       const result = await readJsonFile(target);
       if (result.kind === "missing") continue;

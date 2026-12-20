@@ -126,14 +126,8 @@ async function readJSONDirectory<T>(directory: string, validate: (value: unknown
 }
 
 function sortSnapshotData(missions: Mission[], reviews: Review[]): void {
-  missions.sort((a, b) =>
-    (typeof a.id === "string" ? a.id : "").localeCompare(typeof b.id === "string" ? b.id : ""),
-  );
-  reviews.sort((a, b) =>
-    (typeof a.missionID === "string" ? a.missionID : "").localeCompare(
-      typeof b.missionID === "string" ? b.missionID : "",
-    ),
-  );
+  missions.sort((a, b) => a.id.localeCompare(b.id));
+  reviews.sort((a, b) => (a.missionID ?? "").localeCompare(b.missionID ?? ""));
 }
 
 async function snapshotFrom(directory: string): Promise<Snapshot | null> {
@@ -169,11 +163,9 @@ function statusColor(context: Context, status: string) {
 }
 
 function missionLine(mission: Mission): string {
-  const id = typeof mission.id === "string" ? mission.id : "?";
-  const status = typeof mission.status === "string" ? mission.status : "unknown";
   const review = typeof mission.reviewRound === "number" && mission.reviewRound > 0 ? ` r${mission.reviewRound}` : "";
   const title = typeof mission.title === "string" ? mission.title : "";
-  return `${id.padEnd(4)} ${status.padEnd(10)}${review.padEnd(4)} ${title}`;
+  return `${mission.id.padEnd(4)} ${mission.status.padEnd(10)}${review.padEnd(4)} ${title}`;
 }
 
 function stateLine(state: ModeState): string {
@@ -193,25 +185,18 @@ function rosterLine(roster: Record<string, RosterEntry> | undefined): string {
 }
 
 function reviewLine(reviews: Review[]): string {
-  return `reviews ${reviews
-    .map(
-      (review) =>
-        `${typeof review.missionID === "string" ? review.missionID : "?"}:${
-          typeof review.status === "string" ? review.status : "?"
-        }`,
-    )
-    .join(" · ")}`;
+  return `reviews ${reviews.map((review) => `${review.missionID ?? "?"}:${review.status}`).join(" · ")}`;
 }
 
 function graphInputs(missions: Mission[], reviews: Review[]): GraphMission[] {
   const reviewByID = new Map(
     reviews
-      .filter((review) => typeof review.missionID === "string" && typeof review.status === "string")
+      .filter((review) => typeof review.missionID === "string")
       .map((review) => [review.missionID as string, review.status]),
   );
   return missions.map((mission) => ({
-    id: typeof mission.id === "string" ? mission.id : "",
-    status: typeof mission.status === "string" ? mission.status : "unknown",
+    id: mission.id,
+    status: mission.status,
     deps: stringList(mission.deps),
     scope: stringList(mission.scope),
     review: reviewByID.get(mission.id) ?? "none",
@@ -220,7 +205,7 @@ function graphInputs(missions: Mission[], reviews: Review[]): GraphMission[] {
 
 function missionGraphLine(mission: Mission, graph: ReturnType<typeof missionGraphState>, review: string): string {
   const state = graph.ready ? "ready" : graph.reason ? `blocked:${graph.reason}` : mission.status;
-  const ticket = typeof mission.ticketID === "string" ? mission.ticketID : typeof mission.id === "string" ? mission.id : "?";
+  const ticket = typeof mission.ticketID === "string" ? mission.ticketID : mission.id;
   return `      ticket ${ticket} · deps ${stringList(mission.deps).join(",") || "-"} · ${state} · wave ${graph.wave} · review ${review}`;
 }
 
