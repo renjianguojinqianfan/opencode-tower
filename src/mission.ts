@@ -672,6 +672,7 @@ export interface MissionService {
   }): Promise<ServiceResult<FinalizeResult>>;
   reconcile(): Promise<ServiceResult<ReconcileData>>;
   noteWakeFailure(message: string, retryAfterMs?: number): Promise<void>;
+  ownerSucceeded(sessionID: string): Promise<boolean>;
   status(): Promise<ServiceResult>;
 }
 
@@ -2168,12 +2169,75 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         return { ok: true, message: `Mission ${mission.id} already contains ${state.base}.`, data: { mission, tip: missionTip } };
       }
       const fromCommit = (await git.branchExists(mission.branch)) ? await git.branchTip(mission.branch) : missionTip;
+      const worktree = mission.worktree;
+      const headBefore = await git.head(worktree);
+      const branchBefore = await git.currentBranch(worktree);
+      const statusBefore = (await git.dirtyFiles(worktree)).map(normalizeRepoPath).sort();
 
       try {
-        await git.rebase(mission.worktree, state.base);
+        await git.rebase(worktree, state.base);
       } catch (error) {
-        await git.abortRebase(mission.worktree);
         const message = errorMessage(error);
+        let abortError: string | undefined;
+        try {
+          await git.abortRebase(worktree);
+        } catch (abortFailure) {
+          abortError = errorMessage(abortFailure);
+        }
+        let recovery: {
+          ok: boolean;
+          rebaseInProgress?: boolean;
+          headAfter?: string;
+          branchAfter?: string | null;
+          statusAfter?: string[];
+          detail?: string;
+        };
+        try {
+          const stillInProgress = git.rebaseInProgress ? await git.rebaseInProgress(worktree) : false;
+          const headAfter = await git.head(worktree);
+          const branchAfter = await git.currentBranch(worktree);
+          const statusAfter = (await git.dirtyFiles(worktree)).map(normalizeRepoPath).sort();
+          const statusSame =
+            statusAfter.length === statusBefore.length &&
+            statusAfter.every((path, index) => path === statusBefore[index]);
+          recovery = {
+            ok:
+              !stillInProgress &&
+              headAfter === headBefore &&
+              branchAfter === branchBefore &&
+              statusSame,
+            rebaseInProgress: stillInProgress,
+            headAfter,
+            branchAfter,
+            statusAfter,
+          };
+        } catch (validationError) {
+          recovery = {
+            ok: false,
+            detail: errorMessage(validationError),
+          };
+        }
+        if (!recovery.ok) {
+          await store
+            .appendLog({
+              type: "rebase-recovery-required",
+              missionID: mission.id,
+              abortError,
+              rebaseInProgress: recovery.rebaseInProgress,
+              headBefore,
+              headAfter: recovery.headAfter,
+              branchBefore,
+              branchAfter: recovery.branchAfter,
+              statusBefore,
+              statusAfter: recovery.statusAfter,
+              detail: recovery.detail,
+            })
+            .catch(() => undefined);
+          return fail(
+            "recovery-required",
+            `Rebase failed and abort recovery could not be verified for ${mission.id}; inspect ${worktree} before retrying: ${message}`,
+          );
+        }
         await store.transaction(
           async (tx) => {
             const current = (await tx.readMission(mission.id)) as Mission;
@@ -3158,6 +3222,13 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         },
         event,
       );
+    },
+
+    async ownerSucceeded(sessionID: string) {
+      const state = await readState();
+      if (!state || state.ownerSessionID !== sessionID) return false;
+      await noteProgress();
+      return true;
     },
 
     async status() {

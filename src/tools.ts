@@ -33,7 +33,12 @@ export async function requireTowerOwner(store: TowerStore, sessionID: string): P
 
 async function ownerModel(ctx: Context, sessionID: string): Promise<SessionModel | undefined> {
   const session = await ctx.session.get({ sessionID });
-  return session.model ? { providerID: session.model.providerID, id: session.model.id } : undefined;
+  if (!session.model) return undefined;
+  return {
+    providerID: session.model.providerID,
+    id: session.model.id,
+    ...(session.model.variant !== undefined ? { variant: session.model.variant } : {}),
+  };
 }
 
 const MISSION_INPUT = {
@@ -278,7 +283,7 @@ export async function registerTowerTools(
       execute: async (input, context) => {
         await requireTowerOwner(store, context.sessionID);
         return toResult(
-          await withGitLease(async () =>
+          await withGitLease(context.sessionID, async () =>
             mission.merge({ ...(input as { missionID: string }), model: await ownerModel(ctx, context.sessionID) }),
           ),
         );
@@ -297,7 +302,9 @@ export async function registerTowerTools(
       },
       execute: async (input, context) => {
         await requireTowerOwner(store, context.sessionID);
-        return toResult(await withGitLease(() => mission.rebase(input as { missionID: string })));
+        return toResult(
+          await withGitLease(context.sessionID, () => mission.rebase(input as { missionID: string })),
+        );
       },
     });
 
@@ -315,7 +322,7 @@ export async function registerTowerTools(
         await requireTowerOwner(store, context.sessionID);
         const model = await ownerModel(ctx, context.sessionID);
         return toResult(
-          await withGitLease(() => mission.finalize({ ...(input as { target: string }), model })),
+          await withGitLease(context.sessionID, () => mission.finalize({ ...(input as { target: string }), model })),
         );
       },
     });
@@ -429,7 +436,7 @@ export async function registerTowerTools(
       },
       execute: async (input, context) => {
         return toResult(
-          await withGitLease(() =>
+          await withGitLease(context.sessionID, () =>
             mission.submitFinalReview({
               sessionID: context.sessionID,
               ...(input as { status: "clean" | "hold"; summary?: string; findings?: ReviewFinding[] }),

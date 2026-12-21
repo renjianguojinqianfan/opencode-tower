@@ -44,6 +44,27 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
   const commands = new Map<string, { execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void> }>();
   const contextHooks: Array<(event: ContextEvent) => Promise<void>> = [];
   const toolBeforeHooks: Array<(event: ToolBeforeEvent) => Promise<void>> = [];
+  const eventQueue: Array<{ type: string; data: Record<string, unknown> }> = [];
+  let eventClosed = false;
+  let eventNotify: (() => void) | undefined;
+  const emitEvent = (event: { type: string; data: Record<string, unknown> }) => {
+    eventQueue.push(event);
+    eventNotify?.();
+    eventNotify = undefined;
+  };
+  const eventStream = {
+    async *[Symbol.asyncIterator]() {
+      while (!eventClosed) {
+        if (eventQueue.length === 0) {
+          await new Promise<void>((resolve) => {
+            eventNotify = resolve;
+          });
+          continue;
+        }
+        yield eventQueue.shift()!;
+      }
+    },
+  };
   const sessionDirectories = new Map<string, string>();
   const syntheticTexts: string[] = [];
   let contextMessages: unknown[] = [];
@@ -94,7 +115,7 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
         if (name === "context") contextHooks.push(handler);
       },
     },
-    event: { subscribe: async function* () {} },
+    event: { subscribe: () => eventStream },
     worktree: {
       create: async ({ name, branch }: { name: string; branch: string }) => {
         const directory = join(dir, ".tower", "worktrees", name);
@@ -142,7 +163,13 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
     setContextMessages: (messages: unknown[]) => {
       contextMessages = messages;
     },
-    cleanup: typeof cleanup === "function" ? cleanup : () => undefined,
+    emitEvent,
+    cleanup: () => {
+      eventClosed = true;
+      eventNotify?.();
+      eventNotify = undefined;
+      if (typeof cleanup === "function") cleanup();
+    },
   };
 }
 
@@ -568,6 +595,78 @@ test("server plugin ignores invalid maxRunning options with a warning", async ()
   } finally {
     console.warn = originalWarn;
     console.log = originalLog;
+  }
+}, 30000);
+
+test("server plugin ignores an invalid reviewerTimeoutMs option with a warning", async () => {
+  const warns: string[] = [];
+  const originalWarn = console.warn;
+  const originalLog = console.log;
+  console.warn = (...args: unknown[]) => {
+    warns.push(args.map((arg) => String(arg)).join(" "));
+  };
+  console.log = () => undefined;
+  try {
+    const loaded = await load({ reviewerTimeoutMs: 0 });
+    try {
+      expect(
+        warns.some((line) => line.startsWith("[tower]") && line.includes("reviewerTimeoutMs")),
+      ).toBe(true);
+    } finally {
+      await loaded.cleanup();
+    }
+  } finally {
+    console.warn = originalWarn;
+    console.log = originalLog;
+  }
+}, 30000);
+
+test("server plugin clears owner autoWake backoff on owner success but not worker success", async () => {
+  const loaded = await load();
+  try {
+    const store = new TowerStore(loaded.dir);
+    const seed = () =>
+      store.updateState((state) => {
+        state.autoWake = {
+          lastWakeAt: "2026-01-01T00:00:00.000Z",
+          consecutive: 3,
+          pausedAt: "2026-01-01T00:01:00.000Z",
+          backoffUntil: "2026-01-01T00:05:00.000Z",
+          backoffKind: "overload",
+          backoffFailures: 2,
+        };
+      });
+
+    await seed();
+    loaded.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_worker" } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect((await store.readState())?.autoWake).toMatchObject({
+      consecutive: 3,
+      pausedAt: "2026-01-01T00:01:00.000Z",
+      backoffUntil: "2026-01-01T00:05:00.000Z",
+      backoffKind: "overload",
+      backoffFailures: 2,
+    });
+
+    loaded.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_tower" } });
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if ((await store.readState())?.autoWake?.backoffUntil === undefined) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const state = await store.readState();
+    expect(state?.autoWake).toMatchObject({ lastWakeAt: "2026-01-01T00:00:00.000Z" });
+    expect(state?.autoWake?.consecutive).toBeUndefined();
+    expect(state?.autoWake?.pausedAt).toBeUndefined();
+    expect(state?.autoWake?.backoffUntil).toBeUndefined();
+    expect(state?.autoWake?.backoffKind).toBeUndefined();
+    expect(state?.autoWake?.backoffFailures).toBeUndefined();
+
+    await seed();
+    loaded.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_worker" } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect((await store.readState())?.autoWake?.consecutive).toBe(3);
+  } finally {
+    await loaded.cleanup();
   }
 }, 30000);
 

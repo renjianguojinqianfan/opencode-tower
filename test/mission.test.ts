@@ -63,10 +63,13 @@ class FakeGit implements GitPort {
   abortedMerges = 0;
   abortedRebases = 0;
   abortMergeError: Error | null = null;
+  abortRebaseError: Error | null = null;
   headAfterAbort: string | null = null;
   dirtyAfterAbort: string[] | null = null;
+  branchAfterAbort?: string | null;
   mergeCalls: Array<{ cwd: string; ref: string; message: string }> = [];
   mergeInProgress?: (cwd: string) => Promise<boolean>;
+  rebaseInProgress?: (cwd: string) => Promise<boolean>;
 
   async currentBranch(cwd = "canonical"): Promise<string | null> {
     const value = this.current.get(cwd);
@@ -174,8 +177,12 @@ class FakeGit implements GitPort {
     this.branchTips.set(branch, tip);
   }
 
-  async abortRebase(): Promise<void> {
+  async abortRebase(cwd: string): Promise<void> {
     this.abortedRebases += 1;
+    if (this.abortRebaseError) throw this.abortRebaseError;
+    if (this.headAfterAbort !== null) this.heads.set(cwd, this.headAfterAbort);
+    if (this.dirtyAfterAbort !== null) this.dirty = [...this.dirtyAfterAbort];
+    if (this.branchAfterAbort !== undefined) this.current.set(cwd, this.branchAfterAbort);
   }
 }
 
@@ -2246,6 +2253,42 @@ describe("mission service", () => {
     expect(state?.autoWake?.lastWakeAt).toBeTruthy();
   });
 
+  test("owner execution success clears autoWake backoff but worker success does not", async () => {
+    const { service, store } = await harness();
+    const seed = () =>
+      store.updateState((state) => {
+        state.autoWake = {
+          lastWakeAt: "2026-01-01T00:00:00.000Z",
+          consecutive: 3,
+          pausedAt: "2026-01-01T00:01:00.000Z",
+          backoffUntil: "2026-01-01T00:05:00.000Z",
+          backoffKind: "overload",
+          backoffFailures: 2,
+        };
+      });
+
+    await seed();
+    expect(await service.ownerSucceeded("ses_worker")).toBe(false);
+    let state = await store.readState();
+    expect(state?.autoWake).toMatchObject({
+      lastWakeAt: "2026-01-01T00:00:00.000Z",
+      consecutive: 3,
+      pausedAt: "2026-01-01T00:01:00.000Z",
+      backoffUntil: "2026-01-01T00:05:00.000Z",
+      backoffKind: "overload",
+      backoffFailures: 2,
+    });
+
+    expect(await service.ownerSucceeded("ses_tower")).toBe(true);
+    state = await store.readState();
+    expect(state?.autoWake).toMatchObject({ lastWakeAt: "2026-01-01T00:00:00.000Z" });
+    expect(state?.autoWake?.consecutive).toBeUndefined();
+    expect(state?.autoWake?.pausedAt).toBeUndefined();
+    expect(state?.autoWake?.backoffUntil).toBeUndefined();
+    expect(state?.autoWake?.backoffKind).toBeUndefined();
+    expect(state?.autoWake?.backoffFailures).toBeUndefined();
+  });
+
   test("reconcile skips waking until backoffUntil passes", async () => {
     let current = Date.parse("2026-01-01T00:00:00.000Z");
     const { service, store, sessions, notifications } = await harness({ now: () => new Date(current) });
@@ -3438,6 +3481,85 @@ describe("mission service", () => {
     expect(git.abortedRebases).toBe(1);
     const mission = (await store.readMission("t1")) as Mission;
     expect(mission.status).toBe("blocked");
+  });
+
+  test("rebase reports recovery-required when abort leaves the worktree dirty", async () => {
+    const { service, store, git, sessions, notifications } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    git.ancestor = false;
+    git.rebaseConflict = true;
+    git.dirtyAfterAbort = ["conflict.txt"];
+    const promptsBefore = sessions.prompts.length;
+    const notificationsBefore = notifications.length;
+
+    expect(await service.rebase({ missionID: "t1" })).toMatchObject({ ok: false, reason: "recovery-required" });
+    expect(git.abortedRebases).toBe(1);
+    expect(sessions.prompts.length).toBe(promptsBefore);
+    expect(notifications.length).toBe(notificationsBefore);
+    expect(await store.readMission("t1")).toMatchObject({ status: "completed", blockers: [] });
+    const log = await readFile(store.paths.log, "utf8");
+    expect(log).toContain("rebase-recovery-required");
+    expect(log).toContain("conflict.txt");
+  });
+
+  test("rebase reports recovery-required when abort changes the worktree head", async () => {
+    const { service, store, git, sessions, notifications } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    git.ancestor = false;
+    git.rebaseConflict = true;
+    git.headAfterAbort = "unexpected-head";
+    const promptsBefore = sessions.prompts.length;
+    const notificationsBefore = notifications.length;
+
+    expect(await service.rebase({ missionID: "t1" })).toMatchObject({ ok: false, reason: "recovery-required" });
+    expect(git.abortedRebases).toBe(1);
+    expect(sessions.prompts.length).toBe(promptsBefore);
+    expect(notifications.length).toBe(notificationsBefore);
+    expect(await store.readMission("t1")).toMatchObject({ status: "completed", blockers: [] });
+    const log = await readFile(store.paths.log, "utf8");
+    expect(log).toContain("rebase-recovery-required");
+    expect(log).toContain("unexpected-head");
+  });
+
+  test("rebase reports recovery-required when the rebase state remains after abort", async () => {
+    const { service, store, git, sessions, notifications } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    git.ancestor = false;
+    git.rebaseConflict = true;
+    git.rebaseInProgress = async () => true;
+    const promptsBefore = sessions.prompts.length;
+    const notificationsBefore = notifications.length;
+
+    expect(await service.rebase({ missionID: "t1" })).toMatchObject({ ok: false, reason: "recovery-required" });
+    expect(git.abortedRebases).toBe(1);
+    expect(sessions.prompts.length).toBe(promptsBefore);
+    expect(notifications.length).toBe(notificationsBefore);
+    expect(await store.readMission("t1")).toMatchObject({ status: "completed", blockers: [] });
+    const log = await readFile(store.paths.log, "utf8");
+    expect(log).toContain("rebase-recovery-required");
+    expect(log).toContain('"rebaseInProgress":true');
+  });
+
+  test("rebase continues conflict handoff when abort throws but the worktree recovered", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    const { spawned } = await reviewedMission(service, store, git);
+    git.ancestor = false;
+    git.rebaseConflict = true;
+    git.abortRebaseError = new Error("abort reported a transient error");
+    const promptsBefore = sessions.prompts.length;
+
+    expect(await service.rebase({ missionID: "t1" })).toMatchObject({ ok: false, reason: "rebase-conflict" });
+    expect(git.abortedRebases).toBe(1);
+    expect(sessions.prompts.length).toBeGreaterThan(promptsBefore);
+    expect(sessions.prompts.at(-1)?.text).toContain("Rebase conflict");
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(mission.status).toBe("blocked");
+    expect(mission.blockers.join(" ")).toContain("rebase-conflict");
+    expect((await store.readState())?.roster[spawned.sessionID]).toMatchObject({ status: "active" });
   });
 
   test("teardown keeps dirty worktrees unless force and never removes a live agent", async () => {
