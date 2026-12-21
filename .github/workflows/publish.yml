@@ -42,11 +42,23 @@ jobs:
             exit 1
           fi
 
+      - name: Verify manual publish runs from main
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "Manual publish must run from main (got $GITHUB_REF)" >&2
+          exit 1
+
       - name: Typecheck
         run: bun run typecheck
 
       - name: Test
         run: bun test
+
+      - name: TUI smoke
+        run: bun run test:tui-smoke
+
+      - name: Ticket-graph smoke
+        run: bun run test:ticket-graph-smoke
 
       - name: Publish to npm
         run: npm publish --provenance
