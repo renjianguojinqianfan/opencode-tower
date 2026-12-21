@@ -155,4 +155,69 @@ describe("destructive command guard", () => {
     expect(detectDestructiveCommand("git clean -f -e*.x", main)).toBeNull();
     expect(detectDestructiveCommand("git clean -f --exclude *.x", main)).toBeNull();
   });
+
+  test("blocks destructive commands nested in shells and eval", () => {
+    const main = { sessionDirectory: "/repo", canonical: "/repo" };
+    const worktree = { sessionDirectory: "/repo/.tower/worktrees/wt-1", canonical: "/repo" };
+
+    expect(detectDestructiveCommand("bash -c 'rm -rf .tower'", main)).toBe("tower-rm");
+    expect(detectDestructiveCommand("bash -lc 'rm -rf .tower'", worktree)).toBe("tower-rm");
+    expect(detectDestructiveCommand('sh -c "git reset --hard"', main)).toBe("git-reset-hard");
+    expect(detectDestructiveCommand('sh -c "git reset --hard"', worktree)).toBeNull();
+    expect(detectDestructiveCommand("bash -c 'cd /repo && git reset --hard'", worktree)).toBe(
+      "git-reset-hard",
+    );
+    expect(detectDestructiveCommand('eval "git clean -f -x"', main)).toBe("git-clean");
+    expect(detectDestructiveCommand("eval git clean -fdx", main)).toBe("git-clean");
+    expect(detectDestructiveCommand("bash -c \"sh -c 'git clean -f -x'\"", main)).toBe("git-clean");
+
+    expect(detectDestructiveCommand("bash -c 'echo hi'", main)).toBeNull();
+    expect(detectDestructiveCommand('sh -c "git status"', main)).toBeNull();
+    expect(detectDestructiveCommand('eval "git status"', main)).toBeNull();
+    expect(detectDestructiveCommand("bash -c 'rm -rf ./src'", main)).toBeNull();
+    expect(detectDestructiveCommand("git commit -m 'bash -c rm -rf .tower'", main)).toBeNull();
+    expect(detectDestructiveCommand("echo bash -c rm -rf .tower", main)).toBeNull();
+
+    expect(detectDestructiveCommand('cmd /c "git reset --hard"', main)).toBe("git-reset-hard");
+    expect(detectDestructiveCommand('cmd /c "git reset --hard"', worktree)).toBeNull();
+    expect(detectDestructiveCommand('cmd /c "git status"', main)).toBeNull();
+    expect(detectDestructiveCommand('cmd /c "rm -rf .tower"', worktree)).toBe("tower-rm");
+    expect(detectDestructiveCommand('cmd /c "cd /d /repo && git reset --hard"', worktree)).toBe(
+      "git-reset-hard",
+    );
+    expect(
+      detectDestructiveCommand('cmd /c "cd /d E:\\Repo && git reset --hard"', {
+        sessionDirectory: "E:\\Repo\\.tower\\worktrees\\wt-1",
+        canonical: "E:\\Repo",
+      }),
+    ).toBe("git-reset-hard");
+    expect(detectDestructiveCommand('powershell -Command "git clean -f -x"', main)).toBe("git-clean");
+    expect(detectDestructiveCommand('powershell -Command "git clean -f -x"', worktree)).toBeNull();
+    expect(detectDestructiveCommand('powershell -Command "git status"', main)).toBeNull();
+    expect(detectDestructiveCommand('pwsh -Command "git reset --hard"', main)).toBe("git-reset-hard");
+    expect(detectDestructiveCommand("bash -c 'cd -P /repo && git reset --hard'", worktree)).toBe(
+      "git-reset-hard",
+    );
+    expect(detectDestructiveCommand("bash -c 'cd -L /repo && git reset --hard'", worktree)).toBe(
+      "git-reset-hard",
+    );
+    expect(detectDestructiveCommand("bash -c 'cd -LP -- /repo && git reset --hard'", worktree)).toBe(
+      "git-reset-hard",
+    );
+  });
+
+  test("conservatively blocks unparseable commands that look destructive", () => {
+    const main = { sessionDirectory: "/repo", canonical: "/repo" };
+
+    expect(detectDestructiveCommand('bash -c "rm -rf .tower', main)).toBe("tower-rm");
+    expect(detectDestructiveCommand('sh -c "git reset --hard', main)).toBe("git-reset-hard");
+    expect(detectDestructiveCommand("eval 'git clean -f -x", main)).toBe("git-clean");
+    expect(detectDestructiveCommand("git -C reset --hard", main)).toBe("git-reset-hard");
+    expect(detectDestructiveCommand('echo "unterminated', main)).toBeNull();
+    expect(detectDestructiveCommand("git -C", main)).toBeNull();
+    expect(detectDestructiveCommand('git commit -m "mention \\"rm in docs"', main)).toBeNull();
+    expect(detectDestructiveCommand('sh -c "rm -rf /repo/.tower', main)).toBe("tower-rm");
+    expect(detectDestructiveCommand('bash -c "rm -rf $DIR/.tower', main)).toBe("tower-rm");
+    expect(detectDestructiveCommand('sh -c "rm -rf /repo/.tower"', main)).toBe("tower-rm");
+  });
 });

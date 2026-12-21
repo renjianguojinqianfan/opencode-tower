@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -17,6 +17,7 @@ export interface GitPort {
   branchTip(name: string): Promise<string>;
   head(cwd: string): Promise<string>;
   mergeInProgress?(cwd: string): Promise<boolean>;
+  rebaseInProgress?(cwd: string): Promise<boolean>;
   baseDirtyEntries?(cwd: string): Promise<BaseDirtyEntries>;
   snapshotBaseWip?(cwd: string, baseRef: string, message: string): Promise<string | null>;
   isBlob?(rev: string, path: string): Promise<boolean>;
@@ -155,6 +156,20 @@ export function createGitPort(cwd: string): GitPort {
       }
     },
 
+    async rebaseInProgress(worktree) {
+      for (const name of ["rebase-merge", "rebase-apply"]) {
+        const path = await git(worktree, ["rev-parse", "--git-path", name]).catch(() => "");
+        if (!path) continue;
+        try {
+          await stat(resolve(worktree, path));
+          return true;
+        } catch {
+          // The rebase state directory is absent for this name.
+        }
+      }
+      return false;
+    },
+
     async baseDirtyEntries(cwd) {
       return listBaseDirty(cwd);
     },
@@ -209,7 +224,7 @@ export function createGitPort(cwd: string): GitPort {
     async dirtyFiles(worktree) {
       const { stdout } = await exec(
         "git",
-        ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal"],
+        ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"],
         {
           cwd: worktree,
           windowsHide: true,
@@ -254,7 +269,7 @@ export function createGitPort(cwd: string): GitPort {
         cwd: worktree,
         windowsHide: true,
         env: { ...process.env, GIT_EDITOR: "true" },
-      }).catch(() => undefined);
+      });
     },
 
     async switchNewBranch(worktree, branch, startPoint) {

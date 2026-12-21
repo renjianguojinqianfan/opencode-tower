@@ -58,6 +58,17 @@ describe("git port", () => {
     expect(await git.dirtyFiles(dir)).toContain("crlf.txt");
   }, 60_000);
 
+  test("dirtyFiles reports untracked directory contents as file paths", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    await mkdir(join(dir, "newdir"), { recursive: true });
+    await writeFile(join(dir, "newdir", "file.txt"), "new\n", "utf8");
+
+    const dirty = await git.dirtyFiles(dir);
+    expect(dirty).toEqual(["newdir/file.txt"]);
+    expect(dirty).not.toContain("newdir/");
+  }, 60_000);
+
   test("changedFiles and dirtyFiles preserve non-ASCII and spaced paths", async () => {
     const dir = await repo();
     const git = createGitPort(dir);
@@ -269,6 +280,27 @@ describe("git port", () => {
     expect(await git.branchTip("feat/from-snapshot")).toBe(snapshot);
     expect((await readFile(join(wt, "README.md"), "utf8")).replace(/\r\n/g, "\n")).toBe("wip\n");
     expect(await git.head(dir)).toBe(await git.branchTip("main"));
+  }, 60_000);
+
+  test("reports and aborts rebase state inside a worktree", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    const wtRoot = await mkdtemp(join(tmpdir(), "tower-git-rebase-"));
+    dirs.push(wtRoot);
+    const wt = join(wtRoot, "worktree");
+    await exec("git", ["worktree", "add", "-b", "feat/conflict", wt, "main"], { cwd: dir });
+    await writeFile(join(wt, "README.md"), "feature\n", "utf8");
+    await exec("git", ["commit", "-am", "feature"], { cwd: wt });
+    await writeFile(join(dir, "README.md"), "main\n", "utf8");
+    await exec("git", ["commit", "-am", "main"], { cwd: dir });
+
+    expect(await git.rebaseInProgress!(wt)).toBe(false);
+    await expect(git.rebase(wt, "main")).rejects.toThrow();
+    expect(await git.rebaseInProgress!(wt)).toBe(true);
+    await git.abortRebase(wt);
+    expect(await git.rebaseInProgress!(wt)).toBe(false);
+    expect(await git.currentBranch(wt)).toBe("feat/conflict");
+    await expect(git.abortRebase(wt)).rejects.toThrow();
   }, 60_000);
 
   test("merges an evaluated commit tip and reports merge state and abort failures", async () => {

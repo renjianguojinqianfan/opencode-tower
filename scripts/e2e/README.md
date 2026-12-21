@@ -49,7 +49,7 @@ OPENCODE_API_KEY=... node scripts/e2e/ticket-graph.mjs
 
 可选筛选器是 `--primary-only` 和 `--markdown-only`。`OPENCODE_EXE` 可以指向原生 OpenCode 可执行文件；Windows 上默认使用 `APPDATA` 下的全局 npm 安装。`TOWER_E2E_BUDGET_USD` 默认 `2`，`TOWER_E2E_TIMEOUT_MS` 每次等待默认 `900000`。Evidence 写入 `.spike/ticket-graph-e2e/evidence.json` 和 `server.log`。
 
-当前状态（2026-11-30）：**passed**，包括双轴 review 修复后的重跑。Primary 四 mission 图和可选 markdown importer 运行都完成了 preview/apply/frontier、独立 review、stale-base rebase/re-review/merge、fixture tests、final review、本地关票和 teardown。脚本为 fixture tests 解析 `BUN_EXE`（或 Windows npm 的 `bun.exe`），用 `GET /api/info` 做隔离 server health check，在临时 fixture 中忽略 `.tower/`，并在 finalize helper 遇到 Tower 拒绝时立即失败。Evidence 为 `status: "passed"`，见 `.spike/ticket-graph-e2e/evidence.json`。临时 server password 会从 evidence 和日志中脱敏。本 workspace 尚未初始化为 git 仓库；`.spike/` 已列入 `.gitignore`，初始化后会生效。
+当前状态（2026-12-21）：**passed**，0.2.0 发布前在 main 上重跑。Primary 四 mission 图和可选 markdown importer 运行都完成了 preview/apply/frontier、独立 review、stale-base rebase/re-review/merge、fixture tests、final review、本地关票和 teardown。脚本为 fixture tests 解析 `BUN_EXE`（或 Windows npm 的 `bun.exe`），用 `GET /api/info` 做隔离 server health check，在临时 fixture 中忽略 `.tower/`，并在 finalize helper 遇到 Tower 拒绝时立即失败。Evidence 为 `status: "passed"`，见 `.spike/ticket-graph-e2e/evidence.json`。临时 server password 会从 evidence 和日志中脱敏。`.spike/` 已列入 `.gitignore`，evidence 不进版本库。
 
 Primary 运行在两波中规划四个中性 WorkItem。Merge 前调用 `TowerSpawnFrontier` 两次，断言只有 alpha/beta spawn，gamma/delta 保持 planned，结果把它们报告为 blocked。随后执行 worker completion、独立 review、alpha merge 并 auto-spawn gamma、beta merge 并 auto-spawn delta、第二波 review/merge、fixture tests、针对工作前 `ticket-base` 分支的 final review、本地关票和 teardown。它断言 worker/reviewer session 唯一、review tip 精确、票以 idempotency key 关闭、branch 符合预期、剩余 worktree 为零。可选的第二次运行通过同一路径导入 CRLF markdown fixture。
 
@@ -81,7 +81,7 @@ OPENCODE_SERVER=http://127.0.0.1:4099 OPENCODE_PASSWORD=... \
 
 ```bash
 npm pack --pack-destination .spike/pack
-# 把 .spike/pack/opencode-tower-0.1.0.tgz 安装到临时项目，
+# 把 .spike/pack/opencode-tower-0.2.0.tgz 安装到临时项目，
 # 并把隔离 profile 配置为加载该安装路径
 OPENCODE_SERVER=http://127.0.0.1:4099 OPENCODE_PASSWORD=... \
   node scripts/e2e/packed-one-mission.mjs <sample-directory>

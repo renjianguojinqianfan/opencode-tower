@@ -112,6 +112,77 @@ describe("Tower tool schemas", () => {
     expect(findingInput.additionalProperties).toBe(false);
   });
 
+  test("owner model includes variant when the session has one", async () => {
+    const tower = await store();
+    await tower.updateState((state) => {
+      state.mode = "on";
+      state.ownerSessionID = "ses_a";
+    });
+    const tools = new Map<
+      string,
+      { execute: (input: unknown, context: { sessionID: string }) => Promise<unknown> }
+    >();
+    let sessionModel: { providerID: string; id: string; variant?: string } | undefined = {
+      providerID: "provider",
+      id: "owner-model",
+      variant: "high",
+    };
+    const calls: Array<{ name: string; input: unknown }> = [];
+    await registerTowerTools(
+      {
+        session: { get: async () => ({ model: sessionModel }) },
+        tool: {
+          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
+            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+        },
+      } as never,
+      {
+        mission: {
+          mission: async (input: unknown) => {
+            calls.push({ name: "mission", input });
+            return { ok: true, message: "ok" };
+          },
+          spawn: async (input: unknown) => {
+            calls.push({ name: "spawn", input });
+            return { ok: true, message: "ok" };
+          },
+        } as never,
+        store: tower,
+      },
+    );
+
+    await tools.get("TowerMission")!.execute({ missionID: "m1", action: "status" }, { sessionID: "ses_a" });
+    await tools.get("TowerSpawn")!.execute({ missionID: "m1" }, { sessionID: "ses_a" });
+    expect(calls).toEqual([
+      {
+        name: "mission",
+        input: {
+          missionID: "m1",
+          action: "status",
+          model: { providerID: "provider", id: "owner-model", variant: "high" },
+        },
+      },
+      {
+        name: "spawn",
+        input: {
+          missionID: "m1",
+          model: { providerID: "provider", id: "owner-model", variant: "high" },
+        },
+      },
+    ]);
+
+    sessionModel = { providerID: "provider", id: "owner-model" };
+    await tools.get("TowerMission")!.execute({ missionID: "m1", action: "status" }, { sessionID: "ses_a" });
+    expect(calls.at(-1)).toEqual({
+      name: "mission",
+      input: {
+        missionID: "m1",
+        action: "status",
+        model: { providerID: "provider", id: "owner-model" },
+      },
+    });
+  });
+
   test("artifact schemas accept kind, keyArtifacts, and TowerMission accept fields", async () => {
     const tower = await store();
     const tools = new Map<string, { input: Record<string, unknown>; execute: (input: unknown, context: { sessionID: string }) => Promise<unknown> }>();

@@ -4,6 +4,7 @@ import {
   handleOwnerWakeFailure,
   isCanonicalLocation,
   parseReconcileOptions,
+  parseReviewerTimeoutMs,
   startReconcileTimer,
 } from "../src/index";
 import type { TowerState } from "../src/store";
@@ -40,6 +41,30 @@ describe("index reconcile helpers", () => {
       enabled: true,
       intervalMs: 60_000,
     });
+  });
+
+  test("parseReviewerTimeoutMs accepts only positive finite numbers", () => {
+    const warns: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warns.push(args.map((arg) => String(arg)).join(" "));
+    };
+    try {
+      expect(parseReviewerTimeoutMs(undefined)).toBeUndefined();
+      expect(warns).toEqual([]);
+      expect(parseReviewerTimeoutMs(5000)).toBe(5000);
+      expect(parseReviewerTimeoutMs(1)).toBe(1);
+      expect(warns).toEqual([]);
+      const invalidValues: unknown[] = [0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "1000"];
+      for (const value of invalidValues) {
+        const before = warns.length;
+        expect(parseReviewerTimeoutMs(value)).toBeUndefined();
+        expect(warns).toHaveLength(before + 1);
+        expect(warns.at(-1)).toContain("[tower] Ignoring invalid reviewerTimeoutMs option");
+      }
+    } finally {
+      console.warn = originalWarn;
+    }
   });
 
   test("isCanonicalLocation compares normalized directories", () => {

@@ -82,7 +82,7 @@ function splitCommandSegments(command: string): string[] {
   return segments;
 }
 
-function tokenizeSegment(segment: string): string[] {
+function tokenizeSegment(segment: string): string[] | null {
   const tokens: string[] = [];
   let current = "";
   let quote: '"' | "'" | null = null;
@@ -108,6 +108,7 @@ function tokenizeSegment(segment: string): string[] {
     current += ch;
     started = true;
   }
+  if (quote) return null;
   if (started) tokens.push(current);
   return tokens;
 }
@@ -234,15 +235,83 @@ function isGitCleanForceWithIncludes(args: string[]): boolean {
   return force && includes && !dryRun;
 }
 
-export function detectDestructiveCommand(
+const SHELL_COMMANDS = new Set(["bash", "sh", "zsh", "dash", "ksh", "mksh", "ash"]);
+const MAX_COMMAND_DEPTH = 8;
+
+function nestedShellScript(tokens: string[], commandIndex: number, base: string): string | null | undefined {
+  const rest = tokens.slice(commandIndex + 1);
+  if (SHELL_COMMANDS.has(base)) {
+    for (let index = 0; index < rest.length; index += 1) {
+      const token = rest[index]!;
+      if (token === "--") break;
+      if (/^-[A-Za-z]+$/.test(token) && token.slice(1).includes("c")) {
+        return rest[index + 1] ?? null;
+      }
+    }
+    return null;
+  }
+  if (base === "eval") return rest.length > 0 ? rest.join(" ") : null;
+  if (base === "cmd") {
+    for (let index = 0; index < rest.length; index += 1) {
+      if (/^\/[cCkK]$/.test(rest[index]!)) return rest.slice(index + 1).join(" ") || null;
+    }
+    return null;
+  }
+  if (base === "powershell" || base === "pwsh") {
+    for (let index = 0; index < rest.length; index += 1) {
+      const token = rest[index]!.toLowerCase();
+      if (token === "-command" || token === "-c") return rest.slice(index + 1).join(" ") || null;
+    }
+    return null;
+  }
+  return undefined;
+}
+
+function mentionsTowerPath(command: string): boolean {
+  return /(?:^|[\s"'`=/\\(){}$])\.tower(?=$|[\s"'`/\\;,|&)\]}])/i.test(command);
+}
+
+function rawDestructiveCommand(command: string): DestructiveCommandKind | null {
+  if (/\brm\b/i.test(command) && mentionsTowerPath(command)) return "tower-rm";
+  if (/\bgit\b[^\n]*\breset\b[^\n]*--hard\b/i.test(command)) return "git-reset-hard";
+  if (/\bgit\b[^\n]*\bclean\b/i.test(command)) return "git-clean";
+  return null;
+}
+
+function resolveCdTarget(tokens: string[], commandIndex: number): string | undefined {
+  let index = commandIndex + 1;
+  while (index < tokens.length) {
+    const token = tokens[index]!;
+    if (token === "--") {
+      index += 1;
+      break;
+    }
+    if (/^\/[dD]$/.test(token) || /^-[LPe@n]+$/.test(token)) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return tokens[index];
+}
+
+function detectDestructiveCommandInternal(
   command: string,
   options: { sessionDirectory?: string; canonical: string },
+  initialDirectory: string | undefined,
+  sessionKnown: boolean,
+  depth: number,
 ): DestructiveCommandKind | null {
-  const sessionKnown = options.sessionDirectory !== undefined;
-  let currentDirectory = options.sessionDirectory;
+  if (depth > MAX_COMMAND_DEPTH) return rawDestructiveCommand(command);
+  let currentDirectory = initialDirectory;
 
   for (const segment of splitCommandSegments(command)) {
     const tokens = tokenizeSegment(segment);
+    if (tokens === null) {
+      const fallback = rawDestructiveCommand(segment);
+      if (fallback) return fallback;
+      continue;
+    }
     if (tokens.length === 0) continue;
     if (isTowerRmCommand(tokens)) return "tower-rm";
 
@@ -251,18 +320,37 @@ export function detectDestructiveCommand(
     if (!executable) continue;
     const base = tokenBasename(executable);
     if (base === "cd" || base === "pushd") {
-      let target = tokens[commandIndex + 1];
-      if (target === "--") target = tokens[commandIndex + 2];
+      const target = resolveCdTarget(tokens, commandIndex);
       currentDirectory =
         target === undefined || target === "-"
           ? undefined
           : resolveCommandPath(currentDirectory, target);
       continue;
     }
+    const nested = nestedShellScript(tokens, commandIndex, base);
+    if (nested !== undefined) {
+      if (nested !== null) {
+        const result = detectDestructiveCommandInternal(
+          nested,
+          options,
+          currentDirectory,
+          sessionKnown,
+          depth + 1,
+        );
+        if (result) return result;
+      }
+      continue;
+    }
     if (!sessionKnown) continue;
 
     const invocation = gitInvocation(tokens, currentDirectory);
-    if (!invocation) continue;
+    if (!invocation) {
+      if (base === "git") {
+        const fallback = rawDestructiveCommand(segment);
+        if (fallback) return fallback;
+      }
+      continue;
+    }
     const targetDirectory = invocation.targetDirectory;
     if (targetDirectory === undefined || !isMainCheckoutDirectory(targetDirectory, options.canonical)) {
       continue;
@@ -271,6 +359,19 @@ export function detectDestructiveCommand(
     if (invocation.subcommand === "clean" && isGitCleanForceWithIncludes(invocation.args)) return "git-clean";
   }
   return null;
+}
+
+export function detectDestructiveCommand(
+  command: string,
+  options: { sessionDirectory?: string; canonical: string },
+): DestructiveCommandKind | null {
+  return detectDestructiveCommandInternal(
+    command,
+    options,
+    options.sessionDirectory,
+    options.sessionDirectory !== undefined,
+    0,
+  );
 }
 
 export type ManualGitRefusal = "worker-merge" | "manual-git";

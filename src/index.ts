@@ -65,6 +65,13 @@ export function isCanonicalLocation(directory: string, canonical: string): boole
   return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
+export function parseReviewerTimeoutMs(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  console.warn("[tower] Ignoring invalid reviewerTimeoutMs option: expected a positive finite number.");
+  return undefined;
+}
+
 export function parseReconcileOptions(options: Record<string, unknown>): {
   enabled: boolean;
   intervalMs: number;
@@ -243,6 +250,7 @@ export default Plugin.define({
         console.warn("[tower] Ignoring invalid maxRunning option: expected a positive integer.");
       }
     }
+    const reviewerTimeoutMs = parseReviewerTimeoutMs(ctx.options.reviewerTimeoutMs);
 
     const mission = createMissionService({
       store,
@@ -258,8 +266,7 @@ export default Plugin.define({
       ...(typeof ctx.options.spawnRequiresDeps === "boolean"
         ? { spawnRequiresDeps: ctx.options.spawnRequiresDeps }
         : {}),
-      reviewerTimeoutMs:
-        typeof ctx.options.reviewerTimeoutMs === "number" ? ctx.options.reviewerTimeoutMs : undefined,
+      ...(reviewerTimeoutMs !== undefined ? { reviewerTimeoutMs } : {}),
       maxRunning,
       ...(ctx.options.workItemImporter === true
         ? { importWorkItems: createWorkItemImporter(canonical) }
@@ -323,6 +330,8 @@ export default Plugin.define({
             );
           } else if (event.type === "session.execution.interrupted") {
             await recordLifecycle(event.data.sessionID, "interrupted", event.data.reason);
+          } else if (event.type === "session.execution.succeeded") {
+            await mission.ownerSucceeded(event.data.sessionID).catch(() => false);
           }
         }
       } catch (error) {
@@ -430,7 +439,7 @@ export default Plugin.define({
       const refusal = manualGitRefusal({
         mode: state.mode,
         role,
-        lease: gitLeaseActive(),
+        lease: gitLeaseActive(event.sessionID),
         conflictResolution,
       });
       if (refusal === "worker-merge") {
