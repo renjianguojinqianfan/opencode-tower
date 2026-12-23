@@ -453,7 +453,7 @@ export default Plugin.define({
     await ctx.command.transform((editor) => {
       editor.add({
         name: "tower",
-        description: "Tower mode: on, off, status, teardown",
+        description: "Tower mode: on [base], off, status, teardown",
         execute: async ({ sessionID, prompt }) => {
           const text = await runTowerCommand(mode, sessionID, prompt.text);
           await ctx.session.synthetic({ sessionID, text, resume: false });

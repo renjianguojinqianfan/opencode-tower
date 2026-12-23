@@ -2,6 +2,14 @@
 
 本文件记录 `opencode-tower` 的版本变化。日期使用 UTC。
 
+## Unreleased
+
+### Added
+
+- `TowerMerge` 新增可选 `dryRun: true`：只读预检 merge 门禁，返回 `{ ready, blocks: [{ reason, message }] }`（按门禁顺序返回首个阻塞项，reason 字符串与真实 merge 一致），不执行 `git merge`、不取 git 写租约、不改 mission/review 状态，门禁未过也不抛工具异常；只检查 merge 前门禁，不预测 merge 冲突。非 `dryRun` 调用与 `toResult` 拒绝契约不变。
+- `TowerSpawn` 在生成 `spawnBase` 快照前拦截敏感/大文件：命中 `.env` / `.env.*`（`.env.example` 除外）、`.pem`/`.key`/`.p12`/`.pfx`、`id_rsa`/`id_dsa`/`id_ecdsa`/`id_ed25519` 或单文件超过 10 MiB（`MAX_SNAPSHOT_FILE_BYTES`）时拒绝 spawn 并返回 `base-snapshot-sensitive`，不静默漏掉文件也不写入快照历史；需先 commit/stash 或把未跟踪文件加入 `.gitignore`。新增可选 `GitPort.snapshotUnsafePaths`（未实现的 stub 跳过该检查）。
+- `/tower on <base>` 等价于 `/tower <base>`（`/tower` 仍是唯一开启入口且只能由用户开启）；`/tower status` 与 `TowerStatus` 工具输出首行改为 `Tower: <mode> | base: <base> | owner: <owner>`。
+
 ## 0.2.0 (2026-12-21)
 
 相对 npm 上发布的 `0.1.0`（只有 build mission 类型）。需要 OpenCode 2.6.x 与 `@opencode/plugin` `^2.6.6`。

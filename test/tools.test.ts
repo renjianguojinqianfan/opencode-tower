@@ -112,6 +112,73 @@ describe("Tower tool schemas", () => {
     expect(findingInput.additionalProperties).toBe(false);
   });
 
+  test("TowerMerge dryRun runs precheck without lease or model lookup and never throws on gate refusal", async () => {
+    const tower = await store();
+    await tower.updateState((state) => {
+      state.mode = "on";
+      state.ownerSessionID = "ses_a";
+    });
+    const tools = new Map<
+      string,
+      {
+        input: Record<string, unknown>;
+        execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }>;
+      }
+    >();
+    const calls: Array<{ name: string; input: unknown }> = [];
+    let modelLookups = 0;
+    await registerTowerTools(
+      {
+        session: {
+          get: async () => {
+            modelLookups += 1;
+            return { model: undefined };
+          },
+        },
+        tool: {
+          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
+            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+        },
+      } as never,
+      {
+        mission: {
+          merge: async (input: unknown) => {
+            calls.push({ name: "merge", input });
+            const dryRun = (input as { dryRun?: boolean }).dryRun;
+            if (dryRun) {
+              return {
+                ok: true,
+                message: "precheck",
+                data: { ready: false, blocks: [{ reason: "deps-unmerged", message: "Dependency m0 is active." }] },
+              };
+            }
+            return { ok: false, reason: "deps-unmerged", message: "Dependency m0 is active." };
+          },
+        } as never,
+        store: tower,
+      },
+    );
+
+    const mergeTool = tools.get("TowerMerge")!;
+    const mergeInput = mergeTool.input as {
+      required?: string[];
+      properties: { dryRun?: unknown };
+    };
+    expect(mergeInput.properties.dryRun).toEqual({ type: "boolean" });
+    expect(mergeInput.required).toEqual(["missionID"]);
+
+    const dryResult = await mergeTool.execute({ missionID: "m1", dryRun: true }, { sessionID: "ses_a" });
+    expect(dryResult.content).toContain('"ready": false');
+    expect(dryResult.content).toContain('"reason": "deps-unmerged"');
+    expect(calls).toEqual([{ name: "merge", input: { missionID: "m1", dryRun: true } }]);
+    expect(modelLookups).toBe(0);
+
+    await expect(mergeTool.execute({ missionID: "m1" }, { sessionID: "ses_a" })).rejects.toThrow(
+      "Tower refused (deps-unmerged)",
+    );
+    expect(calls[1]).toEqual({ name: "merge", input: { missionID: "m1", model: undefined } });
+  });
+
   test("owner model includes variant when the session has one", async () => {
     const tower = await store();
     await tower.updateState((state) => {

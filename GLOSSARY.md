@@ -68,6 +68,10 @@ _避免_：approval
 合并 mission 分支前按顺序检查的前置条件集合；artifact mission 用 tip 绑定的 acceptance 替代 build 的 clean review / waiver 检查。
 _避免_：review gate
 
+**Merge 预检（merge dryRun / precheck）**：
+`TowerMerge` 带 `dryRun: true` 的只读门禁检查：按 merge gate 同一顺序返回 `{ ready, blocks: [{ reason, message }] }`（首个阻塞项，reason 字符串不变），不执行 merge、不取写租约、不改状态，也不预测 merge 冲突。
+_避免_：试合并、自动 merge
+
 **Deps**：
 mission 依赖，始终阻止 merge。只有打开 `spawnRequiresDeps` 时才阻止直接 spawn；ticket-graph 模式默认打开。
 _避免_：blockers
@@ -81,7 +85,7 @@ _避免_：deps
 _避免_：launch
 
 **Spawn base（spawnBase）**：
-spawn 时主 checkout 有未提交改动（排除 `.tower` 与 gitignored 文件）而生成的 WIP snapshot commit；mission 分支以它为第一个 commit，它只是基础提交，不算 mission 自身提交，主 checkout/index/HEAD 保持不变。
+spawn 时主 checkout 有未提交改动（排除 `.tower` 与 gitignored 文件）而生成的 WIP snapshot commit；mission 分支以它为第一个 commit，它只是基础提交，不算 mission 自身提交，主 checkout/index/HEAD 保持不变。若 dirty 路径含敏感命名文件（`.env`/非 example `.env.*`、私钥/证书扩展名等）或超过 10 MiB 的单文件，spawn 在快照前以 `base-snapshot-sensitive` 拒绝，绝不静默漏掉文件。
 _避免_：base snapshot、WIP branch
 
 **Worktree**：

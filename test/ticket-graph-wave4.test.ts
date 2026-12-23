@@ -188,7 +188,7 @@ describe("ticket graph merge auto-advance", () => {
     const merged = await service.merge({ missionID: "alpha" });
 
     expect(merged.ok).toBe(true);
-    if (!merged.ok || !merged.data) return;
+    if (!merged.ok || !merged.data || !("newlyReady" in merged.data)) return;
     expect(merged.data.newlyReady).toEqual([{ id: "beta", title: "Beta", wave: 2 }]);
     expect(merged.data.spawned).toEqual([]);
     expect(sessions.created.filter((entry) => entry.title.startsWith("Tower beta"))).toHaveLength(0);
@@ -209,7 +209,7 @@ describe("ticket graph merge auto-advance", () => {
     const merged = await service.merge({ missionID: "alpha" });
 
     expect(merged.ok).toBe(true);
-    if (!merged.ok || !merged.data) return;
+    if (!merged.ok || !merged.data || !("newlyReady" in merged.data)) return;
     expect(merged.data.newlyReady).toEqual([{ id: "beta", title: "Beta", wave: 2 }]);
     expect(merged.data.spawned.map((entry) => entry.missionID)).toEqual(["beta"]);
     expect(sessions.created.filter((entry) => entry.title.startsWith("Tower beta"))).toHaveLength(1);
@@ -229,7 +229,7 @@ describe("ticket graph merge auto-advance", () => {
     const merged = await service.merge({ missionID: "alpha" });
 
     expect(merged.ok).toBe(true);
-    if (!merged.ok || !merged.data) return;
+    if (!merged.ok || !merged.data || !("newlyReady" in merged.data)) return;
     expect(merged.data.newlyReady.map((entry) => entry.id)).toEqual(["beta"]);
     expect(merged.data.spawned).toEqual([]);
     expect(merged.data.skipped).toEqual([{ missionID: "beta", reason: "scope-busy" }]);
@@ -246,7 +246,7 @@ describe("ticket graph merge auto-advance", () => {
     const merged = await service.merge({ missionID: "alpha" });
 
     expect(merged.ok).toBe(true);
-    if (!merged.ok || !merged.data) return;
+    if (!merged.ok || !merged.data || !("newlyReady" in merged.data)) return;
     expect(merged.data.newlyReady.map((entry) => entry.id)).toEqual(["beta"]);
     expect(merged.data.spawned).toEqual([]);
     expect(merged.data.skipped).toEqual([{ missionID: "beta", reason: "max-running" }]);
@@ -324,7 +324,7 @@ describe("ticket graph merge auto-advance", () => {
     const merged = await service.merge({ missionID: "alpha" });
 
     expect(merged.ok).toBe(true);
-    if (!merged.ok || !merged.data) return;
+    if (!merged.ok || !merged.data || !("newlyReady" in merged.data)) return;
     expect(merged.data.newlyReady).toEqual([]);
     expect(sessions.created.filter((entry) => entry.title.startsWith("Tower beta"))).toHaveLength(0);
     expect(notifications.some((text) => text.includes("frontier"))).toBe(false);

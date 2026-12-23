@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runTowerCommand } from "../src/command";
-import { isValidBranchName, type GitPort } from "../src/git";
+import { isSensitiveSnapshotPath, isValidBranchName, type GitPort } from "../src/git";
 import {
   AUTO_WAKE_COOLDOWN_MS,
   createMissionService,
@@ -43,6 +43,7 @@ class FakeGit implements GitPort {
   changedPairs = new Map<string, string[]>();
   dirty: string[] = [];
   baseDirty: { paths: string[]; unmerged: string[] } = { paths: [], unmerged: [] };
+  oversizedBaseFiles: string[] = [];
   snapshotCommit: string | null = null;
   snapshotCalls: Array<{ cwd: string; baseRef: string; message: string }> = [];
   switchCalls: Array<{ cwd: string; branch: string; startPoint?: string }> = [];
@@ -100,6 +101,10 @@ class FakeGit implements GitPort {
   async snapshotBaseWip(cwd: string, baseRef: string, message: string): Promise<string | null> {
     this.snapshotCalls.push({ cwd, baseRef, message });
     return this.snapshotCommit;
+  }
+
+  async snapshotUnsafePaths(_cwd: string, paths: string[]): Promise<string[]> {
+    return paths.filter((path) => isSensitiveSnapshotPath(path) || this.oversizedBaseFiles.includes(path));
   }
 
   async isAncestor(ancestor?: string, descendant?: string): Promise<boolean> {
@@ -1457,6 +1462,39 @@ describe("mission service", () => {
     git.current.set("canonical", "main");
     const result = await service.spawn({ missionID: "t1" });
     expect(result.ok).toBe(true);
+  });
+
+  test("spawn refuses sensitive or oversized base snapshot files instead of silently dropping or committing them", async () => {
+    const { service, git, worktree, sessions } = await harness();
+    await plan(service);
+    git.baseDirty = { paths: [".env.local", "src/registry.ts", "dist/big.bin"], unmerged: [] };
+    git.oversizedBaseFiles = ["dist/big.bin"];
+
+    const refused = await service.spawn({ missionID: "t1" });
+    expect(refused).toMatchObject({ ok: false, reason: "base-snapshot-sensitive" });
+    if (refused.ok) throw new Error("expected refusal");
+    expect(refused.message).toContain(".env.local");
+    expect(refused.message).toContain("dist/big.bin");
+    expect(worktree.created).toHaveLength(0);
+    expect(sessions.created).toHaveLength(0);
+    expect(git.snapshotCalls).toHaveLength(0);
+
+    git.baseDirty = { paths: ["src/registry.ts"], unmerged: [] };
+    const allowed = await service.spawn({ missionID: "t1" });
+    expect(allowed.ok).toBe(true);
+  });
+
+  test("spawn treats a git stub without snapshotUnsafePaths as having no unsafe snapshot paths", async () => {
+    const { service, git } = await harness();
+    await plan(service);
+    git.baseDirty = { paths: [".env"], unmerged: [] };
+    git.snapshotCommit = "abc1234def567890abc1234def567890abc1234d";
+    const withoutGuard = git as { snapshotUnsafePaths?: GitPort["snapshotUnsafePaths"] };
+    withoutGuard.snapshotUnsafePaths = undefined;
+
+    const spawned = await service.spawn({ missionID: "t1" });
+    expect(spawned.ok).toBe(true);
+    expect(spawned.ok && spawned.data?.mission.spawnBase).toBe(git.snapshotCommit);
   });
 
   test("spawn snapshots dirty base changes into spawnBase and briefs the worker", async () => {
@@ -3264,6 +3302,89 @@ describe("mission service", () => {
     expect(result).toMatchObject({ ok: false, reason: "deps-unmerged" });
   });
 
+  test("merge dryRun reports the first blocking gate reason without merging or mutating state", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t3");
+
+    const deps = await service.merge({ missionID: "t3", dryRun: true });
+    expect(deps).toMatchObject({
+      ok: true,
+      data: { ready: false, blocks: [{ reason: "deps-unmerged" }] },
+    });
+
+    await service.plan({ missions: [{ id: "solo", title: "solo feature", scope: ["src/solo.ts"] }] });
+    await completeMission(service, store, git, "solo");
+    const noReview = await service.merge({ missionID: "solo", dryRun: true });
+    expect(noReview).toMatchObject({
+      ok: true,
+      data: { ready: false, blocks: [{ reason: "no-review" }] },
+    });
+
+    const request = await service.requestReview({ missionID: "solo" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const verdict = await service.review({
+      sessionID: request.data.sessionID,
+      missionID: "solo",
+      status: "clean",
+      summary: "clean",
+    });
+    if (!verdict.ok) throw new Error(verdict.message);
+
+    git.ancestor = false;
+    const stale = await service.merge({ missionID: "solo", dryRun: true });
+    expect(stale).toMatchObject({
+      ok: true,
+      data: { ready: false, blocks: [{ reason: "stale-base" }] },
+    });
+    expect(await service.merge({ missionID: "solo" })).toMatchObject({ ok: false, reason: "stale-base" });
+
+    expect(git.mergeCalls).toHaveLength(0);
+    expect(git.merged).toBe(false);
+    expect(await store.readMission("solo")).toMatchObject({ status: "completed" });
+    expect(await store.readMission("t3")).toMatchObject({ status: "completed" });
+  });
+
+  test("merge dryRun reports ready without merging and without touching review or lease side effects", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    await reviewedMission(service, store, git);
+    git.changed = ["src/alpha.ts"];
+
+    const logBefore = await readFile(store.paths.log, "utf8");
+    const promptsBefore = sessions.prompts.length;
+    const dry = await service.merge({ missionID: "t1", dryRun: true });
+    expect(dry).toMatchObject({ ok: true, data: { ready: true, blocks: [] } });
+    expect(git.mergeCalls).toHaveLength(0);
+    expect(git.merged).toBe(false);
+    expect(sessions.prompts.length).toBe(promptsBefore);
+    expect((await store.readMission("t1"))?.status).toBe("completed");
+    expect(await readFile(store.paths.log, "utf8")).toBe(logBefore);
+
+    const real = await service.merge({ missionID: "t1" });
+    expect(real).toMatchObject({ ok: true });
+    expect(git.merged).toBe(true);
+  });
+
+  test("merge dryRun checks survey preconditions without marking it merged", async () => {
+    const { service, store, git } = await harness();
+    await service.plan({ missions: [{ id: "s1", title: "survey repo", kind: "survey", scope: ["src/alpha.ts"] }] });
+    await completeMission(service, store, git, "s1");
+
+    expect(await service.merge({ missionID: "s1", dryRun: true })).toMatchObject({
+      ok: true,
+      data: { ready: true, blocks: [] },
+    });
+    expect((await store.readMission("s1"))?.status).toBe("completed");
+
+    git.changed = ["src/alpha.ts"];
+    expect(await service.merge({ missionID: "s1", dryRun: true })).toMatchObject({
+      ok: true,
+      data: { ready: false, blocks: [{ reason: "read-only-survey" }] },
+    });
+    expect((await store.readMission("s1"))?.status).toBe("completed");
+  });
+
   test("merge refuses a busy worker and an unknown worker", async () => {
     const { service, store, git } = await harness();
     await plan(service);
@@ -3665,6 +3786,7 @@ describe("mission service", () => {
     await reviewedMission(service, store, git);
     const status = await service.status();
     expect(status.ok).toBe(true);
+    expect(status.message.split("\n")[0]).toBe("Tower: on | base: main | owner: ses_tower");
     if (!status.ok) return;
     const data = status.data as { gates: Array<{ missionID: string; review: string; merge: string }> };
     const gate = data.gates.find((entry) => entry.missionID === "t1");

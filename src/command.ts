@@ -3,6 +3,7 @@ import type { ModeResult, TowerMode, TowerStatus } from "./mode";
 const USAGE = [
   "Usage:",
   "  /tower on          enable Tower on the current local branch",
+  "  /tower on <base>   enable Tower on a named local branch",
   "  /tower <base>      enable Tower on a named local branch",
   "  /tower off         leave Tower mode (refused while work is open)",
   "  /tower status      show mode, owner, missions, and roster",
@@ -22,9 +23,7 @@ function formatStatus(status: TowerStatus): string {
     ? status.missions.map((mission) => `${mission.id}:${mission.status}`).join(", ")
     : "none";
   const lines = [
-    `Tower: ${status.mode}`,
-    `base: ${status.base ?? "none"}`,
-    `owner: ${owner}`,
+    `Tower: ${status.mode} | base: ${status.base ?? "none"} | owner: ${owner}`,
     `branch: ${status.currentBranch ?? "detached"}`,
     `missions: ${missions}`,
     `comms: ${status.commsDir}`,
@@ -45,8 +44,8 @@ export async function runTowerCommand(mode: TowerMode, sessionID: string, raw: s
   if (command === "status" && args.length === 1) return formatStatus(await mode.status());
 
   if (command === "on") {
-    if (args.length > 1) return USAGE;
-    return formatResult(await mode.enable({ sessionID }));
+    if (args.length > 2) return USAGE;
+    return formatResult(await mode.enable({ sessionID, ...(args[1] ? { base: args[1] } : {}) }));
   }
   if (command === "off") {
     if (args.length > 1) return USAGE;

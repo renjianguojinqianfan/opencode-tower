@@ -4,7 +4,12 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { createGitPort, isValidBranchName } from "../src/git";
+import {
+  createGitPort,
+  isSensitiveSnapshotPath,
+  isValidBranchName,
+  MAX_SNAPSHOT_FILE_BYTES,
+} from "../src/git";
 import { slugify } from "../src/work-item";
 
 const exec = promisify(execFile);
@@ -261,6 +266,48 @@ describe("git port", () => {
     expect(snapshot).toMatch(/^[0-9a-f]{40}$/);
     const parent = (await exec("git", ["rev-parse", `${snapshot}^`], { cwd: dir })).stdout.trim();
     expect(parent).toBe(await git.branchTip("main"));
+  }, 60_000);
+
+  test("identifies sensitive snapshot paths while allowing env examples", () => {
+    for (const path of [
+      ".env",
+      ".env.local",
+      ".env.production",
+      "config/.env.staging",
+      ".ENV.LOCAL",
+      "certs/server.pem",
+      "private.KEY",
+      "cert.p12",
+      "cert.pfx",
+      "keys/id_rsa",
+      "id_ed25519",
+      "id_ecdsa",
+    ]) {
+      expect(isSensitiveSnapshotPath(path)).toBe(true);
+    }
+    for (const path of [".env.example", "config/.env.example", "src/env.ts", "src/keys.ts", "id_rsa.pub", "README.md"]) {
+      expect(isSensitiveSnapshotPath(path)).toBe(false);
+    }
+  });
+
+  test("snapshotUnsafePaths flags sensitive names and oversized files without flagging deletions", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    await exec("git", ["rm", "README.md"], { cwd: dir });
+    await writeFile(join(dir, ".env"), "TOKEN=secret\n", "utf8");
+    await writeFile(join(dir, ".env.example"), "TOKEN=\n", "utf8");
+    await writeFile(join(dir, "normal.txt"), "fine\n", "utf8");
+    await writeFile(join(dir, "big.bin"), Buffer.alloc(MAX_SNAPSHOT_FILE_BYTES + 1, 1));
+
+    const unsafe = await git.snapshotUnsafePaths!(dir, [
+      "README.md",
+      ".env",
+      ".env.example",
+      "normal.txt",
+      "big.bin",
+    ]);
+    expect(unsafe).toEqual([".env", "big.bin"]);
+    expect(MAX_SNAPSHOT_FILE_BYTES).toBe(10 * 1024 * 1024);
   }, 60_000);
 
   test("creates a new branch from an explicit start point", async () => {
