@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { lstat, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -45,6 +45,13 @@ export const MAX_SNAPSHOT_FILE_BYTES = 10 * 1024 * 1024;
 const SNAPSHOT_SECRET_EXTENSIONS = [".pem", ".key", ".p12", ".pfx"];
 const SNAPSHOT_SECRET_BASENAMES = new Set(["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]);
 
+export class BaseSnapshotSensitiveError extends Error {
+  constructor(readonly paths: string[]) {
+    super(`unsafe snapshot paths: ${paths.join(", ")}`);
+    this.name = "BaseSnapshotSensitiveError";
+  }
+}
+
 export function isSensitiveSnapshotPath(path: string): boolean {
   const segments = path.replaceAll("\\", "/").split("/");
   const name = (segments[segments.length - 1] ?? "").toLowerCase();
@@ -57,15 +64,16 @@ export function isSensitiveSnapshotPath(path: string): boolean {
 export async function findSnapshotUnsafePaths(cwd: string, paths: string[]): Promise<string[]> {
   const unsafe: string[] = [];
   for (const path of paths) {
-    if (isSensitiveSnapshotPath(path)) {
-      unsafe.push(path);
+    let info;
+    try {
+      info = await lstat(resolve(cwd, path));
+    } catch {
       continue;
     }
-    try {
-      const info = await stat(resolve(cwd, path));
-      if (info.isFile() && info.size > MAX_SNAPSHOT_FILE_BYTES) unsafe.push(path);
-    } catch {
-      // Deleted or unreadable files cannot be snapshotted as large blobs.
+    if (isSensitiveSnapshotPath(path)) {
+      unsafe.push(path);
+    } else if (info.isFile() && info.size > MAX_SNAPSHOT_FILE_BYTES) {
+      unsafe.push(path);
     }
   }
   return unsafe;
@@ -131,6 +139,8 @@ async function createBaseWipSnapshot(cwd: string, baseRef: string, message: stri
   const baseTip = await git(topLevel, ["rev-parse", baseRef]);
   const dirty = await listBaseDirty(topLevel);
   if (dirty.paths.length === 0) return null;
+  const unsafe = await findSnapshotUnsafePaths(topLevel, dirty.paths);
+  if (unsafe.length > 0) throw new BaseSnapshotSensitiveError(unsafe);
   const indexDir = await mkdtemp(join(tmpdir(), "tower-wip-index-"));
   const env = snapshotEnv(indexDir);
   try {

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { formatFinding, validateFinding, validateFindings, type Finding, type ReviewFinding } from "./findings";
-import { isValidBranchName, type GitPort } from "./git";
+import { BaseSnapshotSensitiveError, isValidBranchName, type GitPort } from "./git";
 import { basename } from "node:path";
 import { classifyWakeFailure, parseRetryAfterMs, wakeBackoffDelayMs } from "./backoff";
 import { TOWER_TOOLS } from "./roles";
@@ -231,6 +231,13 @@ function fail(reason: string, message: string): { ok: false; reason: string; mes
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function snapshotSensitiveFailure(paths: string[], base: string) {
+  return fail(
+    "base-snapshot-sensitive",
+    `The main checkout has uncommitted files that Tower refuses to snapshot into branch history (sensitive name or larger than 10 MiB): ${paths.join(", ")}. Commit or stash them on ${base}, or add untracked files to .gitignore, then spawn again; Tower never silently omits files from a snapshot.`,
+  );
 }
 
 function clearRosterLifecycle(entry: RosterEntry): void {
@@ -1030,12 +1037,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     }
     if (baseDirty && git.snapshotBaseWip && git.snapshotUnsafePaths) {
       const unsafe = await git.snapshotUnsafePaths(store.canonical, dirtyEntries.paths);
-      if (unsafe.length > 0) {
-        return fail(
-          "base-snapshot-sensitive",
-          `The main checkout has uncommitted files that Tower refuses to snapshot into branch history (sensitive name or larger than 10 MiB): ${unsafe.join(", ")}. Commit or stash them on ${mission.base}, or add untracked files to .gitignore, then spawn again; Tower never silently omits files from a snapshot.`,
-        );
-      }
+      if (unsafe.length > 0) return snapshotSensitiveFailure(unsafe, mission.base);
     }
     if (await git.branchExists(mission.branch)) return fail("branch-exists", `Branch already exists: ${mission.branch}`);
 
@@ -1049,6 +1051,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             `tower: snapshot of uncommitted base checkout changes (${mission.id})`,
           )) ?? undefined;
       } catch (error) {
+        if (error instanceof BaseSnapshotSensitiveError) {
+          return snapshotSensitiveFailure(error.paths, mission.base);
+        }
         return fail(
           "base-snapshot-failed",
           `Failed to snapshot uncommitted base changes: ${errorMessage(error)}`,
