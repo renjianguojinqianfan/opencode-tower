@@ -16,14 +16,11 @@ function formatResult(result: ModeResult): string {
 }
 
 function formatStatus(status: TowerStatus): string {
-  const owner = status.ownerSessionID
-    ? `${status.ownerSessionID} (${status.ownerActive ? "active" : "idle"})`
-    : "none";
   const missions = status.missions.length
     ? status.missions.map((mission) => `${mission.id}:${mission.status}`).join(", ")
     : "none";
   const lines = [
-    `Tower: ${status.mode} | base: ${status.base ?? "none"} | owner: ${owner}`,
+    `Tower: ${status.mode} | base: ${status.base ?? "none"} | owner: ${status.ownerSessionID ?? "none"}`,
     `branch: ${status.currentBranch ?? "detached"}`,
     `missions: ${missions}`,
     `comms: ${status.commsDir}`,

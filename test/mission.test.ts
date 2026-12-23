@@ -3,7 +3,12 @@ import { mkdtemp, readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runTowerCommand } from "../src/command";
-import { isSensitiveSnapshotPath, isValidBranchName, type GitPort } from "../src/git";
+import {
+  BaseSnapshotSensitiveError,
+  isSensitiveSnapshotPath,
+  isValidBranchName,
+  type GitPort,
+} from "../src/git";
 import {
   AUTO_WAKE_COOLDOWN_MS,
   createMissionService,
@@ -98,8 +103,11 @@ class FakeGit implements GitPort {
     return { paths: [...this.baseDirty.paths], unmerged: [...this.baseDirty.unmerged] };
   }
 
+  snapshotError: Error | null = null;
+
   async snapshotBaseWip(cwd: string, baseRef: string, message: string): Promise<string | null> {
     this.snapshotCalls.push({ cwd, baseRef, message });
+    if (this.snapshotError) throw this.snapshotError;
     return this.snapshotCommit;
   }
 
@@ -1495,6 +1503,24 @@ describe("mission service", () => {
     const spawned = await service.spawn({ missionID: "t1" });
     expect(spawned.ok).toBe(true);
     expect(spawned.ok && spawned.data?.mission.spawnBase).toBe(git.snapshotCommit);
+  });
+
+  test("spawn maps a late BaseSnapshotSensitiveError from snapshotBaseWip to base-snapshot-sensitive", async () => {
+    const { service, git, worktree, sessions } = await harness();
+    await plan(service);
+    git.baseDirty = { paths: ["src/registry.ts"], unmerged: [] };
+    git.snapshotError = new BaseSnapshotSensitiveError([".env.late-created"]);
+
+    const result = await service.spawn({ missionID: "t1" });
+    expect(result).toMatchObject({ ok: false, reason: "base-snapshot-sensitive" });
+    if (result.ok) throw new Error("expected refusal");
+    expect(result.message).toContain(".env.late-created");
+    expect(worktree.created).toHaveLength(0);
+    expect(sessions.created).toHaveLength(0);
+
+    git.snapshotError = new Error("disk full");
+    const failed = await service.spawn({ missionID: "t1" });
+    expect(failed).toMatchObject({ ok: false, reason: "base-snapshot-failed" });
   });
 
   test("spawn snapshots dirty base changes into spawnBase and briefs the worker", async () => {

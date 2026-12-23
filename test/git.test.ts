@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
+  BaseSnapshotSensitiveError,
   createGitPort,
   isSensitiveSnapshotPath,
   isValidBranchName,
@@ -290,24 +291,65 @@ describe("git port", () => {
     }
   });
 
-  test("snapshotUnsafePaths flags sensitive names and oversized files without flagging deletions", async () => {
+  test("snapshotUnsafePaths flags sensitive names and oversized files without flagging deletions or symlinks", async () => {
     const dir = await repo();
     const git = createGitPort(dir);
     await exec("git", ["rm", "README.md"], { cwd: dir });
     await writeFile(join(dir, ".env"), "TOKEN=secret\n", "utf8");
+    await exec("git", ["add", ".env"], { cwd: dir });
+    await exec("git", ["commit", "-m", "track env for deletion test"], { cwd: dir });
+    await exec("git", ["rm", ".env"], { cwd: dir });
+
+    await writeFile(join(dir, ".env.local"), "TOKEN=secret\n", "utf8");
     await writeFile(join(dir, ".env.example"), "TOKEN=\n", "utf8");
     await writeFile(join(dir, "normal.txt"), "fine\n", "utf8");
     await writeFile(join(dir, "big.bin"), Buffer.alloc(MAX_SNAPSHOT_FILE_BYTES + 1, 1));
 
     const unsafe = await git.snapshotUnsafePaths!(dir, [
-      "README.md",
       ".env",
+      "README.md",
+      ".env.local",
       ".env.example",
       "normal.txt",
       "big.bin",
     ]);
-    expect(unsafe).toEqual([".env", "big.bin"]);
+    expect(unsafe).toEqual([".env.local", "big.bin"]);
     expect(MAX_SNAPSHOT_FILE_BYTES).toBe(10 * 1024 * 1024);
+
+    await rm(join(dir, ".env.local"));
+    await rm(join(dir, "big.bin"));
+    const targetDir = await mkdtemp(join(tmpdir(), "tower-symlink-target-"));
+    dirs.push(targetDir);
+    const outsideTarget = join(targetDir, "outside-big.bin");
+    await writeFile(outsideTarget, Buffer.alloc(MAX_SNAPSHOT_FILE_BYTES + 1, 1));
+
+    try {
+      await symlink(outsideTarget, join(dir, "link-to-big.bin"));
+      expect(await git.snapshotUnsafePaths!(dir, ["link-to-big.bin"])).toEqual([]);
+      expect(await git.snapshotBaseWip!(dir, "main", "snapshot with symlink")).toMatch(/^[0-9a-f]{40}$/);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "EPERM" || (error as NodeJS.ErrnoException)?.code === "EACCES") {
+        // Symlink creation can require Developer Mode or elevation on Windows.
+      } else {
+        throw error;
+      }
+    }
+  }, 60_000);
+
+  test("snapshotBaseWip itself refuses unsafe snapshot paths with BaseSnapshotSensitiveError", async () => {
+    const dir = await repo();
+    const git = createGitPort(dir);
+    await writeFile(join(dir, ".env"), "TOKEN=secret\n", "utf8");
+
+    let caught: unknown;
+    try {
+      await git.snapshotBaseWip!(dir, "main", "should refuse");
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(BaseSnapshotSensitiveError);
+    expect((caught as InstanceType<typeof BaseSnapshotSensitiveError>).paths).toEqual([".env"]);
+    expect((await git.dirtyFiles(dir)).sort()).toEqual([".env"]);
   }, 60_000);
 
   test("creates a new branch from an explicit start point", async () => {

@@ -96,7 +96,7 @@ describe("/tower command", () => {
       "ses_a",
       "status",
     );
-    expect(active.split("\n")[0]).toBe("Tower: on | base: main | owner: ses_a (active)");
+    expect(active.split("\n")[0]).toBe("Tower: on | base: main | owner: ses_a");
   });
 
   test("status shows an inbox line only when unread messages exist", async () => {
