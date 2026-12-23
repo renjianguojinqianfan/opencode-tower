@@ -567,6 +567,11 @@ export interface MergeResult {
   skipped: MergeAdvanceData["skipped"];
 }
 
+export interface MergePrecheckResult {
+  ready: boolean;
+  blocks: Array<{ reason: string; message: string }>;
+}
+
 const MISSION_ACTIONS = [
   "status",
   "review",
@@ -641,7 +646,11 @@ export interface MissionService {
     summary?: string;
     findings?: ReviewFinding[];
   }): Promise<ServiceResult<{ mission: Mission; review: ReviewFile }>>;
-  merge(input: { missionID: string; model?: SessionModel }): Promise<ServiceResult<MergeResult>>;
+  merge(input: {
+    missionID: string;
+    model?: SessionModel;
+    dryRun?: boolean;
+  }): Promise<ServiceResult<MergeResult | MergePrecheckResult>>;
   rebase(input: { missionID: string }): Promise<ServiceResult<{ mission: Mission; tip: string }>>;
   teardown(input: {
     missionID?: string;
@@ -1018,6 +1027,15 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         "base-mismatch",
         `The main checkout is dirty and on ${mainBranch ?? "detached"}; switch to ${state.base} before spawning.`,
       );
+    }
+    if (baseDirty && git.snapshotBaseWip && git.snapshotUnsafePaths) {
+      const unsafe = await git.snapshotUnsafePaths(store.canonical, dirtyEntries.paths);
+      if (unsafe.length > 0) {
+        return fail(
+          "base-snapshot-sensitive",
+          `The main checkout has uncommitted files that Tower refuses to snapshot into branch history (sensitive name or larger than 10 MiB): ${unsafe.join(", ")}. Commit or stash them on ${mission.base}, or add untracked files to .gitignore, then spawn again; Tower never silently omits files from a snapshot.`,
+        );
+      }
     }
     if (await git.branchExists(mission.branch)) return fail("branch-exists", `Branch already exists: ${mission.branch}`);
 
@@ -1833,50 +1851,182 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       return { ok: true, message: `Review ${input.status} recorded for ${mission.id}.`, data: { mission: updated, review: completedReview } };
     },
 
-    async merge(input) {
-      const state = await readState();
-      if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
-      const mission = await readMission(input.missionID);
-      if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
-      if (mission.base !== state.base) {
-        return fail("base-mismatch", `Mission base ${mission.base} does not match Tower base ${state.base}.`);
-      }
+    async merge(input: {
+      missionID: string;
+      model?: SessionModel;
+      dryRun?: boolean;
+    }): Promise<ServiceResult<MergeResult | MergePrecheckResult>> {
+      type GateOutcome =
+        | {
+            ok: true;
+            state: TowerState;
+            mission: Mission;
+            worker: RosterEntry;
+            baseTip: string;
+            missionTip: string | null;
+            reviewBinding?: ReviewBindingKind;
+            mergeTouched: string[];
+          }
+        | { ok: false; reason: string; message: string };
 
-      if (mission.status !== "completed") return fail("not-completed", `Mission ${mission.id} is ${mission.status}.`);
-      if (mission.tasks.some((task) => !task.done)) return fail("open-tasks", `Mission ${mission.id} still has open tasks.`);
-      if (mission.blockers.length > 0) return fail("blockers", `Mission ${mission.id} has blockers: ${mission.blockers.join("; ")}`);
-
-      const worker = mission.owner ? state.roster[mission.owner] : undefined;
-      if (worker?.status === "active" && (await isWorkerRunning(mission))) {
-        return fail("worker-busy", `Worker ${mission.owner} is still active.`);
-      }
-      if (!mission.owner || !worker || worker.role !== "worker") {
-        return fail("worker-unknown", `No roster worker found for ${mission.id}.`);
-      }
-
-      for (const depID of mission.deps) {
-        const dep = await readMission(depID);
-        if (!dep || (dep.status !== "merged" && dep.status !== "abandoned")) {
-          return fail("deps-unmerged", `Dependency ${depID} is ${dep?.status ?? "missing"}.`);
+      const evaluateGates = async (): Promise<GateOutcome> => {
+        const state = await readState();
+        if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
+        const mission = await readMission(input.missionID);
+        if (!mission) return fail("not-found", `Mission not found: ${input.missionID}`);
+        if (mission.base !== state.base) {
+          return fail("base-mismatch", `Mission base ${mission.base} does not match Tower base ${state.base}.`);
         }
-      }
 
-      if (mission.kind === "survey") {
-        const branchExists = await git.branchExists(mission.branch);
-        const mergedTip = await git.branchTip(state.base);
-        if (branchExists) {
-          const branchOwners = ((await store.listMissions()) as Mission[]).filter(
-            (candidate) => candidate.id !== mission.id && candidate.branch === mission.branch,
+        if (mission.status !== "completed") return fail("not-completed", `Mission ${mission.id} is ${mission.status}.`);
+        if (mission.tasks.some((task) => !task.done)) return fail("open-tasks", `Mission ${mission.id} still has open tasks.`);
+        if (mission.blockers.length > 0) return fail("blockers", `Mission ${mission.id} has blockers: ${mission.blockers.join("; ")}`);
+
+        const worker = mission.owner ? state.roster[mission.owner] : undefined;
+        if (worker?.status === "active" && (await isWorkerRunning(mission))) {
+          return fail("worker-busy", `Worker ${mission.owner} is still active.`);
+        }
+        if (!mission.owner || !worker || worker.role !== "worker") {
+          return fail("worker-unknown", `No roster worker found for ${mission.id}.`);
+        }
+
+        for (const depID of mission.deps) {
+          const dep = await readMission(depID);
+          if (!dep || (dep.status !== "merged" && dep.status !== "abandoned")) {
+            return fail("deps-unmerged", `Dependency ${depID} is ${dep?.status ?? "missing"}.`);
+          }
+        }
+
+        if (mission.kind === "survey") {
+          const branchExists = await git.branchExists(mission.branch);
+          const mergedTip = await git.branchTip(state.base);
+          if (branchExists) {
+            const branchOwners = ((await store.listMissions()) as Mission[]).filter(
+              (candidate) => candidate.id !== mission.id && candidate.branch === mission.branch,
+            );
+            if (branchOwners.length > 0) {
+              return fail(
+                "branch-owned",
+                `Branch ${mission.branch} is also owned by ${branchOwners.map((owner) => `${owner.id}(${owner.status})`).join(", ")}.`,
+              );
+            }
+            const diff = await surveyDiff(mission);
+            if (diff.changed.length > 0) return surveyChangeFailure(mission, diff.changed);
+          }
+          return { ok: true, state, mission, worker, baseTip: mergedTip, missionTip: null, mergeTouched: [] };
+        }
+
+        if (!(await git.branchExists(mission.branch))) return fail("branch-missing", `Branch ${mission.branch} does not exist.`);
+        const branchOwners = ((await store.listMissions()) as Mission[]).filter(
+          (candidate) => candidate.id !== mission.id && candidate.branch === mission.branch,
+        );
+        if (branchOwners.length > 0) {
+          return fail(
+            "branch-owned",
+            `Branch ${mission.branch} is also owned by ${branchOwners.map((owner) => `${owner.id}(${owner.status})`).join(", ")}.`,
           );
-          if (branchOwners.length > 0) {
+        }
+
+        const baseTip = await git.branchTip(state.base);
+        const missionTip = await git.branchTip(mission.branch);
+        if (!(await git.isAncestor(baseTip, missionTip))) {
+          return fail("stale-base", `${state.base} has commits that ${mission.branch} does not contain.`);
+        }
+
+        let reviewBinding: ReviewBindingKind | undefined;
+        if (mission.kind === "artifact") {
+          const acceptance = mission.acceptance;
+          if (!acceptance || Array.isArray(acceptance)) {
             return fail(
-              "branch-owned",
-              `Branch ${mission.branch} is also owned by ${branchOwners.map((owner) => `${owner.id}(${owner.status})`).join(", ")}.`,
+              "no-acceptance",
+              `Artifact mission ${mission.id} has no acceptance; record one with TowerMission action "accept" before merging.`,
             );
           }
-          const diff = await surveyDiff(mission);
-          if (diff.changed.length > 0) return surveyChangeFailure(mission, diff.changed);
+          if (!mission.completionTip || missionTip !== mission.completionTip) {
+            return fail(
+              "tip-moved",
+              `Branch tip ${missionTip} moved after completion ${mission.completionTip ?? "(none)"} for artifact mission ${mission.id}.`,
+            );
+          }
+          if (acceptance.acceptanceTip !== mission.completionTip) {
+            return fail(
+              "completion-tip-mismatch",
+              `Acceptance tip ${acceptance.acceptanceTip} does not match completion tip ${mission.completionTip} for mission ${mission.id}.`,
+            );
+          }
+        } else {
+          const review = await store.readReview(mission.id);
+          if (!review) return fail("no-review", `Mission ${mission.id} has no review.`);
+          if (review.status === "hold" || review.status === "fix-then-merge") {
+            return fail("review-hold", `Review is ${review.status}.`);
+          }
+          if (review.status !== "clean") return fail("not-clean", `Review is ${review.status}.`);
+          if (review.merge !== "merge") return fail("review-not-approved", "Review did not approve a merge.");
+          if (missionTip !== mission.completionTip) return fail("tip-moved", `Branch tip ${missionTip} moved after completion.`);
+          reviewBinding = reviewBindingFor(mission, review.tip, missionTip);
+          if (reviewBinding === "stale-tip") {
+            return fail("tip-moved", `Review tip ${review.tip} does not match ${missionTip}.`);
+          }
         }
+
+        const diffBase = await missionDiffBase(mission, baseTip, missionTip);
+        const scopeChanged = (await git.changedFiles(diffBase, missionTip)).map(normalizeRepoPath);
+        const outside = scopeChanged.filter((path) => !isInScope(path, mission.scope));
+        if (outside.length > 0) {
+          return fail("out-of-scope", `Out-of-scope files: ${outside.join(", ")}.`);
+        }
+
+        const currentBranch = await git.currentBranch();
+        if (currentBranch !== state.base) {
+          return fail("base-mismatch", `Main checkout is on ${currentBranch ?? "detached"}, expected ${state.base}.`);
+        }
+
+        if (git.mergeInProgress && (await git.mergeInProgress(store.canonical))) {
+          return fail("repo-busy", `Main checkout ${store.canonical} already has a merge in progress.`);
+        }
+
+        const mergeTouched =
+          diffBase === baseTip
+            ? scopeChanged
+            : (await git.changedFiles(baseTip, missionTip)).map(normalizeRepoPath);
+        const dirty = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath);
+        const collisions = dirty.filter((path) => mergeTouched.includes(path));
+        if (collisions.length > 0) {
+          return fail("base-dirty", `Uncommitted base changes would be overwritten: ${collisions.join(", ")}.`);
+        }
+
+        return {
+          ok: true,
+          state,
+          mission,
+          worker,
+          baseTip,
+          missionTip,
+          ...(reviewBinding ? { reviewBinding } : {}),
+          mergeTouched,
+        };
+      };
+
+      const gate = await evaluateGates();
+      if (input.dryRun) {
+        if (!gate.ok) {
+          return {
+            ok: true,
+            message: `Merge precheck for ${input.missionID}: not ready (${gate.reason}); pre-merge gates only, merge conflicts not predicted.`,
+            data: { ready: false, blocks: [{ reason: gate.reason, message: gate.message }] },
+          };
+        }
+        return {
+          ok: true,
+          message: `Merge precheck for ${input.missionID}: ready (pre-merge gates passed; merge conflicts not predicted).`,
+          data: { ready: true, blocks: [] },
+        };
+      }
+      if (!gate.ok) return fail(gate.reason, gate.message);
+
+      const { state, mission, worker, mergeTouched } = gate;
+      if (mission.kind === "survey") {
+        const mergedTip = gate.baseTip;
         const updated: Mission = {
           ...mission,
           status: "merged",
@@ -1887,7 +2037,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         await store.transaction(
           async (tx) => {
             await tx.writeMission(updated);
-            tx.state.roster[mission.owner!] = { ...worker!, status: "released" };
+            tx.state.roster[mission.owner!] = { ...worker, status: "released" };
           },
           { type: "mission-merged", missionID: mission.id, branch: mission.branch, mergedTip, noop: true },
         );
@@ -1900,85 +2050,8 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         };
       }
 
-      if (!(await git.branchExists(mission.branch))) return fail("branch-missing", `Branch ${mission.branch} does not exist.`);
-      const branchOwners = ((await store.listMissions()) as Mission[]).filter(
-        (candidate) => candidate.id !== mission.id && candidate.branch === mission.branch,
-      );
-      if (branchOwners.length > 0) {
-        return fail(
-          "branch-owned",
-          `Branch ${mission.branch} is also owned by ${branchOwners.map((owner) => `${owner.id}(${owner.status})`).join(", ")}.`,
-        );
-      }
-
-      const baseTip = await git.branchTip(state.base);
-      const missionTip = await git.branchTip(mission.branch);
-      if (!(await git.isAncestor(baseTip, missionTip))) {
-        return fail("stale-base", `${state.base} has commits that ${mission.branch} does not contain.`);
-      }
-
-      let reviewBinding: ReviewBindingKind | undefined;
-      if (mission.kind === "artifact") {
-        const acceptance = mission.acceptance;
-        if (!acceptance || Array.isArray(acceptance)) {
-          return fail(
-            "no-acceptance",
-            `Artifact mission ${mission.id} has no acceptance; record one with TowerMission action "accept" before merging.`,
-          );
-        }
-        if (!mission.completionTip || missionTip !== mission.completionTip) {
-          return fail(
-            "tip-moved",
-            `Branch tip ${missionTip} moved after completion ${mission.completionTip ?? "(none)"} for artifact mission ${mission.id}.`,
-          );
-        }
-        if (acceptance.acceptanceTip !== mission.completionTip) {
-          return fail(
-            "completion-tip-mismatch",
-            `Acceptance tip ${acceptance.acceptanceTip} does not match completion tip ${mission.completionTip} for mission ${mission.id}.`,
-          );
-        }
-      } else {
-        const review = await store.readReview(mission.id);
-        if (!review) return fail("no-review", `Mission ${mission.id} has no review.`);
-        if (review.status === "hold" || review.status === "fix-then-merge") {
-          return fail("review-hold", `Review is ${review.status}.`);
-        }
-        if (review.status !== "clean") return fail("not-clean", `Review is ${review.status}.`);
-        if (review.merge !== "merge") return fail("review-not-approved", "Review did not approve a merge.");
-        if (missionTip !== mission.completionTip) return fail("tip-moved", `Branch tip ${missionTip} moved after completion.`);
-        reviewBinding = reviewBindingFor(mission, review.tip, missionTip);
-        if (reviewBinding === "stale-tip") {
-          return fail("tip-moved", `Review tip ${review.tip} does not match ${missionTip}.`);
-        }
-      }
-
-      const diffBase = await missionDiffBase(mission, baseTip, missionTip);
-      const scopeChanged = (await git.changedFiles(diffBase, missionTip)).map(normalizeRepoPath);
-      const outside = scopeChanged.filter((path) => !isInScope(path, mission.scope));
-      if (outside.length > 0) {
-        return fail("out-of-scope", `Out-of-scope files: ${outside.join(", ")}.`);
-      }
-
-      const currentBranch = await git.currentBranch();
-      if (currentBranch !== state.base) {
-        return fail("base-mismatch", `Main checkout is on ${currentBranch ?? "detached"}, expected ${state.base}.`);
-      }
-
-      if (git.mergeInProgress && (await git.mergeInProgress(store.canonical))) {
-        return fail("repo-busy", `Main checkout ${store.canonical} already has a merge in progress.`);
-      }
-
-      const mergeTouched =
-        diffBase === baseTip
-          ? scopeChanged
-          : (await git.changedFiles(baseTip, missionTip)).map(normalizeRepoPath);
-      const dirty = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath);
-      const collisions = dirty.filter((path) => mergeTouched.includes(path));
-      if (collisions.length > 0) {
-        return fail("base-dirty", `Uncommitted base changes would be overwritten: ${collisions.join(", ")}.`);
-      }
-
+      const missionTip = gate.missionTip!;
+      const reviewBinding = gate.reviewBinding;
       const headBefore = await git.head(store.canonical);
       const statusBefore = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath).sort();
 
@@ -3233,7 +3306,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
 
     async status() {
       const state = await readState();
-      if (!state) return { ok: true, message: "Tower state is absent.", data: { mode: "off" } };
+      if (!state) {
+        return { ok: true, message: "Tower: off | base: none | owner: none\nTower state is absent.", data: { mode: "off" } };
+      }
       const missions = (await store.listMissions()) as Mission[];
       const reviews = new Map<string, ReviewFile>();
       for (const mission of missions) {
@@ -3273,7 +3348,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       }
       return {
         ok: true,
-        message: `Tower ${state.mode}; ${missions.length} mission(s).`,
+        message: `Tower: ${state.mode} | base: ${state.base ?? "none"} | owner: ${state.ownerSessionID ?? "none"}\nTower ${state.mode}; ${missions.length} mission(s).`,
         data: {
           mode: state.mode,
           base: state.base,

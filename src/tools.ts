@@ -273,18 +273,22 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerMerge",
       description:
-        "Tower controller only. Merge a completed, clean-reviewed build mission into the base with --no-ff after all gates pass; artifact missions merge after tip-bound acceptance without a required review; survey missions merge as a noop without review or git merge.",
+        "Tower controller only. Merge a completed, clean-reviewed build mission into the base with --no-ff after all gates pass; artifact missions merge after tip-bound acceptance without a required review; survey missions merge as a noop without review or git merge. Pass dryRun: true for a read-only pre-merge gate check that returns { ready, blocks: [{ reason, message }] } (first blocking gate, stable reason codes; merge conflicts not predicted) without merging, taking the git write lease, or throwing on gate refusal.",
       input: {
         type: "object",
-        properties: { missionID: { type: "string" } },
+        properties: { missionID: { type: "string" }, dryRun: { type: "boolean" } },
         required: ["missionID"],
         additionalProperties: false,
       },
       execute: async (input, context) => {
         await requireTowerOwner(store, context.sessionID);
+        const args = input as { missionID: string; dryRun?: boolean };
+        if (args.dryRun) {
+          return toResult(await mission.merge({ missionID: args.missionID, dryRun: true }));
+        }
         return toResult(
           await withGitLease(context.sessionID, async () =>
-            mission.merge({ ...(input as { missionID: string }), model: await ownerModel(ctx, context.sessionID) }),
+            mission.merge({ missionID: args.missionID, model: await ownerModel(ctx, context.sessionID) }),
           ),
         );
       },

@@ -19,6 +19,7 @@ export interface GitPort {
   mergeInProgress?(cwd: string): Promise<boolean>;
   rebaseInProgress?(cwd: string): Promise<boolean>;
   baseDirtyEntries?(cwd: string): Promise<BaseDirtyEntries>;
+  snapshotUnsafePaths?(cwd: string, paths: string[]): Promise<string[]>;
   snapshotBaseWip?(cwd: string, baseRef: string, message: string): Promise<string | null>;
   isBlob?(rev: string, path: string): Promise<boolean>;
   deleteBranch?(name: string): Promise<void>;
@@ -40,6 +41,35 @@ const COMMIT_HASH_PATTERN = /^[0-9a-f]{7,64}$/i;
 const UNMERGED_CODES = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
 const ADD_PATHS_CHUNK = 100;
 const TOWER_DIR = ".tower";
+export const MAX_SNAPSHOT_FILE_BYTES = 10 * 1024 * 1024;
+const SNAPSHOT_SECRET_EXTENSIONS = [".pem", ".key", ".p12", ".pfx"];
+const SNAPSHOT_SECRET_BASENAMES = new Set(["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]);
+
+export function isSensitiveSnapshotPath(path: string): boolean {
+  const segments = path.replaceAll("\\", "/").split("/");
+  const name = (segments[segments.length - 1] ?? "").toLowerCase();
+  if (name === ".env.example") return false;
+  if (name === ".env" || name.startsWith(".env.")) return true;
+  if (SNAPSHOT_SECRET_EXTENSIONS.some((extension) => name.endsWith(extension))) return true;
+  return SNAPSHOT_SECRET_BASENAMES.has(name);
+}
+
+export async function findSnapshotUnsafePaths(cwd: string, paths: string[]): Promise<string[]> {
+  const unsafe: string[] = [];
+  for (const path of paths) {
+    if (isSensitiveSnapshotPath(path)) {
+      unsafe.push(path);
+      continue;
+    }
+    try {
+      const info = await stat(resolve(cwd, path));
+      if (info.isFile() && info.size > MAX_SNAPSHOT_FILE_BYTES) unsafe.push(path);
+    } catch {
+      // Deleted or unreadable files cannot be snapshotted as large blobs.
+    }
+  }
+  return unsafe;
+}
 
 export function isValidBranchName(name: string): boolean {
   if (!BRANCH_PATTERN.test(name)) return false;
@@ -172,6 +202,10 @@ export function createGitPort(cwd: string): GitPort {
 
     async baseDirtyEntries(cwd) {
       return listBaseDirty(cwd);
+    },
+
+    async snapshotUnsafePaths(cwd, paths) {
+      return findSnapshotUnsafePaths(cwd, paths);
     },
 
     async snapshotBaseWip(cwd, baseRef, message) {

@@ -56,6 +56,21 @@ describe("/tower command", () => {
     expect(calls).toEqual([["enable", { sessionID: "ses_owner", base: "release/1.0" }]]);
   });
 
+  test("on <base> enables on the named base and rejects extra arguments", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const text = await runTowerCommand(fakeMode(calls), "ses_owner", "on release/1.0");
+    expect(text).toContain("Tower: ok");
+    expect(calls).toEqual([["enable", { sessionID: "ses_owner", base: "release/1.0" }]]);
+
+    const usage = await runTowerCommand(fakeMode(calls), "ses_owner", "on release/1.0 extra");
+    expect(usage).toContain("Usage:");
+    expect(usage).toContain("/tower on <base>");
+    expect(calls).toHaveLength(1);
+
+    const help = await runTowerCommand(fakeMode(calls), "ses_owner", "help");
+    expect(help).toContain("/tower on <base>");
+  });
+
   test("off and teardown dispatch to the mode", async () => {
     const calls: Array<[string, unknown]> = [];
     await runTowerCommand(fakeMode(calls), "ses_owner", "off");
@@ -71,10 +86,17 @@ describe("/tower command", () => {
     const calls: Array<[string, unknown]> = [];
     const text = await runTowerCommand(fakeMode(calls), "ses_owner", "status");
 
-    expect(text).toContain("Tower: off");
+    expect(text.split("\n")[0]).toBe("Tower: off | base: none | owner: none");
     expect(text).toContain("```json");
     expect(text).toContain('"currentBranch": "main"');
     expect(text).not.toContain("warning:");
+
+    const active = await runTowerCommand(
+      fakeMode(calls, { ok: true, message: "ok" }, { mode: "on", base: "main", ownerSessionID: "ses_a", ownerActive: true }),
+      "ses_a",
+      "status",
+    );
+    expect(active.split("\n")[0]).toBe("Tower: on | base: main | owner: ses_a (active)");
   });
 
   test("status shows an inbox line only when unread messages exist", async () => {
