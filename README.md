@@ -62,7 +62,7 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 }
 ```
 
-需要固定版本时写成 `"opencode-tower@0.2.0"`。一个 `plugins` 条目会同时加载 server part 和 TUI part：server part 注册 `/tower` 命令和 `Tower*` 工具；TUI part 由终端 UI 从同一个包的 `./tui` 加载。
+需要固定版本时写成 `"opencode-tower@0.3.0"`（OpenCode 对未 pin 的 npm 插件缓存不自动刷新，升级到新版建议 pin 版本或清理 `~/.cache/opencode/npm/` 下对应缓存目录后重启）。一个 `plugins` 条目会同时加载 server part 和 TUI part：server part 注册 `/tower` 命令和 `Tower*` 工具；TUI part 由终端 UI 从同一个包的 `./tui` 加载。
 
 把配置放在**全局** `opencode.json(c)`，或者把项目级配置提交到仓库：worker 在 worktree 中是独立 location，只在主 checkout 的项目配置里声明插件，worker 可能看不到 `Tower*` 工具。桌面端只会加载 server part；`/tower` 命令和工具可用，但不会显示下面的终端 TUI 面板。
 
@@ -223,16 +223,17 @@ bun test
 bun run test:tui-smoke
 bun run test:ticket-graph-smoke
 bun run test:mock-e2e            # 零模型额度：本地 mock 模型 + 隔离真 opencode serve E2E
+# bun run test:model-smoke       # 真模型最小 smoke（消耗模型额度，发布闸门用，默认需 DEEPSEEK_API_KEY）
 ```
 
-当前单测/集成测试是 **426 pass / 0 fail / 28 files / 2574 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复和 ticket-graph E2E 脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-12-21 在 0.2.0 发布前重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
+当前单测/集成测试是 **426 pass / 0 fail / 28 files / 2574 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；`test:mock-e2e` 用本地 OpenAI 兼容假模型接真实隔离 `opencode serve`，零模型额度覆盖跨 location、`TowerSpawn model`/`TowerSpawnFrontier`、server kill/restart 恢复、`TowerMerge dryRun` 与 merge/teardown。模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复、ticket-graph E2E 和最小真模型 smoke（`test:model-smoke`）脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-12-21 在 0.2.0 发布前重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
 
 ## 发布（维护者）
 
 发布由 GitHub Release 触发 `.github/workflows/publish.yml`：
 
 1. 更新 `package.json` 的 `version`，提交并推送 `main`。
-2. 创建并推送 tag：`git tag v0.2.0 && git push origin v0.2.0`。
+2. 创建并推送 tag：`git tag -a v0.3.0 -m "v0.3.0" && git push origin v0.3.0`。
 3. 在 GitHub 用该 tag 创建并发布 Release。
 4. Actions 会安装依赖、跑 `typecheck` / `bun test` / `test:tui-smoke` / `test:ticket-graph-smoke`、校验 tag 与 `package.json` 版本一致（手动 `workflow_dispatch` 只允许从 `main` 发布），然后执行 `npm publish --provenance`。
 

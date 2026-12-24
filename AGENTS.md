@@ -49,6 +49,7 @@ bun test test/mission.test.ts      # 或 bun test -t "<用例名>"
 bun run test:tui-smoke && bun run test:ticket-graph-smoke
 bun run test:local-load            # 需先起隔离 profile 的 opencode serve
 bun run test:mock-e2e              # 零模型额度：本地 mock 模型 + 隔离真 server E2E（自启停）
+bun run test:model-smoke           # 真模型最小 smoke（默认 deepseek/deepseek-v4-flash，预算封顶失败一次即停）
 bun run test:ticket-graph-e2e      # 模型驱动 E2E，需隔离 server 与可用模型额度
 ```
 
@@ -59,7 +60,7 @@ bun run test:ticket-graph-e2e      # 模型驱动 E2E，需隔离 server 与可�
 
 - **机械门禁**：`bun run typecheck` 与 `bun test` 全绿（新增行为/校验先写失败测试）；改 TUI/frontier 时两个 smoke 全绿。改了契约、reason 或配置同步 `README.md`、`CHANGELOG.md`、`GLOSSARY.md` 与本文 / `docs/protocol-invariants.md`。
 - **真实端到端与跨 location**：临时 git 仓库跑 `/tower on` → 2–4 个并行 mission → review → merge（断言 base 历史、mission 状态、无残留 worktree）；主 checkout 与 worktree 两插件实例共享 `.tower`、worker 跨 location 调 `TowerComplete`、server 重启后恢复/判死符合预期；门禁反例（未 review 拒 merge、out-of-scope、stale-base、base-dirty 碰撞）、`state.json` 丢失/损坏恢复、脏 worktree teardown 保留与 `force` 限制、Windows 空格/反斜杠/CRLF 路径矩阵一并覆盖（细节见 `docs/protocol-invariants.md`）。
-- **模型额度闸门**：`scripts/e2e/` 真模型 E2E 需隔离 profile 与模型额度，跑前先说明成本并确认模型可用（此前发生过月度额度耗尽）；未跑须在 PR 与最终汇报中如实标注，不得写成已完成。
+- **模型额度闸门**：`scripts/e2e/` 真模型 E2E（含 `test:model-smoke`）需隔离 profile 与模型额度，跑前先说明成本并确认模型可用（此前发生过月度额度耗尽）；`test:model-smoke` 预算/硬超时封顶且失败一次即停不重试；未跑或未过须在 PR 与最终汇报中如实标注。
 
 ## 6. 行为边界
 
