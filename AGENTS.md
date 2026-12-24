@@ -6,7 +6,7 @@
 
 - **是什么**：把 Kimi Code Tower 模式独立移植成 OpenCode V2 插件（TypeScript ESM，`package.json` exports 直接发布 `src/index.ts` 与 `src/tui.tsx`）。main session 作主控，worker 在独立 git worktree + branch 执行，独立 review 后由 Tower 门禁合并回本地 base。
 - **已实现**：build / 只读 survey / artifact 三类 mission，review 绑定 tip 与 clean-rebase waiver，reconcile 自动唤醒与退避、死亡诊断、`spawnBase` WIP 快照、精简 inbox / 结构化 findings、可选 ticket-graph / WorkItem 导入与本地关票、只读 TUI 面板。
-- **环境与事实源**：Windows + bash；`@opencode/plugin` 基线 `^2.6.6`（lockfile 实装 2.6.6，compat issue #11 提示最新 2.6.7），本机 `opencode` CLI 为 2.6.7，`TESTED_OPENCODE_VERSION` 当前 `2.6.3`（仅按 `2.6.x` minor 区间告警）。Kimi 行为只读参考 `E:\code\kimi-code\packages\agent-core-v2\src\features\tower\`；改代码前先读 `GLOSSARY.md` 与 `docs/protocol-invariants.md`。
+- **环境与事实源**：Windows + bash；`@opencode/plugin` 基线 `^2.6.7`（lockfile 实装 2.6.7），`TESTED_OPENCODE_VERSION` 当前 `2.6.7`（仅按 `2.6.x` minor 区间告警）。Kimi 行为只读参考 `E:\code\kimi-code\packages\agent-core-v2\src\features\tower\`；改代码前先读 `GLOSSARY.md` 与 `docs/protocol-invariants.md`。
 
 ## 2. 硬规则（踩过的坑，改前必读）
 

@@ -38,7 +38,7 @@ async function repository(): Promise<string> {
   return dir;
 }
 
-async function load(options: Record<string, unknown> = {}, version = "2.6.3") {
+async function load(options: Record<string, unknown> = {}, version = "2.6.7") {
   const dir = await repository();
   const tools = new Map<string, { execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }> }>();
   const commands = new Map<string, { execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void> }>();
@@ -416,7 +416,7 @@ test("server plugin warns on untested OpenCode version and surfaces it in /tower
             line.startsWith("[tower]") &&
             line.includes("2.7.0") &&
             line.includes("2.6.x") &&
-            line.includes("2.6.3"),
+            line.includes("2.6.7"),
         ),
       ).toBe(true);
 
@@ -442,7 +442,7 @@ test("server plugin does not warn on the tested OpenCode version", async () => {
   };
   console.log = () => undefined;
   try {
-    const loaded = await load({}, "2.6.3");
+    const loaded = await load({}, "2.6.7");
     try {
       expect(warns.filter((line) => line.startsWith("[tower]"))).toEqual([]);
     } finally {

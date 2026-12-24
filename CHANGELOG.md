@@ -10,6 +10,11 @@
 - `TowerSpawn` 在生成 `spawnBase` 快照前拦截敏感/大文件：命中 `.env` / `.env.*`（`.env.example` 除外）、`.pem`/`.key`/`.p12`/`.pfx`、`id_rsa`/`id_dsa`/`id_ecdsa`/`id_ed25519` 或单文件超过 10 MiB（`MAX_SNAPSHOT_FILE_BYTES`）时拒绝 spawn 并返回 `base-snapshot-sensitive`，不静默漏掉文件也不写入快照历史；需先 commit/stash 或把未跟踪文件加入 `.gitignore`。新增可选 `GitPort.snapshotUnsafePaths`（未实现的 stub 跳过该检查）。
 - `/tower on <base>` 等价于 `/tower <base>`（`/tower` 仍是唯一开启入口且只能由用户开启）；`/tower status` 与 `TowerStatus` 工具输出首行改为 `Tower: <mode> | base: <base> | owner: <owner>`（`<owner>` 统一为 session ID 或 `none`）。
 
+### Changed
+
+- `@opencode/plugin`（`^2.6.7`）与 `@opencode/theme`（`2.6.7`）基线升级到 2.6.7，`TESTED_OPENCODE_VERSION` 升至 `2.6.7`（仍在 `2.6.x` 区间内）。
+- 每日 compat 巡检策略：纯 patch 落后只升级跑测试、不开票不评论；跨 minor/major 落后、版本查询失败或测试失败才开/更新对应 issue；无需告警时自动关闭已恢复的 `[compat] OpenCode dependency baseline is outdated` issue。
+
 ### Fixed
 
 - 快照前检查与快照执行共用同一份 dirty 列表并做纵深校验：`snapshotBaseWip` 内部对即将暂存的 `dirty.paths` 再跑 `findSnapshotUnsafePaths`，命中抛 `BaseSnapshotSensitiveError`（`spawnMission` 捕获后同样映射为 `base-snapshot-sensitive`），消除预检与 `git add` 之间二次枚举 dirty 列表的 TOCTOU 缝隙。
