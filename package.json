@@ -30,7 +30,7 @@
     "NOTICE"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && node scripts/check-agents.mjs",
     "test": "bun test",
     "test:local-load": "node scripts/local-load.mjs",
     "test:tui-smoke": "bun scripts/tui-smoke.mjs",

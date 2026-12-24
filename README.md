@@ -226,7 +226,7 @@ bun run test:mock-e2e            # 零模型额度：本地 mock 模型 + 隔离
 # bun run test:model-smoke       # 真模型最小 smoke（消耗模型额度，发布闸门用，默认需 DEEPSEEK_API_KEY）
 ```
 
-当前单测/集成测试是 **426 pass / 0 fail / 28 files / 2574 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；`test:mock-e2e` 用本地 OpenAI 兼容假模型接真实隔离 `opencode serve`，零模型额度覆盖跨 location、`TowerSpawn model`/`TowerSpawnFrontier`、server kill/restart 恢复、`TowerMerge dryRun` 与 merge/teardown。模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复、ticket-graph E2E 和最小真模型 smoke（`test:model-smoke`）脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-12-21 在 0.2.0 发布前重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
+`bun run typecheck` 会同时运行 `scripts/check-agents.mjs` 检查 `AGENTS.md` 行数、字节预算与易变计数。当前单测/集成测试是 **429 pass / 0 fail / 29 files / 2582 expect() calls**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；`test:mock-e2e` 用本地 OpenAI 兼容假模型接真实隔离 `opencode serve`，零模型额度覆盖跨 location、`TowerSpawn model`/`TowerSpawnFrontier`、server kill/restart 恢复、`TowerMerge dryRun` 与 merge/teardown。模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复、ticket-graph E2E 和最小真模型 smoke（`test:model-smoke`）脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-12-21 在 0.2.0 发布前重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
 
 ## 发布（维护者）
 
