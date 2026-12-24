@@ -33,18 +33,18 @@
 | 路径 | 内容 / 用途 |
 | --- | --- |
 | `src/index.ts`、`src/tools.ts`、`src/roles.ts` | 插件入口（15 个 `Tower*` 工具、`/tower` 命令、hook）、schema/owner 校验、角色白名单 |
-| `src/mission.ts`、`src/store.ts` | 状态机与门禁（约 3.4k 行）；`.tower/comms` 锁、原子写、事务与损坏恢复 |
+| `src/mission.ts`、`src/store.ts` | 状态机与门禁；`.tower/comms` 锁、原子写、事务与损坏恢复 |
 | `src/git.ts`、`src/lease.ts`、`src/guards.ts` | Git 端口与 `spawnBase` 快照；git 写租约；shell merge/reset/clean 拦截 |
 | `src/mode.ts`、`src/command.ts`、`src/tui.tsx` | `/tower` 模式与命令解析（状态首行摘要）；只读 TUI 面板/footer/快捷键 |
 | `src/graph.ts`、`src/work-item.ts`、`src/importer.ts`、`src/closeout.ts`、`src/ticket-close.ts` | 可选 ticket-graph、frontier/wave、WorkItem 导入与本地关票/收尾 |
-| `test/`、`docs/`、`.scratch/tower-ticket-graph/` | 测试（426 个 / 28 文件）；文档（含 `docs/protocol-invariants.md`）；冻结测试夹具（**测试直读，勿改勿删**） |
+| `test/`、`docs/`、`.scratch/tower-ticket-graph/` | 测试套件；文档（含 `docs/protocol-invariants.md`）；冻结测试夹具（**测试直读，勿改勿删**） |
 
 ## 4. 常用命令
 
 ```bash
 bun install
 bun run typecheck                  # tsc --noEmit
-bun test                           # 426 pass / 28 files，约 90–120s
+bun test                           # 运行全量测试
 bun test test/mission.test.ts      # 或 bun test -t "<用例名>"
 bun run test:tui-smoke && bun run test:ticket-graph-smoke
 bun run test:local-load            # 需先起隔离 profile 的 opencode serve
