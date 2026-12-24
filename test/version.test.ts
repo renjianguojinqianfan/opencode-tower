@@ -3,7 +3,7 @@ import { opencodeVersionWarning, TESTED_OPENCODE_VERSION } from "../src/version"
 
 describe("OpenCode version guard", () => {
   test("accepts the tested 2.6.x range", () => {
-    expect(opencodeVersionWarning("2.6.3")).toBeNull();
+    expect(opencodeVersionWarning("2.6.7")).toBeNull();
     expect(opencodeVersionWarning("2.6.0")).toBeNull();
     expect(opencodeVersionWarning("v2.6.9")).toBeNull();
     expect(opencodeVersionWarning("  v2.6 ")).toBeNull();

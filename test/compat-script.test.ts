@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 const compat = (await import(new URL("../scripts/check-compat-latest.mjs", import.meta.url).href)) as {
   parseSemver: (version: string) => { major: number; minor: number; patch: number } | null;
   isOutdated: (baseline: string, latest: string) => boolean;
+  classifyVersionGap: (baseline: string, latest: string) => "none" | "patch" | "cross-minor";
 };
 
 describe("compat latest script", () => {
@@ -22,5 +23,14 @@ describe("compat latest script", () => {
     expect(compat.isOutdated("2.6.9", "2.6.10")).toBe(true);
     expect(compat.isOutdated("2.6.3", "2.10.0")).toBe(true);
     expect(compat.isOutdated("2.6.3", "3.0.0")).toBe(true);
+  });
+
+  test("classifyVersionGap separates patch lag from cross-minor/major lag", () => {
+    expect(compat.classifyVersionGap("2.6.7", "2.6.7")).toBe("none");
+    expect(compat.classifyVersionGap("^2.6.7", "2.6.7")).toBe("none");
+    expect(compat.classifyVersionGap("2.6.7", "2.6.8")).toBe("patch");
+    expect(compat.classifyVersionGap("2.6.7", "2.7.0")).toBe("cross-minor");
+    expect(compat.classifyVersionGap("2.6.7", "3.0.0")).toBe("cross-minor");
+    expect(compat.classifyVersionGap("2.6.7", "2.6.6")).toBe("none");
   });
 });

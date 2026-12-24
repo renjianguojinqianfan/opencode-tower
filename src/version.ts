@@ -1,4 +1,4 @@
-export const TESTED_OPENCODE_VERSION = "2.6.3";
+export const TESTED_OPENCODE_VERSION = "2.6.7";
 export const TESTED_OPENCODE_MINOR = "2.6";
 
 const VERSION_PATTERN = /^v?(\d+)\.(\d+)(?:\.(\d+))?$/i;

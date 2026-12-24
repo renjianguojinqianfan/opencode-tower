@@ -4,7 +4,7 @@
 
 ## 1. 宿主 API 与工具隔离
 
-- 只依赖公开插件 API；OpenCode 事实源为官方插件文档与 `@opencode/plugin` 类型（`package.json` `^2.6.6`，当前 lockfile 实装 2.6.6；目标宿主 OpenCode 2.6.x）。升级依赖后必须重跑 typecheck/test/smoke，不靠记忆写新 API。
+- 只依赖公开插件 API；OpenCode 事实源为官方插件文档与 `@opencode/plugin` 类型（`package.json` `^2.6.7`，当前 lockfile 实装 2.6.7；目标宿主 OpenCode 2.6.x）。升级依赖后必须重跑 typecheck/test/smoke，不靠记忆写新 API。
 - 插件工具注册表按 location 隔离：同一 location 内所有 session 可见；worktree 是独立 location、独立插件实例。每个 `Tower*` 工具必须校验 `context.sessionID`（controller 工具经 `requireTowerOwner`）。跨 location 状态只从 `.tower` 磁盘读，`.tower` 必须解析自 `ctx.location.project.canonical`（主 checkout），worktree 里没有 `.tower` 是正常的。
 - `ctx` 的 `context` hook 中 `event.tools` 在 2.4.0 实测只含内置工具、看不到插件工具，因此它**不能隐藏 `Tower*` 工具**；角色隔离靠 session 级 permission deny（`action` 用工具名、`resource: "*"`），`context` hook 只做角色提示注入和尽力而为隐藏。V2 禁 subagent 工具用 `event.tools["subagent"]`（不是 `task`）。
 - worker/reviewer 复用 `agent: "general"`（入口 `src/index.ts` 硬编码；service 有 `agent` 参数但插件 options 不暴露）。`AgentEditor` 类型上没有 `add`；仓库硬约束是不通过 `update` 改全局内置 agent 来伪造角色（ reviewer 用 session `edit` deny 且一次性）。

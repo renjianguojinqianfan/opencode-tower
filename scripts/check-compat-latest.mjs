@@ -36,6 +36,17 @@ function stripRange(range) {
   return String(range ?? "").trim().replace(/^[\^~]\s*/, "");
 }
 
+export function classifyVersionGap(baseline, latest) {
+  const base = parseSemver(stripRange(baseline));
+  const next = parseSemver(stripRange(latest));
+  if (!base || !next) {
+    throw new Error(`Cannot compare versions: baseline="${baseline}" latest="${latest}"`);
+  }
+  if (next.major !== base.major) return next.major > base.major ? "cross-minor" : "none";
+  if (next.minor !== base.minor) return next.minor > base.minor ? "cross-minor" : "none";
+  return next.patch > base.patch ? "patch" : "none";
+}
+
 async function fetchLatest(url) {
   const response = await fetch(url, {
     headers: { accept: "application/json" },
@@ -66,8 +77,10 @@ async function main() {
     fetchLatest(PACKAGES.plugin.url),
     fetchLatest(PACKAGES.theme.url),
   ]);
-  const outdated =
-    isOutdated(baselinePlugin, latestPlugin) || isOutdated(baselineTheme, latestTheme);
+  const pluginGap = classifyVersionGap(baselinePlugin, latestPlugin);
+  const themeGap = classifyVersionGap(baselineTheme, latestTheme);
+  const outdated = pluginGap !== "none" || themeGap !== "none";
+  const crossMinor = pluginGap === "cross-minor" || themeGap === "cross-minor";
 
   const lines = [
     `baseline_plugin=${baselinePluginRange}`,
@@ -75,6 +88,7 @@ async function main() {
     `latest_plugin=${latestPlugin}`,
     `latest_theme=${latestTheme}`,
     `outdated=${outdated}`,
+    `cross_minor=${crossMinor}`,
   ];
   for (const line of lines) console.log(line);
   if (process.env.GITHUB_OUTPUT) {

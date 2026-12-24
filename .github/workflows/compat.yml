@@ -52,7 +52,7 @@ jobs:
         run: bun run test:ticket-graph-smoke
 
       - name: Report compat issue
-        if: failure() || steps.versions.outputs.outdated == 'true'
+        if: failure() || steps.versions.outputs.cross_minor == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -78,7 +78,7 @@ jobs:
             SUMMARY="The workflow failed on the current baseline; the latest packages were not installed or were not tested."
           else
             TITLE="[compat] OpenCode dependency baseline is outdated"
-            SUMMARY="A newer @opencode/plugin or @opencode/theme version is available than the declared baseline."
+            SUMMARY="A newer minor/major @opencode/plugin or @opencode/theme version is available than the declared baseline."
           fi
 
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
@@ -106,7 +106,22 @@ jobs:
             | node -e 'const fs=require("fs");const title=process.argv[1];const list=JSON.parse(fs.readFileSync(0,"utf8"));const hit=list.find((issue)=>issue.title===title);if(hit)console.log(hit.number);' "$TITLE")
 
           if [ -n "$EXISTING" ]; then
-            gh issue comment "$EXISTING" --body "$BODY"
+            gh issue edit "$EXISTING" --body "$BODY"
           else
             gh issue create --title "$TITLE" --label compat --body "$BODY"
+          fi
+
+      - name: Close outdated baseline issue when resolved
+        if: success() && steps.versions.outputs.cross_minor != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          STALE=$(gh issue list --label compat --state open --limit 100 --json number,title \
+            | node -e 'const fs=require("fs");const title="[compat] OpenCode dependency baseline is outdated";const list=JSON.parse(fs.readFileSync(0,"utf8"));const hit=list.find((issue)=>issue.title===title);if(hit)console.log(hit.number);')
+
+          if [ -n "$STALE" ]; then
+            gh issue close "$STALE" --comment "Declared baseline no longer lags behind on minor/major and checks pass; closing automatically."
           fi
