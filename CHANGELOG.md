@@ -12,7 +12,7 @@
 - `TowerSpawn` 新增可选 `model: { providerID, id, variant? }`：单次指定新建 worker session 模型并持久化到 `mission.model` 供后续 spawn 复用；形状非法返回 `invalid-input`（不建快照/worktree/session），工具层 `ctx.model.list()` 预检明确不存在/停用/variant 缺失返回 `model-unavailable`（查询 RPC 异常打 `[tower]` warning 后 fail-open 放行）。`mission.model` 落盘经 `normalizeSessionModel` 兜底脏数据，无清除 API。
 - `TowerSpawn` 在生成 `spawnBase` 快照前拦截敏感/大文件：当前存在的 `.env` / `.env.*`（`.env.example` 除外）、`.pem`/`.key`/`.p12`/`.pfx`、`id_rsa`/`id_dsa`/`id_ecdsa`/`id_ed25519` 或单文件超过 10 MiB（`MAX_SNAPSHOT_FILE_BYTES`，用 `lstat` 判断，不误拦 symlink 与大目标）时拒绝 spawn 并返回 `base-snapshot-sensitive`。预检与 `snapshotBaseWip` 内部共用同一份 dirty 列表并对暂存路径做纵深复核（`BaseSnapshotSensitiveError` 同样映射为 `base-snapshot-sensitive`），消除二次枚举的 TOCTOU 缝隙；已删除（磁盘不存在）的敏感命名文件不误拦。新增可选 `GitPort.snapshotUnsafePaths`（未实现的 stub 跳过预检）。
 - `/tower on <base>` 等价于 `/tower <base>`（`/tower` 仍是唯一开启入口且只能由用户开启）；`/tower status` 与 `TowerStatus` 工具输出首行统一为 `Tower: <mode> | base: <base> | owner: <owner>`（`<owner>` 统一为 session ID 或 `none`，不带 active/idle 后缀）。
-- 验证脚本：新增零模型额度的 `bun run test:mock-e2e`（本地 OpenAI 兼容 mock + 隔离真 `opencode serve`，覆盖跨 location、server kill/restart 恢复、frontier/单次 model/dryRun/`model-unavailable`/merge/teardown），以及最小真模型 smoke `bun run test:model-smoke`（默认 `opencode-go/deepseek-v4.1-flash`，预算与硬超时封顶、失败一次即停不重试，不进入 CI 矩阵）。
+- 验证脚本：新增零模型额度的 `bun run test:mock-e2e`（本地 OpenAI 兼容 mock + 隔离真 `opencode serve`，覆盖跨 location、server kill/restart 恢复、frontier/单次 model/dryRun/`model-unavailable`/merge/teardown），以及最小真模型 smoke `bun run test:model-smoke`（默认 `deepseek/deepseek-v4-flash`（DeepSeek 官方 API，`DEEPSEEK_API_KEY`），预算（默认约 2 元）与硬超时封顶、失败一次即停不重试，不进入 CI 矩阵）。
 
 ### Changed
 

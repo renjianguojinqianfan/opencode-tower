@@ -49,7 +49,7 @@ bun test test/mission.test.ts      # 或 bun test -t "<用例名>"
 bun run test:tui-smoke && bun run test:ticket-graph-smoke
 bun run test:local-load            # 需先起隔离 profile 的 opencode serve
 bun run test:mock-e2e              # 零模型额度：本地 mock 模型 + 隔离真 server E2E（自启停）
-bun run test:model-smoke           # 真模型最小 smoke（默认 deepseek-v4.1-flash，预算封顶失败一次即停）
+bun run test:model-smoke           # 真模型最小 smoke（默认 deepseek/deepseek-v4-flash，预算封顶失败一次即停）
 bun run test:ticket-graph-e2e      # 模型驱动 E2E，需隔离 server 与可用模型额度
 ```
 

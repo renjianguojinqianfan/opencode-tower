@@ -125,10 +125,10 @@ bun run test:mock-e2e
 `model-smoke.mjs` 消耗**真实模型额度**，仅用于发布前闸门，**不进 CI**、失败**一次即停不重试**：
 
 ```bash
-OPENCODE_API_KEY=... bun run test:model-smoke
+DEEPSEEK_API_KEY=... bun run test:model-smoke
 # 可选覆盖：
-# TOWER_MODEL=opencode-go/deepseek-v4.1-flash   （默认模型）
-# TOWER_SMOKE_BUDGET_USD=0.3                    （累计 session cost 上限 USD，超出立即中止）
+# TOWER_MODEL=deepseek/deepseek-v4-flash        （默认模型，DeepSeek 官方 API）
+# TOWER_SMOKE_BUDGET_USD=0.28                   （累计 session cost 上限 USD，默认约 2 元，超出立即中止）
 # TOWER_SMOKE_TIMEOUT_MS=360000                 （worker 完成硬超时，默认 6 分钟）
 ```
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Minimal real-model smoke for release gates (costs real model quota).
 // Starts an isolated `opencode serve` with its own temp profile/database and a real
-// provider API key from OPENCODE_API_KEY, runs ONE small build mission in normal mode
+// provider API key from DEEPSEEK_API_KEY (or OPENCODE_API_KEY for other providers), runs ONE small build mission in normal mode
 // spawned with explicit TowerSpawn `model`, lets the worker act on Tower's own brief
 // (no scripted lines), and verifies completion + persisted mission.model + TowerMerge
 // dryRun structure. Fails once (no retries) on quota/model/timeout/budget errors.
@@ -19,17 +19,18 @@ const exec = promisify(execFile);
 const projectRoot = resolve(
   process.env.TOWER_PROJECT ?? fileURLToPath(new URL("../..", import.meta.url)),
 );
-const modelRef = process.env.TOWER_MODEL ?? "opencode-go/deepseek-v4.1-flash";
+const modelRef = process.env.TOWER_MODEL ?? "deepseek/deepseek-v4-flash";
 const slashIndex = modelRef.indexOf("/");
 if (slashIndex <= 0 || slashIndex === modelRef.length - 1) {
   throw new Error(`TOWER_MODEL must look like provider/id, got: ${modelRef}`);
 }
 const providerID = modelRef.slice(0, slashIndex);
 const modelID = modelRef.slice(slashIndex + 1);
-const budgetUSD = Number(process.env.TOWER_SMOKE_BUDGET_USD ?? 0.3);
+const apiKeyEnvName = providerID === "deepseek" ? "DEEPSEEK_API_KEY" : "OPENCODE_API_KEY";
+const budgetUSD = Number(process.env.TOWER_SMOKE_BUDGET_USD ?? 0.28);
 const workerTimeoutMs = Number(process.env.TOWER_SMOKE_TIMEOUT_MS ?? 360_000);
 const evidenceDir = process.env.TOWER_SMOKE_EVIDENCE_DIR ?? join(projectRoot, ".spike", "model-smoke");
-const apiKey = process.env.OPENCODE_API_KEY;
+const apiKey = process.env[apiKeyEnvName];
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const evidence = {
@@ -213,7 +214,7 @@ async function promptAndWaitIdle(sessionID, text, timeoutMs) {
 }
 
 async function main() {
-  assert(apiKey, "OPENCODE_API_KEY is required for the real-model smoke");
+  assert(apiKey, `${apiKeyEnvName} is required for the real-model smoke`);
   assert(Number.isFinite(budgetUSD) && budgetUSD > 0, "TOWER_SMOKE_BUDGET_USD must be positive");
 
   root = await mkdtemp(join(tmpdir(), "tower model smoke "));
@@ -244,11 +245,12 @@ async function main() {
     providers: {
       [providerID]: {
         name: providerID,
-        env: ["OPENCODE_API_KEY"],
+        env: [apiKeyEnvName],
         models: {
           [modelID]: {
             name: modelID,
-            limit: { context: 1_000_000, output: 384_000 },
+            limit: { context: 128_000, output: 8_192 },
+            cost: { input: 0.15, output: 0.6, cache: { read: 0.003, write: 0.15 } },
             capabilities: { tools: true, input: ["text"], output: ["text"], temperature: true },
           },
         },
