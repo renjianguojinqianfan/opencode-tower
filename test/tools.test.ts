@@ -250,6 +250,157 @@ describe("Tower tool schemas", () => {
     });
   });
 
+  test("TowerSpawn model validates shape and model catalog before calling mission.spawn", async () => {
+    const tower = await store();
+    await tower.updateState((state) => {
+      state.mode = "on";
+      state.ownerSessionID = "ses_a";
+    });
+    const tools = new Map<
+      string,
+      {
+        input: Record<string, unknown>;
+        execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }>;
+      }
+    >();
+    const calls: Array<{ name: string; input: unknown }> = [];
+    let listCalls = 0;
+    let listError = false;
+    const catalog = [
+      {
+        providerID: "prov",
+        id: "cat-id",
+        modelID: "wire-id",
+        enabled: true,
+        variants: [{ id: "high" }],
+      },
+      {
+        providerID: "prov",
+        id: "disabled-m",
+        modelID: "disabled-wire",
+        enabled: false,
+        variants: [],
+      },
+    ];
+    await registerTowerTools(
+      {
+        session: { get: async () => ({ model: { providerID: "owner-p", id: "owner-m" } }) },
+        model: {
+          list: async () => {
+            listCalls += 1;
+            if (listError) throw new Error("RPC unavailable");
+            return { data: catalog };
+          },
+        },
+        tool: {
+          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
+            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+        },
+      } as never,
+      {
+        mission: {
+          spawn: async (input: unknown) => {
+            calls.push({ name: "spawn", input });
+            return { ok: true, message: "spawned" };
+          },
+        } as never,
+        store: tower,
+      },
+    );
+
+    const spawnTool = tools.get("TowerSpawn")!;
+    const modelSchema = (spawnTool.input.properties as Record<string, Record<string, unknown>>).model!;
+    expect(modelSchema).toMatchObject({
+      type: "object",
+      required: ["providerID", "id"],
+      additionalProperties: false,
+    });
+    expect(tools.get("TowerSpawnFrontier")!.input).toEqual({
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    });
+
+    await spawnTool.execute(
+      { missionID: "m1", model: { providerID: " prov ", id: " cat-id ", variant: " high " } },
+      { sessionID: "ses_a" },
+    );
+    expect(calls[0]).toEqual({
+      name: "spawn",
+      input: {
+        missionID: "m1",
+        model: { providerID: "owner-p", id: "owner-m" },
+        overrideModel: { providerID: "prov", id: "cat-id", variant: "high" },
+      },
+    });
+    expect(listCalls).toBe(1);
+
+    await spawnTool.execute(
+      { missionID: "m2", model: { providerID: "prov", id: "wire-id" } },
+      { sessionID: "ses_a" },
+    );
+    expect(calls[1]?.input).toMatchObject({ overrideModel: { providerID: "prov", id: "wire-id" } });
+
+    for (const model of [
+      { providerID: "prov", id: "missing-model" },
+      { providerID: "prov", id: "disabled-m" },
+      { providerID: "other-p", id: "cat-id" },
+      { providerID: "prov", id: "cat-id", variant: "nonexistent" },
+    ]) {
+      const countBefore = calls.length;
+      await expect(spawnTool.execute({ missionID: "m3", model }, { sessionID: "ses_a" })).rejects.toThrow(
+        "Tower refused (model-unavailable)",
+      );
+      expect(calls).toHaveLength(countBefore);
+    }
+
+    for (const model of [
+      { providerID: " ", id: "cat-id" },
+      { providerID: "prov", id: "cat-id", variant: 5 },
+    ]) {
+      const listsBefore = listCalls;
+      await expect(spawnTool.execute({ missionID: "m4", model }, { sessionID: "ses_a" })).rejects.toThrow(
+        "Tower refused (invalid-input)",
+      );
+      expect(listCalls).toBe(listsBefore);
+    }
+
+    listError = true;
+    const warnSpy = { calls: 0 };
+    const originalWarn = console.warn;
+    console.warn = () => {
+      warnSpy.calls += 1;
+    };
+    try {
+      await spawnTool.execute(
+        { missionID: "m5", model: { providerID: "unknown", id: "anything" } },
+        { sessionID: "ses_a" },
+      );
+    } finally {
+      console.warn = originalWarn;
+    }
+    expect(warnSpy.calls).toBe(1);
+    expect(calls.at(-1)?.input).toMatchObject({
+      missionID: "m5",
+      overrideModel: { providerID: "unknown", id: "anything" },
+    });
+
+    const listCallsBeforeNonOwner = listCalls;
+    await expect(
+      spawnTool.execute(
+        { missionID: "m6", model: { providerID: "prov", id: "cat-id" } },
+        { sessionID: "ses_intruder" },
+      ),
+    ).rejects.toThrow("not-owner");
+    expect(listCalls).toBe(listCallsBeforeNonOwner);
+
+    await spawnTool.execute({ missionID: "m7" }, { sessionID: "ses_a" });
+    expect(calls.at(-1)?.input).toEqual({
+      missionID: "m7",
+      model: { providerID: "owner-p", id: "owner-m" },
+    });
+  });
+
   test("artifact schemas accept kind, keyArtifacts, and TowerMission accept fields", async () => {
     const tower = await store();
     const tools = new Map<string, { input: Record<string, unknown>; execute: (input: unknown, context: { sessionID: string }) => Promise<unknown> }>();

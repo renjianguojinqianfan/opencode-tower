@@ -15,6 +15,7 @@ import { isSessionRunning } from "./liveness";
 import {
   createMissionService,
   finalAcceptance,
+  normalizeSessionModel,
   finalReviewerBrief,
   needsWorkerConflictResolution,
   reviewerBrief,
@@ -34,29 +35,14 @@ import { opencodeVersionWarning } from "./version";
 
 export function parseSessionModelOption(name: string, value: unknown): SessionModel | undefined {
   if (value === undefined) return undefined;
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    console.warn(`[tower] Ignoring invalid ${name} option: expected an object with non-empty providerID and id.`);
-    return undefined;
-  }
-  const record = value as Record<string, unknown>;
-  if (
-    typeof record.providerID !== "string" ||
-    record.providerID.trim() === "" ||
-    typeof record.id !== "string" ||
-    record.id.trim() === "" ||
-    (record.variant !== undefined && typeof record.variant !== "string")
-  ) {
+  const model = normalizeSessionModel(value);
+  if (!model) {
     console.warn(
-      `[tower] Ignoring invalid ${name} option: providerID and id must be non-empty strings and variant must be a string when present.`,
+      `[tower] Ignoring invalid ${name} option: expected an object with non-empty string providerID and id and optional string variant.`,
     );
     return undefined;
   }
-  const providerID = record.providerID.trim();
-  const id = record.id.trim();
-  const trimmedVariant = record.variant !== undefined ? record.variant.trim() : "";
-  return trimmedVariant !== ""
-    ? { providerID, id, variant: trimmedVariant }
-    : { providerID, id };
+  return model;
 }
 
 export function isCanonicalLocation(directory: string, canonical: string): boolean {

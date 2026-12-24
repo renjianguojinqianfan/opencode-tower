@@ -253,6 +253,29 @@ describe("ticket graph merge auto-advance", () => {
     expect(sessions.created).toHaveLength(sessionsBefore);
   });
 
+  test("ticketGraph false advance computes newlyReady and notifies without auto-spawning even when autoSpawn true", async () => {
+    const { service, git, sessions, notifications } = await harness(true, false);
+    const planned = await service.plan({
+      missions: [
+        { id: "alpha", title: "Alpha", scope: ["src/alpha.ts"] },
+        { id: "beta", title: "Beta", deps: ["alpha"], scope: ["src/beta.ts"] },
+      ],
+    });
+    if (!planned.ok) throw new Error(planned.message);
+    await completeAndReview(service, git, "alpha");
+
+    const merged = await service.merge({ missionID: "alpha" });
+
+    expect(merged.ok).toBe(true);
+    if (!merged.ok || !merged.data || !("newlyReady" in merged.data)) return;
+    expect(merged.data.newlyReady).toEqual([{ id: "beta", title: "Beta", wave: 2 }]);
+    expect(merged.data.spawned).toEqual([]);
+    expect(sessions.created.some((entry) => entry.title.startsWith("Tower beta"))).toBe(false);
+    expect(
+      notifications.some((text) => text.includes("beta") && text.includes("ticket-graph") && text.includes("autoSpawn")),
+    ).toBe(true);
+  });
+
   test("a failed merge gate never advances or spawns", async () => {
     const { service, git, sessions, notifications } = await harness(true);
     await plan(service);
@@ -310,7 +333,7 @@ describe("ticket graph merge auto-advance", () => {
     expect(worktree.created).toHaveLength(worktreesBefore);
   });
 
-  test("default build mode keeps merge behavior without graph auto-advance", async () => {
+  test("default build mode reports newlyReady on merge but never auto-spawns", async () => {
     const { service, git, sessions, notifications } = await harness(true, false);
     const planned = await service.plan({
       missions: [
@@ -325,8 +348,9 @@ describe("ticket graph merge auto-advance", () => {
 
     expect(merged.ok).toBe(true);
     if (!merged.ok || !merged.data || !("newlyReady" in merged.data)) return;
-    expect(merged.data.newlyReady).toEqual([]);
+    expect(merged.data.newlyReady.map((entry) => entry.id)).toEqual(["beta"]);
+    expect(merged.data.spawned).toEqual([]);
     expect(sessions.created.filter((entry) => entry.title.startsWith("Tower beta"))).toHaveLength(0);
-    expect(notifications.some((text) => text.includes("frontier"))).toBe(false);
+    expect(notifications.some((text) => text.includes("frontier") && text.includes("ticket-graph"))).toBe(true);
   });
 });

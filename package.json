@@ -35,7 +35,8 @@
     "test:local-load": "node scripts/local-load.mjs",
     "test:tui-smoke": "bun scripts/tui-smoke.mjs",
     "test:ticket-graph-smoke": "bun --conditions=browser scripts/ticket-graph-tui-smoke.mjs",
-    "test:ticket-graph-e2e": "node scripts/e2e/ticket-graph.mjs"
+    "test:ticket-graph-e2e": "node scripts/e2e/ticket-graph.mjs",
+    "test:mock-e2e": "node scripts/e2e/mock-model-e2e.mjs"
   },
   "dependencies": {
     "@opencode/plugin": "^2.6.7",

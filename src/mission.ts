@@ -81,6 +81,7 @@ export interface Mission extends MissionFile {
   completionTip: string | null;
   completionReport?: string;
   keyArtifacts?: string[];
+  model?: SessionModel;
   spawnBase?: string;
   reviewRound: number;
   createdAt: string;
@@ -143,6 +144,24 @@ export interface SessionModel {
   providerID: string;
   id: string;
   variant?: string;
+}
+
+export function normalizeSessionModel(value: unknown): SessionModel | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.providerID !== "string" ||
+    record.providerID.trim() === "" ||
+    typeof record.id !== "string" ||
+    record.id.trim() === "" ||
+    (record.variant !== undefined && typeof record.variant !== "string")
+  ) {
+    return undefined;
+  }
+  const providerID = record.providerID.trim();
+  const id = record.id.trim();
+  const variant = typeof record.variant === "string" ? record.variant.trim() : "";
+  return variant !== "" ? { providerID, id, variant } : { providerID, id };
 }
 
 export interface PermissionRule {
@@ -636,7 +655,11 @@ export interface MissionService {
     state: "idle" | "failed" | "interrupted";
     detail?: string;
   }): Promise<ServiceResult>;
-  spawn(input: { missionID: string; model?: SessionModel }): Promise<ServiceResult<{ mission: Mission; sessionID: string; worktree: string }>>;
+  spawn(input: {
+    missionID: string;
+    model?: SessionModel;
+    overrideModel?: SessionModel;
+  }): Promise<ServiceResult<{ mission: Mission; sessionID: string; worktree: string }>>;
   spawnFrontier(input: { model?: SessionModel }): Promise<ServiceResult<FrontierSpawnData>>;
   complete(input: {
     sessionID: string;
@@ -908,7 +931,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
 
   async function advanceAfterMerge(mergedID: string, model?: SessionModel): Promise<MergeAdvanceData> {
     const advance: MergeAdvanceData = { newlyReady: [], spawned: [], skipped: [] };
-    if (!ticketGraph) return advance;
+    const canAutoSpawn = ticketGraph && autoSpawn;
     const missions = (await store.listMissions()) as Mission[];
     const active = missions.filter((mission) => mission.status === "active");
     const candidates = missions
@@ -926,7 +949,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         advance.skipped.push({ missionID: mission.id, reason: "scope-busy" });
         continue;
       }
-      if (!autoSpawn) continue;
+      if (!canAutoSpawn) continue;
       if (active.length >= maxRunning) {
         advance.skipped.push({ missionID: mission.id, reason: "max-running" });
         continue;
@@ -937,9 +960,14 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     }
     if (advance.newlyReady.length > 0) {
       const ready = advance.newlyReady.map((mission) => `${mission.id} (${mission.title}, wave ${mission.wave})`).join(", ");
-      const action = autoSpawn
-        ? `autoSpawn spawned=${advance.spawned.length}, skipped=${advance.skipped.length}.`
-        : "autoSpawn is off; start these missions explicitly when ready.";
+      let action: string;
+      if (canAutoSpawn) {
+        action = `autoSpawn spawned=${advance.spawned.length}, skipped=${advance.skipped.length}.`;
+      } else if (ticketGraph) {
+        action = "autoSpawn is off; start these missions explicitly when ready.";
+      } else {
+        action = "autoSpawn only applies in ticket-graph mode; start these missions explicitly when ready.";
+      }
       await notifyTower(`Merge ${mergedID} unlocked frontier: ${ready}. ${action}`).catch(() => undefined);
     }
     return advance;
@@ -978,7 +1006,15 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
   async function spawnMission(input: {
     missionID: string;
     model?: SessionModel;
+    overrideModel?: SessionModel;
   }): Promise<ServiceResult<{ mission: Mission; sessionID: string; worktree: string }>> {
+    let overrideModel: SessionModel | undefined;
+    if (input.overrideModel !== undefined) {
+      overrideModel = normalizeSessionModel(input.overrideModel);
+      if (!overrideModel) {
+        return fail("invalid-input", "overrideModel must be an object with non-empty providerID and id strings and optional string variant.");
+      }
+    }
     const state = await readState();
     if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
     const mission = await readMission(input.missionID);
@@ -1092,7 +1128,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     try {
       sessionID = await sessions.create({
         agent,
-        model: options.workerModel ?? input.model ?? options.model,
+        model: overrideModel ?? normalizeSessionModel(mission.model) ?? options.workerModel ?? input.model ?? options.model,
         directory,
         title: `Tower ${mission.id}: ${mission.title}`,
         permissions: WORKER_PERMISSIONS,
@@ -1110,6 +1146,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       status: "active",
       worktree: directory,
       owner: sessionID,
+      ...(overrideModel ? { model: overrideModel } : {}),
       ...(spawnBase ? { spawnBase } : {}),
       updatedAt: timestamp,
     };
@@ -1419,7 +1456,6 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     },
 
     async spawnFrontier(input) {
-      if (!ticketGraph) return fail("ticket-graph-off", "Enable the ticketGraph plugin option before spawning the frontier.");
       const state = await readState();
       if (!state || state.mode !== "on" || !state.base) return fail("mode-off", "Tower is off or has no base.");
       const missions = ((await store.listMissions()) as Mission[]).sort((a, b) => a.id.localeCompare(b.id));

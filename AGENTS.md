@@ -17,7 +17,7 @@
 3. **角色隔离靠 session permission deny，不靠 `context` hook 藏工具**：工具注册表按 location 隔离，且 `event.tools` 只有内置工具看不到插件工具；每个 `Tower*` 工具必须校验 `context.sessionID`，跨 location 状态只从主 checkout 的 `.tower` 磁盘读。
 4. **`.tower/comms` 是唯一协议事实源**：写入必须加锁 + 临时文件原子 rename，从 `ctx.location.project.canonical` 解析；禁止手改协议文件或绕过门禁手工 merge/rebase，否则 mission/review/tip 绑定脱节。
 5. **merge 的 base/branch 规矩**：base 须为本地 branch、主 checkout 在其上、被覆盖文件无未提交改动；内置 `ctx.worktree.create` 只建 detached HEAD（`branch` 是起始 ref，`from` 是源目录），mission branch 要自己 switch 并 refresh。merge 门禁顺序以 Kimi `protocol/missionGate.ts` 为准；`TowerMerge dryRun` 只读复用同一 `evaluateGates`（不取写租约、不 merge、不预测冲突），非 dryRun 的 `toResult` throw 契约不变。
-6. **拒绝是契约，失败恢复优先**：`stale-base`/`tip-moved`/`out-of-scope`/`base-dirty`/`deps-unmerged`/`recovery-required` 等结构化 reason 不可泛化；冲突 rebase/merge abort 后必须验证现场恢复，失败返回 `recovery-required` 且不改 mission。
+6. **拒绝是契约，失败恢复优先**：`stale-base`/`tip-moved`/`out-of-scope`/`base-dirty`/`deps-unmerged`/`recovery-required`/`model-unavailable` 等结构化 reason 不可泛化；冲突 rebase/merge abort 后必须验证现场恢复，失败返回 `recovery-required` 且不改 mission。
 7. **一个 workspace 一个 owner，只能用户开启**：`/tower`（`/tower on [base]` 或 `/tower <base>`）是唯一开启入口；owner session ID 持久化到磁盘 + 锁，跨会话接管释放 roster，agent 绝不能自行开启。
 8. **worktree worker 必须用 top-level session**：OpenCode 规定 `session.create({ parentID })` 强制 child 在 parent location（忽略 `location`），因此 worker 在 worktree 建 top-level session；插件必须在 worktree location 也可见（全局配置或提交到样例仓库），否则 worker 拿不到 `Tower*` 工具。
 9. **`session.wait` 只保证 idle 不保证成功**：判活按 `src/liveness.ts`（`busy > idle` 且 `busy >=` 本实例加载时间，查询失败默认 alive）；server 重启不会自动 resume 卡死的 worker，用 `TowerMission action:"resume"` 恢复。
@@ -37,17 +37,18 @@
 | `src/git.ts`、`src/lease.ts`、`src/guards.ts` | Git 端口与 `spawnBase` 快照；git 写租约；shell merge/reset/clean 拦截 |
 | `src/mode.ts`、`src/command.ts`、`src/tui.tsx` | `/tower` 模式与命令解析（状态首行摘要）；只读 TUI 面板/footer/快捷键 |
 | `src/graph.ts`、`src/work-item.ts`、`src/importer.ts`、`src/closeout.ts`、`src/ticket-close.ts` | 可选 ticket-graph、frontier/wave、WorkItem 导入与本地关票/收尾 |
-| `test/`、`docs/`、`.scratch/tower-ticket-graph/` | 测试（420 个 / 28 文件）；文档（含 `docs/protocol-invariants.md`）；冻结测试夹具（**测试直读，勿改勿删**） |
+| `test/`、`docs/`、`.scratch/tower-ticket-graph/` | 测试（426 个 / 28 文件）；文档（含 `docs/protocol-invariants.md`）；冻结测试夹具（**测试直读，勿改勿删**） |
 
 ## 4. 常用命令
 
 ```bash
 bun install
 bun run typecheck                  # tsc --noEmit
-bun test                           # 420 pass / 28 files，约 90–120s
+bun test                           # 426 pass / 28 files，约 90–120s
 bun test test/mission.test.ts      # 或 bun test -t "<用例名>"
 bun run test:tui-smoke && bun run test:ticket-graph-smoke
 bun run test:local-load            # 需先起隔离 profile 的 opencode serve
+bun run test:mock-e2e              # 零模型额度：本地 mock 模型 + 隔离真 server E2E（自启停）
 bun run test:ticket-graph-e2e      # 模型驱动 E2E，需隔离 server 与可用模型额度
 ```
 

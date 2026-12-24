@@ -73,7 +73,7 @@ _避免_：review gate
 _避免_：试合并、自动 merge
 
 **Deps**：
-mission 依赖，始终阻止 merge。只有打开 `spawnRequiresDeps` 时才阻止直接 spawn；ticket-graph 模式默认打开。
+mission 依赖，始终阻止 merge，也始终阻止 `TowerSpawnFrontier` 启动。只有打开 `spawnRequiresDeps`（ticket-graph 模式默认打开）时才阻止直接 spawn。
 _避免_：blockers
 
 **Blocker**：
@@ -83,6 +83,10 @@ _避免_：deps
 **Spawn**：
 创建 mission worktree/branch 及其 worker 会话。
 _避免_：launch
+
+**单次模型覆盖（overrideModel）**：
+`TowerSpawn` 单次传入的显式 `model`（`{ providerID, id, variant? }`），只作用于本次新建的 worker 会话，并在 spawn 成功后持久化为 `mission.model` 供后续 spawn 复用；不影响 `resume`、review 返工或冲突交还复用的原会话。优先级为「单次模型覆盖 > `mission.model` > `workerModel` > owner 当前模型 > 默认模型」。形状非法或目录预检明确不可用时分别以 `invalid-input` / `model-unavailable` 拒绝且不产生 spawn 资源。
+_避免_：全局切模型、provider/id 字符串简写
 
 **Spawn base（spawnBase）**：
 spawn 时主 checkout 有未提交改动（排除 `.tower` 与 gitignored 文件）而生成的 WIP snapshot commit；mission 分支以它为第一个 commit，它只是基础提交，不算 mission 自身提交，主 checkout/index/HEAD 保持不变。若 dirty 路径含敏感命名文件（`.env`/非 example `.env.*`、私钥/证书扩展名等）或超过 10 MiB 的单文件，spawn 在快照前以 `base-snapshot-sensitive` 拒绝，绝不静默漏掉文件。

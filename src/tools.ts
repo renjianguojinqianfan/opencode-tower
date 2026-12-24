@@ -1,6 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
 import type { Finding, ReviewFinding } from "./findings";
-import type { MissionService, ServiceResult, SessionModel } from "./mission";
+import { normalizeSessionModel, type MissionService, type ServiceResult, type SessionModel } from "./mission";
 import type { WorkItem } from "./work-item";
 import type { WorkItemScopeMap } from "./importer";
 import { withGitLease } from "./lease";
@@ -39,6 +39,47 @@ async function ownerModel(ctx: Context, sessionID: string): Promise<SessionModel
     id: session.model.id,
     ...(session.model.variant !== undefined ? { variant: session.model.variant } : {}),
   };
+}
+
+const SESSION_MODEL_INPUT = {
+  type: "object",
+  properties: {
+    providerID: { type: "string" },
+    id: { type: "string" },
+    variant: { type: "string" },
+  },
+  required: ["providerID", "id"],
+  additionalProperties: false,
+} as const;
+
+async function precheckSpawnModel(ctx: Context, model: SessionModel): Promise<ServiceResult> {
+  let data: Awaited<ReturnType<Context["model"]["list"]>>["data"];
+  try {
+    ({ data } = await ctx.model.list());
+  } catch (error) {
+    console.warn(
+      `[tower] Model catalog lookup failed; allowing explicit model ${model.providerID}/${model.id}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return { ok: true, message: "Model catalog lookup unavailable; proceeding." };
+  }
+  const entry = data.find(
+    (item) => item.providerID === model.providerID && (item.id === model.id || item.modelID === model.id),
+  );
+  if (!entry || entry.enabled === false) {
+    return {
+      ok: false,
+      reason: "model-unavailable",
+      message: `Model ${model.providerID}/${model.id} is not available or is disabled.`,
+    };
+  }
+  if (model.variant && !entry.variants.some((variant) => variant.id === model.variant)) {
+    return {
+      ok: false,
+      reason: "model-unavailable",
+      message: `Model ${model.providerID}/${model.id} does not have variant ${model.variant}.`,
+    };
+  }
+  return { ok: true, message: "Model is available." };
 }
 
 const MISSION_INPUT = {
@@ -179,19 +220,34 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerSpawn",
       description:
-        "Tower controller only. Create a mission branch and worktree and start a worker session in it.",
+        "Tower controller only. Create a mission branch and worktree and start a worker session in it. Optional model overrides workerModel for this new session and is saved on the mission for later spawns.",
       input: {
         type: "object",
-        properties: { missionID: { type: "string" } },
+        properties: { missionID: { type: "string" }, model: SESSION_MODEL_INPUT },
         required: ["missionID"],
         additionalProperties: false,
       },
       execute: async (input, context) => {
         await requireTowerOwner(store, context.sessionID);
+        const parsed = input as { missionID: string; model?: unknown };
+        let overrideModel: SessionModel | undefined;
+        if (parsed.model !== undefined) {
+          overrideModel = normalizeSessionModel(parsed.model);
+          if (!overrideModel) {
+            return toResult({
+              ok: false,
+              reason: "invalid-input",
+              message: "model must be an object with non-empty string providerID and id and optional string variant.",
+            });
+          }
+          const precheck = await precheckSpawnModel(ctx, overrideModel);
+          if (!precheck.ok) return toResult(precheck);
+        }
         return toResult(
           await mission.spawn({
-            ...(input as { missionID: string }),
+            missionID: parsed.missionID,
             model: await ownerModel(ctx, context.sessionID),
+            ...(overrideModel ? { overrideModel } : {}),
           }),
         );
       },
@@ -200,7 +256,7 @@ export async function registerTowerTools(
     editor.add({
       name: "TowerSpawnFrontier",
       description:
-        "Tower controller only. In ticket-graph mode, start every planned mission with satisfied deps and no active scope conflict; report ready, spawned, skipped, and blocked missions.",
+        "Tower controller only. Start every planned mission with satisfied deps and no active scope conflict in any mode; report ready, spawned, skipped, and blocked missions.",
       input: { type: "object", properties: {}, additionalProperties: false },
       execute: async (_input, context) => {
         await requireTowerOwner(store, context.sessionID);
