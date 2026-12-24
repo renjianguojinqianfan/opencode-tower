@@ -55,9 +55,14 @@ function noteCheck(name, detail) {
   console.log(`OK ${name}${detail ? ` — ${typeof detail === "string" ? detail : JSON.stringify(detail)}` : ""}`);
 }
 
+const knownPasswords = new Set();
+
 function redact(text) {
-  const password = serverLog.match(/server password[:\s]+([^\s]+)/i)?.[1];
-  return password ? String(text).split(password).join("<REDACTED>") : String(text);
+  let result = String(text).replace(/(server password[:\s]+)([^\s]+)/gi, "$1<REDACTED>");
+  for (const password of knownPasswords) {
+    if (password) result = result.split(password).join("<REDACTED>");
+  }
+  return result;
 }
 
 async function api(method, path, body, timeout = 30_000) {
@@ -362,6 +367,7 @@ async function spawnOpenCodeServer(portNumber, profile) {
     }
     const match = serverLog.match(/server password[:\s]+([^\s]+)/i);
     if (match) {
+      knownPasswords.add(match[1]);
       auth = `Basic ${Buffer.from(`opencode:${match[1]}`).toString("base64")}`;
       try {
         const health = await fetch(`${baseURL}/api/info`, {
@@ -381,7 +387,10 @@ function contextParts(message) {
 }
 
 function partText(part) {
-  const raw = part.state?.output ?? part.state?.content ?? part.output ?? part.text ?? "";
+  if (part.state?.status === "error" && part.state?.error?.message) {
+    return String(part.state.error.message);
+  }
+  const raw = part.state?.output ?? part.state?.content ?? part.state?.error?.message ?? part.output ?? part.text ?? "";
   if (typeof raw === "string") return raw;
   if (Array.isArray(raw)) return raw.map((entry) => (typeof entry === "string" ? entry : String(entry?.text ?? JSON.stringify(entry)))).join("");
   return JSON.stringify(raw);
@@ -661,8 +670,8 @@ async function main() {
   for (const missionID of ["alpha", "beta"]) {
     const mission = await readMission(repo, missionID);
     if (mission.status !== "completed") {
-      const ownerActive = await sessionActive(mission.owner).catch(() => false);
-      if (!ownerActive) {
+      const workerActive = await sessionActive(mission.owner).catch(() => false);
+      if (!workerActive) {
         await runOne(towerID, "TowerMission", { missionID, action: "resume" });
       }
     }
@@ -697,7 +706,7 @@ async function main() {
   assert(betaMerged.merged?.newlyReady?.some((entry) => entry.id === "gamma"), "advanceAfterMerge reports gamma newlyReady in normal mode");
   assert(betaMerged.merged?.spawned?.length === 0, "autoSpawn does not spawn in normal mode even when configured true");
   assert((await readMission(repo, "gamma"))?.status === "planned", "gamma stays planned without auto-spawn in normal mode");
-  noteCheck("review -> TowerMerge + advanceAfterMerge Q1=B in normal mode", {
+  noteCheck("review -> TowerMerge -> advanceAfterMerge reports newlyReady without auto-spawn in normal mode", {
     alphaMergeNewlyReady: alphaMerged.merged?.newlyReady,
     betaMergeNewlyReady: betaMerged.merged?.newlyReady,
   });
@@ -712,6 +721,13 @@ async function main() {
   }
   const statusLog = await git(repo, ["status", "--short"]);
   assert(statusLog === "", `main checkout clean after merges: ${statusLog}`);
+  const mergeCount = Number(await git(repo, ["rev-list", "--merges", "--count", "HEAD"]));
+  assert(mergeCount === 3, `expected 3 --no-ff merge commits on base main, got ${mergeCount}`);
+  const branchTips = await git(repo, ["branch", "--merged", "main"]);
+  for (const branch of ["feat/alpha-mock-feature", "feat/beta-mock-feature"]) {
+    assert(branchTips.includes(branch), `${branch} merged into main history`);
+  }
+  noteCheck("base history has 3 merge commits and merged mission branches", { mergeCount });
   const remainingWorkerWorktrees = (await Promise.all(["alpha", "beta", "gamma"].map(async (id) => (await readMission(repo, id))?.worktree))).filter(Boolean);
   for (const worktreeDir of remainingWorkerWorktrees) {
     assert(!existsSync(join(worktreeDir, ".tower", "comms")), `no separate .tower/comms inside worktree ${worktreeDir}`);
@@ -752,7 +768,7 @@ try {
   await mkdir(evidenceDir, { recursive: true }).catch(() => undefined);
   await writeFile(
     join(evidenceDir, "evidence.json"),
-    `${JSON.stringify(evidence, (key, value) => (key === "text" && typeof value === "string" ? redact(value).slice(0, 2000) : value), null, 2)}\n`,
+    redact(JSON.stringify(evidence, null, 2)) + "\n",
     "utf8",
   ).catch(() => undefined);
   console.log(`Mock E2E ${evidence.status}; evidence at ${join(evidenceDir, "evidence.json")}`);

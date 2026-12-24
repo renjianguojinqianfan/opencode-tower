@@ -161,7 +161,7 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
 
 单次 spawn 模型覆盖用 `TowerSpawn { missionID, model }`（只支持对象 `{ providerID, id, variant? }`，不支持 `"provider/id"` 字符串简写）：
 
-- 新建 worker session 的模型优先级：`本次显式 model` > `mission.model`（上次显式 model 持久化值）> `workerModel` > owner 当前模型 > 插件 `options.model`（如有）。显式传入的合法 `model` 会在 spawn 成功事务里写入 `mission.model`；未传时保留原值，不提供清除 API。脏数据 `mission.model` 会被忽略并回退到后续优先级。
+- 新建 worker session 的模型优先级：`本次显式 model` > `mission.model`（上次显式 model 持久化值）> `workerModel` > owner 当前模型 > service 层内部 `options.model` 兜底（插件配置未暴露 `model` 选项）。显式传入的合法 `model` 会在 spawn 成功事务里写入 `mission.model`；未传时保留原值，不提供清除 API。脏数据 `mission.model` 会被忽略并回退到后续优先级。
 - 校验两层：形状非法在 service 入口返回 `invalid-input`（工具层 `toResult` 抛错，不建快照/worktree/session）；形状合法且由 `TowerSpawn` 显式传入时，工具层在确认 `requireTowerOwner` 之后调用 `ctx.model.list()` 预检 provider/model 存在、`enabled !== false` 且指定 `variant` 在模型 `variants` 内（同时匹配 `m.id` 或 `m.modelID`），明确不存在/停用/variant 缺失返回 `model-unavailable`（同样经 `toResult` 抛错），零资源副作用；`ctx.model.list()` 查询本身抛异常时 fail-open 放行并打 `[tower]` warning。复用 `mission.model`/`workerModel` 不重复做目录预检。
 - 该模型只作用于 `session.create` 新建会话；`resume`、`steer`、review 返工与冲突交还都复用原 worker 会话发 prompt，不换模型。模型参数不写进 worker brief 正文；`TowerSpawnFrontier` 与 `autoSpawn` 不加 `model` 工具入参。
 
