@@ -119,3 +119,17 @@ bun run test:mock-e2e
 2. 自建带空格路径的临时 git 仓库（CRLF fixture）与隔离 profile（独立 `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME`/`OPENCODE_DB`），provider 配置 `package: "@opencode/ai/providers/openai-compatible"`，`settings.baseURL` 指向本地 mock，声明 `mock-model` 与 `mock-model-2`。插件从本仓库根加载，`ticketGraph: false`、`autoSpawn: true`。
 3. 用真实 HTTP API 驱动并断言：普通模式 `TowerSpawn` 显式 `model`（worker 实际请求模型为 `mock-model-2`、`mission.model` 落盘）与 `TowerSpawnFrontier`（beta 启动、gamma `deps-unmerged` blocked）→ 中途 `taskkill`/`kill` server 并用同一 profile/DB 重启（校验状态与持久化 model，未完成任务经 `TowerMission action:"resume"` 恢复完成）→ 跨 location worker `TowerComplete` → `TowerMerge dryRun` 门禁未过返回 `ready:false`、显式不存在模型 `model-unavailable` 且零资源副作用 → review/`TowerMerge`（stale-base 时 `TowerRebase` 后重试）→ merge 后 `newlyReady` 含 gamma 但普通模式不自动 spawn → `TowerSpawnFrontier` 启动 gamma 并合并 → base 文件与历史正确、`TowerTeardown` 后 worktree 清零。
 4. `finally` 中强制清理 server 进程树、关闭 mock server 并删除临时目录；evidence 写入 `.spike/mock-e2e/evidence.json`（已 gitignore，密码脱敏）。默认总预算 300 秒，可用 `TOWER_MOCK_E2E_TIMEOUT_MS` 调整；`OPENCODE_EXE` 可指定非默认路径的 OpenCode 可执行文件。
+
+## 最小真模型 smoke（`test:model-smoke`）
+
+`model-smoke.mjs` 消耗**真实模型额度**，仅用于发布前闸门，**不进 CI**、失败**一次即停不重试**：
+
+```bash
+OPENCODE_API_KEY=... bun run test:model-smoke
+# 可选覆盖：
+# TOWER_MODEL=opencode-go/deepseek-v4.1-flash   （默认模型）
+# TOWER_SMOKE_BUDGET_USD=0.3                    （累计 session cost 上限 USD，超出立即中止）
+# TOWER_SMOKE_TIMEOUT_MS=360000                 （worker 完成硬超时，默认 6 分钟）
+```
+
+流程：脚本自建临时 git 仓库与完全隔离的 `XDG_*`/`OPENCODE_DB` profile 启动真 `opencode serve`（插件从本仓库根加载，`ticketGraph: false`）→ 在调模型前先查 `GET /api/model` 确认 provider/model 存在且 `enabled !== false`（零 token 预检，查不到直接非零退出）→ 用自然语言让主控模型调用一次 `TowerPlan` 与带显式 `model` 的 `TowerSpawn`（验证 `mission.model` 持久化）→ worker 只收到 Tower 原生 brief（不喂台词），自行改代码、`commit` 并调 `TowerComplete` → 断言 `status === "completed"` 且 `smoke.txt` 非空 → 让主控调 `TowerMerge dryRun` 并断言返回结构含布尔 `ready` 与数组 `blocks`。`finally` 强制清理 server 进程树并删除临时目录；无论成败都把脱敏 evidence（含失败时的 session `outcome`/末尾消息/工具输出与 server log tail）写入 `.spike/model-smoke/evidence.json`。

@@ -1,6 +1,6 @@
 {
   "name": "opencode-tower",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "OpenCode V2 multi-agent Tower mode: isolated worktrees, independent review, merge gates, and an optional ticket-graph runtime.",
   "keywords": [
     "opencode",
@@ -36,7 +36,8 @@
     "test:tui-smoke": "bun scripts/tui-smoke.mjs",
     "test:ticket-graph-smoke": "bun --conditions=browser scripts/ticket-graph-tui-smoke.mjs",
     "test:ticket-graph-e2e": "node scripts/e2e/ticket-graph.mjs",
-    "test:mock-e2e": "node scripts/e2e/mock-model-e2e.mjs"
+    "test:mock-e2e": "node scripts/e2e/mock-model-e2e.mjs",
+    "test:model-smoke": "node scripts/e2e/model-smoke.mjs"
   },
   "dependencies": {
     "@opencode/plugin": "^2.6.7",
