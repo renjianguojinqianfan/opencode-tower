@@ -6,6 +6,9 @@
 
 ### Added
 
+- `TowerSpawn` 新增可选 `model: { providerID, id, variant? }`：单次指定新建 worker session 模型并持久化到 `mission.model` 供后续 spawn 复用；形状非法返回 `invalid-input`，工具层 `ctx.model.list()` 预检明确不可用返回 `model-unavailable`（RPC 异常 fail-open）。优先级：显式 `model` > `mission.model` > `workerModel` > owner 当前模型 > `options.model`；`resume`/`steer`/review 返工不换模型。
+- `TowerSpawnFrontier` 解耦 `ticketGraph`：普通模式下也可调用，且在所有模式下始终检查 deps 与 active scope 冲突（直接 `TowerSpawn` 的 `scope-busy`/`spawnRequiresDeps` 行为不变）；`TowerPlanItems apply` 仍要求 ticket-graph 模式。
+- 新增 `bun run test:mock-e2e`：本地 OpenAI 兼容 mock server + 隔离真 `opencode serve` 的零模型额度 E2E（覆盖跨 location、server kill/restart 恢复、frontier/model/dryRun 与 merge 流程）。
 - `TowerMerge` 新增可选 `dryRun: true`：只读预检 merge 门禁，返回 `{ ready, blocks: [{ reason, message }] }`（按门禁顺序返回首个阻塞项，reason 字符串与真实 merge 一致），不执行 `git merge`、不取 git 写租约、不改 mission/review 状态，门禁未过也不抛工具异常；只检查 merge 前门禁，不预测 merge 冲突。非 `dryRun` 调用与 `toResult` 拒绝契约不变。
 - `TowerSpawn` 在生成 `spawnBase` 快照前拦截敏感/大文件：命中 `.env` / `.env.*`（`.env.example` 除外）、`.pem`/`.key`/`.p12`/`.pfx`、`id_rsa`/`id_dsa`/`id_ecdsa`/`id_ed25519` 或单文件超过 10 MiB（`MAX_SNAPSHOT_FILE_BYTES`）时拒绝 spawn 并返回 `base-snapshot-sensitive`，不静默漏掉文件也不写入快照历史；需先 commit/stash 或把未跟踪文件加入 `.gitignore`。新增可选 `GitPort.snapshotUnsafePaths`（未实现的 stub 跳过该检查）。
 - `/tower on <base>` 等价于 `/tower <base>`（`/tower` 仍是唯一开启入口且只能由用户开启）；`/tower status` 与 `TowerStatus` 工具输出首行改为 `Tower: <mode> | base: <base> | owner: <owner>`（`<owner>` 统一为 session ID 或 `none`）。
@@ -13,6 +16,7 @@
 ### Changed
 
 - `@opencode/plugin`（`^2.6.7`）与 `@opencode/theme`（`2.6.7`）基线升级到 2.6.7，`TESTED_OPENCODE_VERSION` 升至 `2.6.7`（仍在 `2.6.x` 区间内）。
+- merge 后 `advanceAfterMerge` 在普通模式下也计算并返回 `newlyReady` 并通知 owner（scope-busy 仍记入 `skipped`），但实际自动 spawn 收紧为仅 `ticketGraph && autoSpawn` 同时成立时执行；普通模式通知文案明确说明 autoSpawn 仅适用于 ticket-graph。
 - 每日 compat 巡检策略：纯 patch 落后只升级跑测试、不开票不评论；跨 minor/major 落后、版本查询失败或测试失败才开/更新对应 issue；无需告警时自动关闭已恢复的 `[compat] OpenCode dependency baseline is outdated` issue。
 
 ### Fixed

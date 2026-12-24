@@ -34,7 +34,7 @@ V1 支持内联 items，以及可选的本地 JSON/markdown 导入。Importer �
 
 `TowerSpawnFrontier` 只启动依赖为 `merged` 或 `abandoned`、且 scope 与 active mission 不冲突的 planned mission。它返回 `ready`、`spawned`、`skipped`、`blocked` 列表。ticket-graph 模式下直接调用 `TowerSpawn` 时，scope 与 active mission 重叠也会返回 `scope-busy`。同时处于 `active` 的 mission 达到 `maxRunning`（默认 4）时，`TowerSpawn` 返回 `max-running`，`TowerSpawnFrontier` 与 `autoSpawn` 把剩余 ready mission 记入 `skipped`（reason `max-running`）。Scope 冲突和未满足依赖会在 `TowerStatus` 和 TUI 中显示为 blocked reason；依赖深度显示为 `wave`。
 
-`TowerMerge` 的依赖门禁是原有 Tower 兼容行为。`TowerSpawn` 只在打开 `spawnRequiresDeps` 时检查依赖；ticket-graph 模式默认打开。`TowerSpawnFrontier` 要求 ticket-graph 模式，并且总是检查依赖。默认 build 模式仍可提前 spawn 依赖未满足的 mission，但不能在依赖满足前 merge。
+`TowerMerge` 的依赖门禁是原有 Tower 兼容行为。直接 `TowerSpawn` 只在打开 `spawnRequiresDeps` 时检查依赖；ticket-graph 模式默认打开。`TowerSpawnFrontier` 在 ticket-graph 与普通模式下均可用，并且总是检查依赖和 active scope 冲突。默认 build 模式仍可经直接 `TowerSpawn` 提前 spawn 依赖未满足的 mission，但不能在依赖满足前 merge。merge 后 `advanceAfterMerge` 在所有模式下都返回 `newlyReady` 并通知 owner，但自动 spawn 仅在 `ticketGraph && autoSpawn` 同时成立时执行。`TowerPlanItems { apply: true }` 仍仅限 ticket-graph 模式。
 
 每个 worker 仍在自己的 git worktree 和 branch 中运行。完成绑定到精确 tip，独立只读 reviewer 必须返回 `clean`，`TowerMerge` 在执行 `git merge --no-ff` 前应用现有 review、scope、dependency、stale-base 和 dirty-base 门禁。Review waiver 只覆盖 build mission 且仅限 Tower 发起的无冲突 `TowerRebase`（记录 `rebaseWaivers` 链，merge 日志 `review_waived:"yes"`）；冲突解决、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不会豁免重审（`tip-moved`）。Survey mission 不走 review/waiver 流程，直接按零改动 noop 合并。
 

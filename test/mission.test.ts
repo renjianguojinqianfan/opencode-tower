@@ -13,6 +13,7 @@ import {
   AUTO_WAKE_COOLDOWN_MS,
   createMissionService,
   FINAL_REVIEWER_PERMISSIONS,
+  normalizeSessionModel,
   finalReviewerBrief,
   MAX_AUTO_WAKES,
   MAX_BODY_LENGTH,
@@ -289,6 +290,7 @@ class FakeSessions implements SessionPort {
 async function harness(options?: {
   reviewLimit?: number;
   ticketGraph?: boolean;
+  autoSpawn?: boolean;
   model?: SessionModel;
   workerModel?: SessionModel;
   reviewerModel?: SessionModel;
@@ -323,6 +325,7 @@ async function harness(options?: {
     now: options?.now ?? (() => new Date(Date.UTC(2026, 0, 1, 0, 0, tick++))),
     reviewLimit: options?.reviewLimit,
     ...(options?.ticketGraph ? { ticketGraph: true } : {}),
+    ...(options?.autoSpawn !== undefined ? { autoSpawn: options.autoSpawn } : {}),
     ...(options?.model ? { model: options.model } : {}),
     ...(options?.workerModel ? { workerModel: options.workerModel } : {}),
     ...(options?.reviewerModel ? { reviewerModel: options.reviewerModel } : {}),
@@ -4057,6 +4060,80 @@ describe("mission service", () => {
     expect(sessions.created[0]?.model).toEqual(ownerModel);
     expect(sessions.created[1]?.model).toEqual(ownerModel);
     expect(sessions.created[2]?.model).toEqual(ownerModel);
+  });
+
+  test("normalizeSessionModel trims fields and drops blank or non-string variants", () => {
+    expect(normalizeSessionModel({ providerID: " p ", id: " m ", variant: " high " })).toEqual({
+      providerID: "p",
+      id: "m",
+      variant: "high",
+    });
+    expect(normalizeSessionModel({ providerID: "p", id: "m", variant: "  " })).toEqual({ providerID: "p", id: "m" });
+    expect(normalizeSessionModel({ providerID: " ", id: "m" })).toBeUndefined();
+    expect(normalizeSessionModel({ providerID: "p", id: "m", variant: 1 })).toBeUndefined();
+    expect(normalizeSessionModel("provider/model")).toBeUndefined();
+    expect(normalizeSessionModel(undefined)).toBeUndefined();
+  });
+
+  test("spawn overrideModel beats mission.model, workerModel, and owner model and persists to mission.model", async () => {
+    const workerModel: SessionModel = { providerID: "provider", id: "worker-model" };
+    const storedModel: SessionModel = { providerID: "provider", id: "stored-model" };
+    const overrideModel = { providerID: " override-p ", id: " override-m ", variant: " low " };
+    const ownerModel: SessionModel = { providerID: "owner", id: "owner-model" };
+    const { service, store, sessions } = await harness({ workerModel });
+    await plan(service);
+    await store.transaction(async (tx) => {
+      const m1 = (await tx.readMission("t1")) as Mission;
+      await tx.writeMission({ ...m1, model: storedModel });
+    });
+
+    const spawned = await service.spawn({ missionID: "t1", model: ownerModel, overrideModel });
+    expect(spawned.ok).toBe(true);
+    expect(sessions.created[0]?.model).toEqual({ providerID: "override-p", id: "override-m", variant: "low" });
+    expect((await store.readMission("t1"))?.model).toEqual({
+      providerID: "override-p",
+      id: "override-m",
+      variant: "low",
+    });
+
+    await store.transaction(async (tx) => {
+      const m2 = (await tx.readMission("t2")) as Mission;
+      await tx.writeMission({ ...m2, model: storedModel });
+    });
+    const reused = await service.spawn({ missionID: "t2", model: ownerModel });
+    expect(reused.ok).toBe(true);
+    expect(sessions.created[1]?.model).toEqual(storedModel);
+
+    const fallback = await service.spawn({ missionID: "t3", model: ownerModel });
+    expect(fallback.ok).toBe(true);
+    expect(sessions.created[2]?.model).toEqual(workerModel);
+
+    await store.transaction(async (tx) => {
+      const m4 = (await tx.readMission("t4")) as Mission;
+      await tx.writeMission({ ...m4, model: "corrupted" });
+    });
+    const dirty = await service.spawn({ missionID: "t4", model: ownerModel });
+    expect(dirty.ok).toBe(true);
+    expect(sessions.created[3]?.model).toEqual(workerModel);
+  });
+
+  test("spawn rejects invalid overrideModel shape with invalid-input before creating resources", async () => {
+    const { service, store, sessions, worktree } = await harness();
+    await plan(service);
+
+    for (const overrideModel of [
+      "provider/model",
+      { providerID: "", id: "m" },
+      { providerID: "p", id: " " },
+      { providerID: "p", id: "m", variant: 7 },
+    ]) {
+      const result = await service.spawn({ missionID: "t1", overrideModel: overrideModel as never });
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.reason).toBe("invalid-input");
+    }
+    expect(sessions.created).toEqual([]);
+    expect(worktree.created).toEqual([]);
+    expect((await store.readMission("t1"))?.status).toBe("planned");
   });
 
   test("structured review findings persist, format in worker steer, and coexist with legacy strings", async () => {

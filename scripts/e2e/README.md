@@ -104,3 +104,18 @@ OPENCODE_SERVER=http://127.0.0.1:4099 OPENCODE_PASSWORD=<new> \
 ```
 
 Controller 发送 `TowerMission action: "resume"`；driver 记录 worker 是否在没有重复 mission 或 session 的情况下完成。
+
+## 零模型额度 mock E2E（`test:mock-e2e`）
+
+`mock-model-e2e.mjs` 不需要任何模型 API key 或额度，**不属于**默认 PR CI 矩阵，可本地或发布前手动运行：
+
+```bash
+bun run test:mock-e2e
+```
+
+脚本完全自包含（不依赖外部已运行的 server）：
+
+1. 在 `127.0.0.1` 随机端口用 `node:http` 启动 OpenAI 兼容 mock（`POST /v1/chat/completions`，支持 SSE 流式与非流式）。OpenCode 2.6.7 将插件工具暴露为 Code Mode 工具，因此 Tower 工具调用通过内置 `execute` 工具的 `tools.TowerXxx(input)` 发出；worker 默认剧本写 scope 文件、`git add`/`git commit` 后调 `TowerComplete`，reviewer 默认调 `TowerReview clean`。带 `MOCK_STEPS` 标记的控制台 prompt 按段内已完成 tool 消息数顺序执行指定步骤，无需跨请求内存游标。
+2. 自建带空格路径的临时 git 仓库（CRLF fixture）与隔离 profile（独立 `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME`/`OPENCODE_DB`），provider 配置 `package: "@opencode/ai/providers/openai-compatible"`，`settings.baseURL` 指向本地 mock，声明 `mock-model` 与 `mock-model-2`。插件从本仓库根加载，`ticketGraph: false`、`autoSpawn: true`。
+3. 用真实 HTTP API 驱动并断言：普通模式 `TowerSpawn` 显式 `model`（worker 实际请求模型为 `mock-model-2`、`mission.model` 落盘）与 `TowerSpawnFrontier`（beta 启动、gamma `deps-unmerged` blocked）→ 中途 `taskkill`/`kill` server 并用同一 profile/DB 重启（校验状态与持久化 model，未完成任务经 `TowerMission action:"resume"` 恢复完成）→ 跨 location worker `TowerComplete` → `TowerMerge dryRun` 门禁未过返回 `ready:false`、显式不存在模型 `model-unavailable` 且零资源副作用 → review/`TowerMerge`（stale-base 时 `TowerRebase` 后重试）→ merge 后 `newlyReady` 含 gamma 但普通模式不自动 spawn → `TowerSpawnFrontier` 启动 gamma 并合并 → base 文件与历史正确、`TowerTeardown` 后 worktree 清零。
+4. `finally` 中强制清理 server 进程树、关闭 mock server 并删除临时目录；evidence 写入 `.spike/mock-e2e/evidence.json`（已 gitignore，密码脱敏）。默认总预算 300 秒，可用 `TOWER_MOCK_E2E_TIMEOUT_MS` 调整；`OPENCODE_EXE` 可指定非默认路径的 OpenCode 可执行文件。

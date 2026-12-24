@@ -252,23 +252,40 @@ describe("ticket graph Wave 3 frontier", () => {
     expect(allowed.ok).toBe(true);
   });
 
-  test("default Kimi-compatible spawn ignores deps and frontier stays disabled", async () => {
-    const { sessions, service } = await harness(false);
-    const planned = await service.plan({
+  test("default mode direct spawn ignores deps while TowerSpawnFrontier checks deps and scope-busy", async () => {
+    const direct = await harness(false);
+    const plannedDirect = await direct.service.plan({
       missions: [
         { id: "alpha", title: "Alpha", scope: ["src/alpha.ts"] },
         { id: "beta", title: "Beta", scope: ["src/beta.ts"], deps: ["alpha"] },
       ],
     });
-    expect(planned.ok).toBe(true);
+    expect(plannedDirect.ok).toBe(true);
 
-    const spawned = await service.spawn({ missionID: "beta" });
-    const disabled = await service.spawnFrontier({});
-
+    const spawned = await direct.service.spawn({ missionID: "beta" });
     expect(spawned.ok).toBe(true);
-    expect(sessions.created).toHaveLength(1);
-    expect(disabled.ok).toBe(false);
-    if (!disabled.ok) expect(disabled.reason).toBe("ticket-graph-off");
+    expect(direct.sessions.created).toHaveLength(1);
+
+    const frontier = await harness(false);
+    await frontier.service.plan({
+      missions: [
+        { id: "alpha", title: "Alpha", scope: ["src/alpha.ts"] },
+        { id: "beta", title: "Beta", scope: ["src/beta.ts"], deps: ["alpha"] },
+        { id: "gamma", title: "Gamma", scope: ["src/gamma.ts"] },
+      ],
+    });
+    await frontier.store.transaction(async (tx) => {
+      const gamma = await tx.readMission("gamma");
+      if (!gamma) throw new Error("gamma missing");
+      await tx.writeMission({ ...gamma, scope: ["src/alpha.ts"] });
+    });
+    const result = await frontier.service.spawnFrontier({});
+    expect(result.ok).toBe(true);
+    if (!result.ok || !result.data) return;
+    expect(result.data.blocked).toEqual([{ missionID: "beta", reason: "deps-unmerged", deps: ["alpha"] }]);
+    expect(result.data.skipped).toContainEqual({ missionID: "gamma", reason: "scope-busy" });
+    expect(result.data.spawned.map((entry) => entry.missionID)).toEqual(["alpha"]);
+    expect(frontier.sessions.created).toHaveLength(1);
   });
 
   test("service and mode status expose frontier, blocked reasons, waves, and review state without sessions", async () => {
