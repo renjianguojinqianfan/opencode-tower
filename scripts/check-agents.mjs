@@ -5,7 +5,7 @@ const MAX_LINES = 45;
 const MAX_BYTES = 4000;
 
 export function checkAgentsText(text) {
-  const normalized = String(text).replace(/\r\n/g, "\n");
+  const normalized = String(text).replace(/\r\n?/g, "\n");
   const lines = normalized.endsWith("\n") ? normalized.slice(0, -1).split("\n") : normalized.split("\n");
   const bytes = Buffer.byteLength(normalized, "utf8");
 

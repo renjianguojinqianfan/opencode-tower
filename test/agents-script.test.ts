@@ -8,9 +8,11 @@ const checker = (await import(new URL("../scripts/check-agents.mjs", import.meta
 describe("check-agents script", () => {
   test("accepts the repository AGENTS.md and normalizes CRLF", () => {
     const text = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
-    const result = checker.checkAgentsText(text.replace(/\n/g, "\r\n"));
+    const lf = text.replace(/\r\n?/g, "\n");
+    const result = checker.checkAgentsText(lf.replace(/\n/g, "\r\n"));
     expect(result.errors).toEqual([]);
-    expect(result.bytes).toBe(Buffer.byteLength(text.replace(/\r\n/g, "\n"), "utf8"));
+    expect(result.bytes).toBe(Buffer.byteLength(lf, "utf8"));
+    expect(checker.checkAgentsText(text).errors).toEqual([]);
   });
 
   test("rejects line overflow and byte overflow", () => {
