@@ -1,6 +1,6 @@
 # Tower 协议与状态机不变量（深层参考）
 
-本文承接 `AGENTS.md` 指向的深层细节：状态机门禁、reason 契约、快照/租约/reconcile/guards 实现边界。改 `src/mission.ts`、`src/store.ts`、`src/git.ts`、`src/tools.ts`、`src/guards.ts` 前先读对应小节；面向使用者的说明以 `README.md` 为准，术语以 `GLOSSARY.md` 为准。
+本文是 Tower 状态机门禁、reason 契约、快照/租约/reconcile/guards 等协议不变量的深层事实源。改 `src/mission.ts`、`src/store.ts`、`src/git.ts`、`src/tools.ts`、`src/guards.ts` 前先读对应小节；面向使用者的说明以 `README.md` 为准，术语以 `GLOSSARY.md` 为准。
 
 ## 1. 宿主 API 与工具隔离
 
@@ -8,11 +8,13 @@
 - 插件工具注册表按 location 隔离：同一 location 内所有 session 可见；worktree 是独立 location、独立插件实例。每个 `Tower*` 工具必须校验 `context.sessionID`（controller 工具经 `requireTowerOwner`）。跨 location 状态只从 `.tower` 磁盘读，`.tower` 必须解析自 `ctx.location.project.canonical`（主 checkout），worktree 里没有 `.tower` 是正常的。
 - `ctx` 的 `context` hook 中 `event.tools` 在 2.4.0 实测只含内置工具、看不到插件工具，因此它**不能隐藏 `Tower*` 工具**；角色隔离靠 session 级 permission deny（`action` 用工具名、`resource: "*"`），`context` hook 只做角色提示注入和尽力而为隐藏。V2 禁 subagent 工具用 `event.tools["subagent"]`（不是 `task`）。
 - worker/reviewer 复用 `agent: "general"`（入口 `src/index.ts` 硬编码；service 有 `agent` 参数但插件 options 不暴露）。`AgentEditor` 类型上没有 `add`；仓库硬约束是不通过 `update` 改全局内置 agent 来伪造角色（ reviewer 用 session `edit` deny 且一次性）。
+- worktree worker 必须建 top-level session（`src/index.ts` 的 `ctx.session.create` 不传 `parentID`）：OpenCode 规定 `session.create({ parentID })` 强制 child 在 parent location（忽略 `location`）。插件必须在 worktree location 也可见（全局配置或提交到样例仓库），否则 worker 拿不到 `Tower*` 工具。
 
 ## 2. 工具与状态协议通用契约
 
 - 拒绝是契约：`stale-base`、`tip-moved`、`out-of-scope`、`base-dirty`、`deps-unmerged`、`recovery-required` 等结构化 reason 字符串保持稳定，调用方按提示恢复，禁止 fallback 手动 git。`src/tools.ts` 的 `toResult` 对 `ok:false` 抛 `Tower refused (<reason>): ...`，`ok:true` 输出 `message` + JSON 代码块；非 `dryRun` 调用保持此 throw 契约。
 - `.tower/comms/` 是唯一协议事实源：状态写入必须加锁 + 临时文件原子 rename；禁止手改协议文件，禁止绕过 `TowerMerge`/`TowerRebase` 手工 git merge/rebase。门禁依赖 mission、review、branch tip 三者绑定。`withGitLease` 在插件实例内串行执行写操作，lease 绑定持有它的 session。
+- 一个 workspace 一个 owner，只能由用户 `/tower`（`/tower on [base]` 或 `/tower <base>`）开启，agent 绝不自行开启（`src/mode.ts`）：owner session ID 持久化到 `state.json` 并加锁；开启/接管时若旧 owner session 仍 active 返回 `owner-busy` 拒绝，否则在事务里清理旧 owner 的 roster 条目并设新 owner 为 active tower。
 - 状态文件与锁容错：损坏的 `state.json`/mission/review 改名备份为 `*.corrupt-<timestamp>` 并跳过；state 备份失败且原文件仍在时抛 `tower-state-corrupt-unbacked` 而不恢复/覆盖。state 丢失/损坏恢复只回退 `mode:"off"` + mission 索引，`base`/`owner`/`roster` 仍丢失。死/过期锁经 `<lock>.reap` 独占认领后复核再回收；活 pid 不按 mtime 回收；pid 无法解析或陈旧 reap 回退 mtime 30s；pid 复用仍可能误判为活锁。
 
 ## 3. Merge / Rebase / 门禁顺序
@@ -67,7 +69,7 @@ artifact merge 门禁顺序：stale-base → 验收（`no-acceptance` → `tip-m
 
 - `guards.ts` 拦截 `shell` 工具中的 `git merge|rebase` 字符串（Tower 开启且角色/租约不符时，`worker-merge`/`manual-git`）。best-effort 破坏性命令拦截：任意目录 `rm` 删除 `.tower`（大小写不敏感，`tower-rm`）；`git reset --hard`（`git-reset-hard`）与 `git clean -f -x`（`git-clean`）按命令段追踪 `cd`、解析 `git -C`/`--work-tree` 后的有效目标目录，仅当目标在 canonical 主 checkout 且不在 `.tower/worktrees/` 槽时拦截；递归解析 `bash -c`/`sh -c`/`eval`/`cmd /c`/`powershell -Command`（深度上限 8），tokenize 失败或 `git` 目标无法解析时对明显破坏性命令保守拦截；`git clean` 的 `-e`/`--exclude` pattern 不参与 flag 解析；session 目录查询失败按非主 checkout 处理。不防 `git reset --soft`、非 `.tower` 的 `rm`、任意破坏性脚本；worktree 不是安全边界。
 - 插件 options 实际只读白名单（`src/index.ts`）：`ticketGraph`、`autoSpawn`、`spawnRequiresDeps`、`reviewerTimeoutMs`、`maxRunning`、`workItemImporter`、`workItemSource`、`workItemPattern`、`workerModel`、`reviewerModel`、`reconcile`、`reconcileIntervalMs`。`maxRunning` 正整数（默认 4，超限返回 `max-running`，frontier/autoSpawn 记 `skipped`），`reviewerTimeoutMs` 有限正数（默认 300000），非法值忽略并打 `[tower]` warning。`workerModel`/`reviewerModel` 接受 `{ providerID, id, variant? }`（trim 后返回，纯空白 `variant` 省略），非法值忽略并打 warning；未配置角色模型时回退 owner 当前 model（`ownerModel` 保留 `variant`）。`agent`/`model` 未作为 options 暴露。
-- 发布与 CI：`publish.yml` 只在 GitHub Release（tag 须等于 `v<package.json version>`）或手动（仅允许 `main`）触发：`typecheck` → `bun test` → 两个 TUI smoke → `npm publish --provenance`（Trusted Publishing OIDC，不需 `NPM_TOKEN`）。`compat.yml` 每天及手动检查 npm 最新 `@opencode/plugin`/`@opencode/theme`：`check-compat-latest.mjs` 导出 `classifyVersionGap`（`none`/`patch`/`cross-minor`）并输出 `outdated` 与 `cross_minor`；有新版（含 patch）就用 latest 跑 `typecheck`/`bun test`/两个 smoke。仅 `failure()` 或 `cross_minor == 'true'` 时维护 `compat` label 的 open issue（按标题精确去重，已存在则 `gh issue edit` 更新 body 不评论刷屏）；`success() && cross_minor != 'true'` 时自动 close 标题为 `[compat] OpenCode dependency baseline is outdated` 的 open issue。
+- 发布与 CI：`typecheck` 同时跑 `tsc --noEmit` 与 `scripts/check-agents.mjs`（约束 `AGENTS.md` ≤45 行、LF 归一化后 ≤4000 字节，且不含测试计数/文件数/源码行数估计）。`publish.yml` 只在 GitHub Release（tag 须等于 `v<package.json version>`）或手动（仅允许 `main`）触发：`typecheck` → `bun test` → 两个 TUI smoke → `npm publish --provenance`（Trusted Publishing OIDC，不需 `NPM_TOKEN`）。`compat.yml` 每天及手动检查 npm 最新 `@opencode/plugin`/`@opencode/theme`：`check-compat-latest.mjs` 导出 `classifyVersionGap`（`none`/`patch`/`cross-minor`）并输出 `outdated` 与 `cross_minor`；有新版（含 patch）就用 latest 跑 `typecheck`/`bun test`/两个 smoke。仅 `failure()` 或 `cross_minor == 'true'` 时维护 `compat` label 的 open issue（按标题精确去重，已存在则 `gh issue edit` 更新 body 不评论刷屏）；`success() && cross_minor != 'true'` 时自动 close 标题为 `[compat] OpenCode dependency baseline is outdated` 的 open issue。
 
 ## 8. Spawn 模型优先级、单次 model 与 advanceAfterMerge 契约
 
