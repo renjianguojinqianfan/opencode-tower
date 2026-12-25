@@ -239,6 +239,8 @@ bun run test:mock-e2e            # 零模型额度：本地 mock 模型 + 隔离
 
 npm 侧使用 GitHub Actions Trusted Publishing（OIDC），不需要在仓库保存 `NPM_TOKEN`。工作流文件名是 `publish.yml`；一次性配置在 npm 包的 Settings → Trusted publishing，填入仓库 `renjianguojinqianfan/opencode-tower`。
 
+发布后核验注意：npm 接受上传并输出 `+ opencode-tower@<version>` 后，registry 索引与 CDN 仍有 1 到 2 分钟的异步处理期（日志提示 `may take a few minutes to become available`），这期间查询版本可能仍返回旧版。确认 workflow 全绿且 publish 日志有该版本行后，用 `npm view opencode-tower version --prefer-online` 或直接轮询 `https://registry.npmjs.org/opencode-tower` 的 `dist-tags.latest` 等它变为目标版本；不要因暂未查到就重跑发布（npm 同版本号不可覆盖）。确认版本后可再用 `npm pack opencode-tower@<version>` 下载线上包核对文件清单。
+
 `.github/workflows/compat.yml` 每天定时（也可手动触发）检查 npm 上 `@opencode/plugin` 与 `@opencode/theme` 的最新版：有新版（含纯 patch 落后）时在 CI 工作区升级到 latest 并跑 `typecheck`、`bun test` 和两个 smoke；纯 patch 落后只测试不开票，只有版本查询失败、测试失败或跨 minor/major 落后才创建/更新带 `compat` label 的对应标题 issue（已存在时更新 body 而非每天追加评论）；检查通过且无跨 minor/major 落后时自动关闭 `[compat] OpenCode dependency baseline is outdated` 旧 issue。运行时若 OpenCode 版本超出已测试的 2.6.x，插件启动只打一条 `[tower]` 警告（不阻止启动），`/tower status` 也会显示 `warning:` 行。
 
 ## 已知边界
