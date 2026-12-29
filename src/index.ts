@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin";
 import { resolve } from "node:path";
+import { collectAgentsSnapshot } from "./agent-cards";
 import { runTowerCommand } from "./command";
 import { createGitPort } from "./git";
 import {
@@ -27,6 +28,7 @@ import {
   type WorktreePort,
 } from "./mission";
 import { createTowerMode } from "./mode";
+import { TowerRpc } from "./rpc";
 import { ALL_TOWER_TOOLS, allowedTools } from "./roles";
 import { TowerStore, type TowerState } from "./store";
 import { registerTowerTools } from "./tools";
@@ -274,6 +276,18 @@ export default Plugin.define({
       ...(versionWarning ? { versionWarning } : {}),
     });
 
+    // Read-only desktop board RPC. Only reads canonical comms and session info; no write RPC is exposed.
+    const rpcRegistration = await ctx.rpc.register(TowerRpc, {
+      snapshot: async (_input, context) => {
+        try {
+          return await collectAgentsSnapshot(store, (sessionID) => ctx.session.get({ sessionID }), Date.now());
+        } catch (cause) {
+          const reason = cause instanceof Error ? cause.message : String(cause);
+          return context.error("snapshot_failed", `读取 Tower 子 Agent 失败: ${reason.slice(0, 240)}`, { reason });
+        }
+      },
+    });
+
     await registerTowerTools(ctx, { mission, store });
 
     async function recordLifecycle(
@@ -453,9 +467,10 @@ export default Plugin.define({
       canonical,
       reconcile: () => mission.reconcile(),
     });
-    return () => {
+    return async () => {
       listening = false;
       stopReconcile();
+      await rpcRegistration.dispose();
     };
   },
 });

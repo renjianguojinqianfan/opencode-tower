@@ -43,10 +43,10 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 
 ## 环境要求与兼容性
 
-- 当前验证基线：OpenCode 2.6.x；`@opencode/plugin` 类型与 `@opencode/theme` 按 2.6.7，本机 `opencode --version` 为 2.6.7。
-- `package.json` 的 `@opencode/plugin` 依赖是 `^2.6.7`：最低支持 2.6.7，允许后续 2.x。低于 2.6.7 的旧版不在支持范围；3.x 是 breaking major，升级后需重跑 typecheck / tests / E2E 再声明兼容。
+- 最低支持基线为 OpenCode `>=2.6.7` 的 `2.x`；`@opencode/plugin` 类型与 `@opencode/theme` 仍按 2.6.7。
+- `package.json` 的 `@opencode/plugin` 依赖是 `^2.6.7`，允许后续 2.x。低于 2.6.7、非 2.x（如 3.x）或无法解析的运行时版本只告警，不阻止启动；跨 major 升级后需重跑 typecheck / tests / E2E 再声明兼容。
 - `bun.lock` 只固定本仓库 `bun install` 的精确解析（当前 2.6.7），用于本地/CI 复现；它不是使用方的版本限制，也不代表插件只能跑 2.6.7。
-- 这里的“兼容”指 2.x 内向前兼容，不是回退支持所有旧版，也不是跨 3.x 兼容。运行时 OpenCode 版本超出 2.6.x 只告警，不阻止启动。
+- 当前已在真实 OpenCode 2.6.7（基线）与 2.7.0 上跑过验证（2.7.0 实跑了 `test:mock-e2e` 与命令/工具冒烟）；`compat.yml` 每日还会安装 npm latest OpenCode CLI 并自动跑 `test:mock-e2e`。
 - 需要 Git 在 `PATH` 上。
 - 目标目录必须是 git 仓库，且当前 checkout 在本地 base branch 上。`/tower <base>` 或 `/tower on <base>` 要求 base 已是本地 branch；当前不会自动 `git init` 或创建缺失 branch。
 - Windows 路径含空格、反斜杠、CRLF 已覆盖。
@@ -62,9 +62,9 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 }
 ```
 
-需要固定版本时写成 `"opencode-tower@0.3.0"`（OpenCode 对未 pin 的 npm 插件缓存不自动刷新，升级到新版建议 pin 版本或清理 `~/.cache/opencode/npm/` 下对应缓存目录后重启）。一个 `plugins` 条目会同时加载 server part 和 TUI part：server part 注册 `/tower` 命令和 `Tower*` 工具；TUI part 由终端 UI 从同一个包的 `./tui` 加载。
+需要固定版本时写成 `"opencode-tower@0.4.0"`（OpenCode 对未 pin 的 npm 插件缓存不自动刷新，升级到新版建议 pin 版本或清理 `~/.cache/opencode/npm/` 下对应缓存目录后重启）。一个 `plugins` 条目会同时加载 server part、TUI part，并向桌面端提供 GUI part：server part 注册 `/tower` 命令和 `Tower*` 工具；TUI part 由终端 UI 从同一个包的 `./tui` 加载；GUI part 提供桌面端只读后台子 Agent 看板。
 
-把配置放在**全局** `opencode.json(c)`，或者把项目级配置提交到仓库：worker 在 worktree 中是独立 location，只在主 checkout 的项目配置里声明插件，worker 可能看不到 `Tower*` 工具。桌面端只会加载 server part；`/tower` 命令和工具可用，但不会显示下面的终端 TUI 面板。
+把配置放在**全局** `opencode.json(c)`，或者把项目级配置提交到仓库：worker 在 worktree 中是独立 location，只在主 checkout 的项目配置里声明插件，worker 可能看不到 `Tower*` 工具。桌面端加载 server part 与 GUI part（只读后台子 Agent 面板），不加载 TUI 面板；`/tower` 命令和工具仍可用。
 
 ### 本地开发
 
@@ -187,7 +187,33 @@ TUI part 提供状态面板：
 - prompt footer 显示 `merged / ready / active / blocked / next wave` 摘要。
 - 面板只读，不会停止或接管 agent；数据从项目 canonical 目录的 `.tower/comms` 读取，每 1.5 秒刷新。
 
-这个面板只属于终端 UI。桌面端没有对应的 GUI part；桌面端仍可通过 `/tower` 命令和工具使用 Tower。
+这个面板只属于终端 UI；桌面端使用下方独立的只读 GUI 看板，两者都可通过 `/tower` 命令和工具使用 Tower。
+
+## Desktop 后台子 Agent 看板（只读）
+
+桌面端 GUI part 显示「后台 Agent」面板：
+
+- 标题栏分开计数：`N 运行中 · M 已完成`；卡片网格按面板宽度自适应为 1/2/3 列。
+- 每张卡片显示稳定序号 `01`、紧凑标题（worker `M1 · 任务标题`、reviewer `M1 review r1: 分支`、终审 `final review: 目标`，缺字段时合理回退）、`模型显示名 · 档位`（显示名来自宿主模型目录 `Models.Get`，查不到回退 model id；`default` 或空档位不显示）、状态图标与文案（运行中/完成/失败/已停止）及耗时。
+- 数据来自 canonical `.tower/comms` 的 `roster`（只取 `worker`/`reviewer`，不含 owner）并结合 `ctx.session.get`。`roster` 的 `released` 不等于完成：idle 未交付、pause、abandon、中断归为「已停止」并在 tooltip 写明原因；意外死亡/执行失败为「失败」。会话已删除或查询失败时保守显示为未在运行。
+- 卡片 `run` 状态按 `roster active` 且 `time.busy > idle` 展示，只用于 GUI，不参与 Tower 的 `loadedAt` 判活与救援规则。运行中耗时按最近一次执行开始时间计算，文字本地每秒刷新，不额外打 RPC。
+- 面板纯只读：server 只注册 `snapshot` 一个只读方法，异常返回声明的 `snapshot_failed`，没有写 RPC 或停止按钮。点卡片通过宿主 `Tabs.Open` 打开/聚焦该子 Agent 会话标签页查看完整对话。
+- 右上角「刷新」可手动重拉；监听 `session.` 事件后防抖自动刷新，并有 15 秒低频兜底轮询和断线重连拉取。初始请求使用面板 `props.directory` 作为 location，拿到快照后固定使用快照中的 `canonical` 目录请求，确保 `.tower` 数据始终读 canonical。
+
+双端一次安装时，把插件写进 `opencode.json(c)` 的 `plugins`（全局或项目配置），不要写进 `cli.json`：`cli.json` 的 `plugins` 只给纯 TUI/CLI-only 插件；混合包里的 `./tui` 由 CLI 自动跟随 server 加载。本地目录示例：
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["./"]
+}
+```
+
+相对路径 `./` 相对声明它的配置文件所在目录解析；路径必须指向含 `package.json` 的目录，而不是单文件。
+
+`gui/plugin.toml` 使用 `contract = "1.22"`，`capabilities` 仅为 `["server-rpc"]`。桌面首次加载会弹出启用确认并列出申请的 `server-rpc` 权限，按文件 SHA-256 记忆授权；修改文件后或关闭开关再打开会重新询问。`Settings > Extensions > Plugins` 的开关只关闭桌面 UI，后台 server 与 mission 继续运行；只有在 `opencode.json(c)` 的 `plugins` 中写 `"-tower"` 才按插件 id 关闭整个插件。修改本地文件后，普通桌面版需在 `Settings > Extensions > Plugins` 点 `Reload` 重新加载；开发可用 `opencode-desktop` 的 `--plugin-dir`/`--plugin-hot`，它们是 `opencode-desktop` 参数而非 `opencode` CLI 参数，且桌面已运行时第二个带 `--plugin-dir` 的启动会受单实例转发而不生效。
+
+GUI 从 app 自己 server 的全局或 active 本地项目配置拉取。远程 server，或未选择 app 自己 server 时，`Settings > Extensions > Plugins` 可能不列出或加载本地包 GUI。
 
 ## 状态与安全边界
 
@@ -226,7 +252,7 @@ bun run test:mock-e2e            # 零模型额度：本地 mock 模型 + 隔离
 # bun run test:model-smoke       # 真模型最小 smoke（消耗模型额度，发布闸门用，默认需 DEEPSEEK_API_KEY）
 ```
 
-`bun run typecheck` 会同时运行 `scripts/check-agents.mjs` 检查 `AGENTS.md` 行数、字节预算与易变计数。当前单测/集成测试是 **429 pass / 0 fail / 29 files**。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；`test:mock-e2e` 用本地 OpenAI 兼容假模型接真实隔离 `opencode serve`，零模型额度覆盖跨 location、`TowerSpawn model`/`TowerSpawnFrontier`、server kill/restart 恢复、`TowerMerge dryRun` 与 merge/teardown。模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复、ticket-graph E2E 和最小真模型 smoke（`test:model-smoke`）脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-12-21 在 0.2.0 发布前重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
+`bun run typecheck` 会依次运行根 `tsc --noEmit`、`tsc -p gui/tsconfig.json` 和 `scripts/check-agents.mjs`，检查 server/GUI 类型以及 `AGENTS.md` 行数、字节预算与易变计数。测试数量以实际 `bun test` 输出为准。`test:ticket-graph-smoke` 使用真实 OpenTUI renderer 验证 frontier/reason/wave/review、canonical checkout 与 missing-state；`test:mock-e2e` 用本地 OpenAI 兼容假模型接真实隔离 `opencode serve`，零模型额度覆盖跨 location、`TowerSpawn model`/`TowerSpawnFrontier`、server kill/restart 恢复、`TowerMerge dryRun` 与 merge/teardown。模型驱动的 T1–T4、权限负向、packed 安装、restart 恢复、ticket-graph E2E 和最小真模型 smoke（`test:model-smoke`）脚本在源码仓库的 `scripts/e2e/`，使用说明见该目录的 `README.md`。ticket-graph E2E 于 2026-12-21 在 0.2.0 发布前重跑通过：primary 4 个 mission（含 stale-base rebase/re-review/merge）和 markdown importer 场景均完成 final review、关票与 teardown，evidence 在 `.spike/ticket-graph-e2e/evidence.json`。
 
 ## 发布（维护者）
 
@@ -241,7 +267,7 @@ npm 侧使用 GitHub Actions Trusted Publishing（OIDC），不需要在仓库�
 
 发布后核验注意：npm 接受上传并输出 `+ opencode-tower@<version>` 后，registry 索引与 CDN 仍有 1 到 2 分钟的异步处理期（日志提示 `may take a few minutes to become available`），这期间查询版本可能仍返回旧版。确认 workflow 全绿且 publish 日志有该版本行后，用 `npm view opencode-tower version --prefer-online` 或直接轮询 `https://registry.npmjs.org/opencode-tower` 的 `dist-tags.latest` 等它变为目标版本；不要因暂未查到就重跑发布（npm 同版本号不可覆盖）。确认版本后可再用 `npm pack opencode-tower@<version>` 下载线上包核对文件清单。
 
-`.github/workflows/compat.yml` 每天定时（也可手动触发）检查 npm 上 `@opencode/plugin` 与 `@opencode/theme` 的最新版：有新版（含纯 patch 落后）时在 CI 工作区升级到 latest 并跑 `typecheck`、`bun test` 和两个 smoke；纯 patch 落后只测试不开票，只有版本查询失败、测试失败或跨 minor/major 落后才创建/更新带 `compat` label 的对应标题 issue（已存在时更新 body 而非每天追加评论）；检查通过且无跨 minor/major 落后时自动关闭 `[compat] OpenCode dependency baseline is outdated` 旧 issue。运行时若 OpenCode 版本超出已测试的 2.6.x，插件启动只打一条 `[tower]` 警告（不阻止启动），`/tower status` 也会显示 `warning:` 行。
+`.github/workflows/compat.yml` 每天定时（也可手动触发）检查 npm 上 `@opencode/plugin` 与 `@opencode/theme` 的最新版：有新版（含纯 patch 落后）时在 CI 工作区升级到 latest 并跑 `typecheck`、`bun test` 和两个 smoke；之后始终安装最新 `@opencode/cli` 到 runner 临时目录，设置 `OPENCODE_EXE` 跑 `test:mock-e2e`。纯 patch 落后只测试不开票，只有版本查询失败、测试失败、最新 host 检查失败或跨 minor/major 落后才创建/更新带 `compat` label 的对应标题 issue（已存在时更新 body 而非每天追加评论）；检查通过且无跨 minor/major 落后时，自动关闭 baseline 以及 `[compat] OpenCode latest host breaks Tower mock-e2e`、`[compat] OpenCode latest host check failed` 旧 issue。运行时若 OpenCode 低于 `>=2.6.7` 的 2.x 基线、跨 major 或版本无法识别，插件启动只打一条 `[tower]` 警告（不阻止启动），`/tower status` 也会显示 `warning:` 行。
 
 ## 已知边界
 
@@ -251,7 +277,7 @@ npm 侧使用 GitHub Actions Trusted Publishing（OIDC），不需要在仓库�
 - build mission 只有 Tower 发起的无冲突 rebase 才记录 review waiver（可链式 A→B→C 豁免重审）；冲突、worker 手工 rebase、rebase 后新提交或手工改 branch tip 都不会豁免，仍需重新 review。
 - worker/reviewer 默认继承 Tower 当前模型；可用插件 options `workerModel`/`reviewerModel` 按角色指定模型（含可选 `variant`），没有 model pool。
 - inbox 是精简本地版：`.tower/comms/inbox/*.json` 只支持 active roster 成员（tower/worker/reviewer/final reviewer）经 `TowerSend` 发给 controller，subject/body 分别限制 200/4000 字符，controller 用 `TowerMission action:"inbox"/"inbox-ack"` 读取与确认（inbox 列表最多返回最近 50 条，total/unread 为全量计数）；没有跨 workspace、广播、消息线程或自动唤醒（仅 best-effort `notifyTower`，通知正文截断到 500 字符）。`TowerFinding` 只把结构化 finding 写到 `.tower/comms/findings/*.json` 并写日志（文本字段上限 4000 字符），不写 inbox、不通知、不自动建 mission。review 历史只保留每轮完成的 review，reviewer brief 最多带最近 5 轮。`TowerMission action:"steer"` 仍通过 `delivery:"steer"` 注入当前 worker/reviewer 的下一步执行。
-- TUI 面板只读；没有 GUI part。
+- TUI 面板与 Desktop 后台子 Agent 看板均只读；桌面 GUI 没有写操作或停止按钮。
 - 并发上限按 active mission 数计算，默认 `maxRunning: 4`，可按插件 options 调整；没有 worker model pool 或跨 workspace 限流。
 - 重启后不会自动恢复 worker，需要显式 `resume`；reconcile 巡检只会在 owner 空闲时两 tick 确认 gap 后唤醒 owner，不直接恢复 worker。
 - 自动唤醒失败退避只按消息文本分类 provider overload/quota（含 `retry-after` / `retryAfterMs`）；owner 的 `session.execution.succeeded`、下一次成功唤醒或状态推进操作会清除 backoff。

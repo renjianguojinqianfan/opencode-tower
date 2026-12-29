@@ -1,6 +1,6 @@
 {
   "name": "opencode-tower",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "OpenCode V2 multi-agent Tower mode: isolated worktrees, independent review, merge gates, and an optional ticket-graph runtime.",
   "keywords": [
     "opencode",
@@ -22,17 +22,20 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./tui": "./src/tui.tsx"
+    "./tui": "./src/tui.tsx",
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "src",
+    "gui",
     "docs/ticket-graph.md",
     "docs/work-item-importer.md",
     "docs/examples",
     "NOTICE"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit && node scripts/check-agents.mjs",
+    "typecheck": "tsc --noEmit && tsc -p gui/tsconfig.json && node scripts/check-agents.mjs",
     "test": "bun test",
     "test:local-load": "node scripts/local-load.mjs",
     "test:tui-smoke": "bun scripts/tui-smoke.mjs",

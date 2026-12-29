@@ -2,6 +2,24 @@
 
 本文件记录 `opencode-tower` 的版本变化。日期使用 UTC。
 
+## 0.4.0 (2026-12-30)
+
+相对 `0.3.0`。运行时最低基线放宽为 `>=2.6.7` 的 OpenCode 2.x。
+
+### Added
+
+- 新增 `./rpc` 契约导出与 server 只读 `snapshot` RPC：返回后台子 Agent 卡片 DTO，错误为 `snapshot_failed`，卸载/重载时 dispose。
+- 新增 `./gui-experimental` 桌面 GUI 只读「后台 Agent」看板：`plugin.toml` contract `1.22`、仅 `server-rpc` 能力、A 卡片网格样式、`N 运行中 · M 已完成` 分开计数，点卡片通过 `Tabs.Open` 打开子 Agent 会话；无写操作、无停止按钮。
+
+### Changed
+
+- `typecheck` 纳入 `tsc -p gui/tsconfig.json`，npm `files` 包含 `gui`。
+- OpenCode 运行时版本基线从仅 `2.6.x` 放宽为 `>=2.6.7` 的 `2.x`；低于基线、跨 major 或无法解析时只告警不阻断。
+
+### CI
+
+- 每日 `compat.yml` 始终安装最新 `@opencode/cli` 二进制并运行 `test:mock-e2e` 宿主级自动检查；按标题维护并自动关闭对应 host compatibility issue。
+
 ## 0.3.0 (2026-12-25)
 
 相对 `0.2.0`。需要 OpenCode 2.6.x 与 `@opencode/plugin` `^2.6.7`（运行时 OpenCode 超出 `2.6.x` 只告警不阻止启动）。

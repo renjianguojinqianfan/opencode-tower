@@ -51,6 +51,27 @@ jobs:
       - name: Ticket-graph smoke
         run: bun run test:ticket-graph-smoke
 
+      - name: Install latest OpenCode CLI for host E2E
+        id: host-cli
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/opencode-cli-latest" @opencode/cli@latest
+          BIN="$RUNNER_TEMP/opencode-cli-latest/node_modules/.bin/opencode"
+          test -x "$BIN"
+          "$BIN" --version
+          VER=$("$BIN" --version | awk '{print $NF}')
+          echo "OPENCODE_EXE=$BIN" >> "$GITHUB_ENV"
+          echo "LATEST_CLI_VERSION=$VER" >> "$GITHUB_ENV"
+
+      - name: Host mock E2E against latest OpenCode
+        id: host-e2e
+        timeout-minutes: 8
+        env:
+          TOWER_MOCK_EVIDENCE_DIR: ${{ runner.temp }}/mock-e2e-evidence
+          TOWER_MOCK_E2E_TIMEOUT_MS: "300000"
+        run: bun run test:mock-e2e
+
       - name: Report compat issue
         if: failure() || steps.versions.outputs.cross_minor == 'true'
         env:
@@ -64,12 +85,21 @@ jobs:
           BASELINE_THEME: ${{ steps.versions.outputs.baseline_theme }}
           LATEST_PLUGIN: ${{ steps.versions.outputs.latest_plugin }}
           LATEST_THEME: ${{ steps.versions.outputs.latest_theme }}
+          HOST_E2E_OUTCOME: ${{ steps.host-e2e.outcome }}
+          HOST_CLI_OUTCOME: ${{ steps.host-cli.outcome }}
+          LATEST_CLI_VERSION: ${{ env.LATEST_CLI_VERSION }}
         run: |
           set -euo pipefail
 
           if [ "$VERSIONS_OUTCOME" = "failure" ]; then
             TITLE="[compat] OpenCode version check failed"
             SUMMARY="Could not query npm for the latest @opencode/plugin/@opencode/theme versions."
+          elif [ "$HOST_CLI_OUTCOME" = "failure" ]; then
+            TITLE="[compat] OpenCode latest host check failed"
+            SUMMARY="Could not install or run the latest OpenCode CLI (@opencode/cli@latest)."
+          elif [ "$HOST_E2E_OUTCOME" = "failure" ]; then
+            TITLE="[compat] OpenCode latest host breaks Tower mock-e2e"
+            SUMMARY="Tower failed test:mock-e2e against the latest OpenCode CLI (${LATEST_CLI_VERSION:-unknown})."
           elif [ "$JOB_STATUS" = "failure" ] && [ "$OUTDATED" = "true" ] && [ "$UPGRADE_OUTCOME" = "success" ]; then
             TITLE="[compat] OpenCode latest breaks Tower"
             SUMMARY="Testing against the latest @opencode/plugin/@opencode/theme failed."
@@ -90,12 +120,13 @@ jobs:
           - Workflow run: ${RUN_URL}
           - Latest @opencode/plugin: ${LATEST_PLUGIN:-unknown}
           - Latest @opencode/theme: ${LATEST_THEME:-unknown}
+          - Latest OpenCode CLI tested: ${LATEST_CLI_VERSION:-unknown}
           - Baseline @opencode/plugin: ${BASELINE_PLUGIN:-unknown}
           - Baseline @opencode/theme: ${BASELINE_THEME:-unknown}
 
           Next steps:
           1. Bump @opencode/plugin and @opencode/theme in package.json to the latest versions and run bun install.
-          2. Run bun run typecheck, bun test, bun run test:tui-smoke, and bun run test:ticket-graph-smoke locally.
+          2. Run OPENCODE_EXE=<opencode binary> bun run test:mock-e2e, plus bun run typecheck, bun test, bun run test:tui-smoke, and bun run test:ticket-graph-smoke locally.
           3. Fix any incompatibilities, commit, and publish a release.
           EOF
           )
@@ -125,3 +156,13 @@ jobs:
           if [ -n "$STALE" ]; then
             gh issue close "$STALE" --comment "Declared baseline no longer lags behind on minor/major and checks pass; closing automatically."
           fi
+
+          for TITLE_TO_CLOSE in \
+            "[compat] OpenCode latest host breaks Tower mock-e2e" \
+            "[compat] OpenCode latest host check failed"; do
+            HOST_ISSUE=$(gh issue list --label compat --state open --limit 100 --json number,title \
+              | node -e 'const fs=require("fs");const title=process.argv[1];const list=JSON.parse(fs.readFileSync(0,"utf8"));const hit=list.find((issue)=>issue.title===title);if(hit)console.log(hit.number);' "$TITLE_TO_CLOSE")
+            if [ -n "$HOST_ISSUE" ]; then
+              gh issue close "$HOST_ISSUE" --comment "Latest OpenCode host checks pass; closing automatically."
+            fi
+          done

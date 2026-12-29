@@ -38,7 +38,7 @@ async function repository(): Promise<string> {
   return dir;
 }
 
-async function load(options: Record<string, unknown> = {}, version = "2.6.7") {
+async function load(options: Record<string, unknown> = {}, version = "2.6.7", enable = true) {
   const dir = await repository();
   const tools = new Map<string, { execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }> }>();
   const commands = new Map<string, { execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void> }>();
@@ -76,10 +76,31 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.7") {
     permissions?: unknown;
   }> = [];
   let sessionCount = 0;
+  type RpcDefinition = { id: string; methods: Record<string, unknown>; events: Record<string, unknown> };
+  type RpcHandler = (
+    input: unknown,
+    context: { error: (name: string, message: string, data: unknown) => unknown },
+  ) => Promise<unknown>;
+  let rpcDefinition: RpcDefinition | undefined;
+  let rpcHandlers: Record<string, RpcHandler> | undefined;
+  let rpcDisposeCalls = 0;
+  const rpc = Object.assign(async () => ({}), {
+    register: async (definition: RpcDefinition, handlers: Record<string, RpcHandler>) => {
+      rpcDefinition = definition;
+      rpcHandlers = handlers;
+      return {
+        dispose: async () => {
+          rpcDisposeCalls += 1;
+        },
+        events: { emit: async () => undefined },
+      };
+    },
+  });
   const context = {
     app: { version },
     location: { directory: dir, project: { canonical: dir, id: "project" } },
     options,
+    rpc,
     tool: {
       transform: async (apply: (editor: { add: (tool: never) => void }) => void) => apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
       hook: async (name: string, handler: (event: ToolBeforeEvent) => Promise<void>) => {
@@ -135,7 +156,7 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.7") {
   };
   expect("skill" in context).toBe(false);
   const cleanup = await plugin.setup(context as never);
-  await commands.get("tower")!.execute({ sessionID: "ses_tower", prompt: { text: "on" } });
+  if (enable) await commands.get("tower")!.execute({ sessionID: "ses_tower", prompt: { text: "on" } });
   const runContext = async (sessionID: string, toolNames: string[]): Promise<ContextEvent> => {
     const event: ContextEvent = {
       sessionID,
@@ -164,14 +185,49 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.7") {
       contextMessages = messages;
     },
     emitEvent,
-    cleanup: () => {
+    rpc: {
+      get definition() {
+        return rpcDefinition;
+      },
+      get handlers() {
+        return rpcHandlers;
+      },
+      disposeCalls: () => rpcDisposeCalls,
+    },
+    cleanup: async () => {
       eventClosed = true;
       eventNotify?.();
       eventNotify = undefined;
-      if (typeof cleanup === "function") cleanup();
+      if (typeof cleanup === "function") await cleanup();
     },
   };
 }
+
+test("server plugin registers only the read-only snapshot RPC and disposes it on cleanup", async () => {
+  const loaded = await load({}, "2.6.7", false);
+  try {
+    expect(loaded.rpc.definition?.id).toBe("tower");
+    expect(Object.keys(loaded.rpc.definition?.methods ?? {})).toEqual(["snapshot"]);
+    expect(loaded.rpc.definition?.events).toEqual({});
+
+    const snapshotHandler = loaded.rpc.handlers?.snapshot;
+    expect(snapshotHandler).toBeDefined();
+    const snapshot = await snapshotHandler!({}, {
+      error: (name, message) => ({ name, message }),
+    });
+    expect(snapshot).toEqual({
+      canonical: loaded.dir,
+      commsDir: join(loaded.dir, ".tower", "comms"),
+      mode: "off",
+      generatedAt: expect.any(Number),
+      agents: [],
+    });
+    expect(loaded.rpc.disposeCalls()).toBe(0);
+  } finally {
+    await loaded.cleanup();
+  }
+  expect(loaded.rpc.disposeCalls()).toBe(1);
+}, 30000);
 
 test("execute.before blocks destructive shell commands while Tower is on", async () => {
   const loaded = await load();
@@ -408,22 +464,22 @@ test("server plugin warns on untested OpenCode version and surfaces it in /tower
   };
   console.log = () => undefined;
   try {
-    const loaded = await load({}, "2.7.0");
+    const loaded = await load({}, "3.0.0");
     try {
       expect(
         warns.some(
           (line) =>
             line.startsWith("[tower]") &&
-            line.includes("2.7.0") &&
-            line.includes("2.6.x") &&
+            line.includes("3.0.0") &&
+            line.includes(">=2.6.7") &&
             line.includes("2.6.7"),
         ),
       ).toBe(true);
 
       await loaded.commands.get("tower")!.execute({ sessionID: "ses_tower", prompt: { text: "status" } });
       const output = loaded.syntheticTexts.at(-1) ?? "";
-      expect(output).toContain("warning: OpenCode 2.7.0 is outside the tested 2.6.x range");
-      expect(output).toContain('"runtimeWarning": "OpenCode 2.7.0 is outside the tested 2.6.x range');
+      expect(output).toContain("warning: OpenCode 3.0.0 is outside the supported >=2.6.7");
+      expect(output).toContain('"runtimeWarning": "OpenCode 3.0.0 is outside the supported >=2.6.7');
     } finally {
       await loaded.cleanup();
     }
@@ -433,7 +489,7 @@ test("server plugin warns on untested OpenCode version and surfaces it in /tower
   }
 }, 30000);
 
-test("server plugin does not warn on the tested OpenCode version", async () => {
+test("server plugin does not warn on supported 2.x OpenCode versions", async () => {
   const warns: string[] = [];
   const originalWarn = console.warn;
   const originalLog = console.log;
@@ -442,11 +498,14 @@ test("server plugin does not warn on the tested OpenCode version", async () => {
   };
   console.log = () => undefined;
   try {
-    const loaded = await load({}, "2.6.7");
-    try {
-      expect(warns.filter((line) => line.startsWith("[tower]"))).toEqual([]);
-    } finally {
-      await loaded.cleanup();
+    for (const version of ["2.6.7", "2.7.0", "2.8.1"]) {
+      warns.length = 0;
+      const loaded = await load({}, version);
+      try {
+        expect(warns.filter((line) => line.startsWith("[tower]"))).toEqual([]);
+      } finally {
+        await loaded.cleanup();
+      }
     }
   } finally {
     console.warn = originalWarn;
