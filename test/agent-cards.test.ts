@@ -2,6 +2,9 @@ import { describe, expect, test } from "bun:test";
 import {
   buildAgentCards,
   collectAgentsSnapshot,
+  MAX_TRACKED_AGENT_CARDS,
+  runSnapshotHandler,
+  SESSION_GET_CONCURRENCY,
   type AgentSessionInfo,
   type AgentStorePort,
 } from "../src/agent-cards";
@@ -61,6 +64,30 @@ describe("buildAgentCards", () => {
     expect(cards[2]?.variant).toBeNull();
   });
 
+  test("historical final reviewers keep their own target and do not inherit the latest final review", () => {
+    const cards = buildAgentCards({
+      roster: {
+        ses_final_old: rosterEntry({ role: "reviewer", mission: null, status: "released" }),
+        ses_final_new: rosterEntry({ role: "reviewer", mission: null, status: "released" }),
+      },
+      missions: [],
+      reviews: [],
+      finalReview: {
+        reviewerSessionID: "ses_final_new",
+        target: "branch-b",
+        status: "clean",
+        reviewedAt: new Date(NOW - 1000).toISOString(),
+      },
+      sessions: {
+        ses_final_old: session({ title: "Tower final review branch-a", outcome: undefined }),
+        ses_final_new: session({ title: "Tower final review branch-b", outcome: "succeeded" }),
+      },
+      now: NOW,
+    });
+    expect(cards[0]).toMatchObject({ sessionID: "ses_final_old", title: "final review: branch-a", state: "stopped" });
+    expect(cards[1]).toMatchObject({ sessionID: "ses_final_new", title: "final review: branch-b", state: "done" });
+  });
+
   test("running vs done vs fail vs stopped mapping never treats idle/pause as done", () => {
     const mk = (sid: string, entry: Partial<RosterEntry>, info: Partial<AgentSessionInfo> | null) => ({
       roster: { [sid]: rosterEntry({ role: "worker", ...entry }) },
@@ -70,6 +97,7 @@ describe("buildAgentCards", () => {
     const cases: Array<[string, ReturnType<typeof mk>, string]> = [
       ["running", mk("s1", { status: "active" }, session({ outcome: undefined, time: { created: NOW - 50_000, updated: NOW - 1000, busy: NOW - 18_000 } })), "run"],
       ["done-outcome", mk("s2", { status: "released" }, session({ outcome: "succeeded" })), "done"],
+      ["active-outcome-without-delivery", mk("s2b", { status: "active" }, session({ outcome: "succeeded" })), "stopped"],
       ["idle-without-complete", mk("s3", { status: "released", lifecycle: "idle-without-complete" }, session({ outcome: "succeeded" })), "stopped"],
       ["idle-without-review", mk("s4", { role: "reviewer", status: "released", lifecycle: "idle-without-review" }, session({ outcome: "succeeded" })), "stopped"],
       ["paused", mk("s5", { status: "released", lifecycle: "paused" }, session({ outcome: undefined })), "stopped"],
@@ -89,6 +117,20 @@ describe("buildAgentCards", () => {
       });
       expect(`${label}:${card?.state}`).toBe(`${label}:${expected}`);
       if (label === "session-missing") expect(card?.statusNote).toContain("会话查询失败");
+      if (label === "active-outcome-without-delivery") expect(card?.statusNote).toContain("尚未交付");
+    }
+  });
+
+  test("worker completion requires a terminal mission or released success", () => {
+    for (const status of ["completed", "merged"] as const) {
+      const [card] = buildAgentCards({
+        roster: { w: rosterEntry({ role: "worker", status: "active" }) },
+        missions: [{ id: "M1", title: "任务", status, branch: "feat/x" }],
+        reviews: [],
+        sessions: { w: session({ outcome: "succeeded" }) },
+        now: NOW,
+      });
+      expect(card?.state).toBe("done");
     }
   });
 
@@ -159,6 +201,92 @@ describe("collectAgentsSnapshot", () => {
       },
     };
   }
+
+  test("bounds roster history, prioritizes active cards and limits session concurrency", async () => {
+    const roster: Record<string, RosterEntry> = {
+      rev_old: { role: "reviewer", mission: "M_old", status: "released" },
+    };
+    for (let i = 0; i < 79; i++) roster[`hist_${i}`] = { role: "worker", mission: `M_hist_${i}`, status: "released" };
+    roster.rev_active = { role: "reviewer", mission: "M_active", status: "active" };
+    roster.w_active_1 = { role: "worker", mission: "M_active_1", status: "active" };
+    roster.w_active_2 = { role: "worker", mission: "M_active_2", status: "active" };
+    const state: TowerState = {
+      version: 1,
+      base: "main",
+      ownerSessionID: "owner",
+      mode: "on",
+      missions: [],
+      roster,
+      reviews: {},
+    };
+    const historyCalls: string[] = [];
+    const reviewCalls: string[] = [];
+    let missionListCalls = 0;
+    const store: AgentStorePort = {
+      ...fakeStore(state),
+      async listMissions() {
+        missionListCalls++;
+        return [];
+      },
+      async listReviewHistory(id) {
+        historyCalls.push(id);
+        return [];
+      },
+      async readReview(id) {
+        reviewCalls.push(id);
+        return undefined;
+      },
+    };
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const sessionCalls: string[] = [];
+    const snap = await collectAgentsSnapshot(store, async (sessionID) => {
+      sessionCalls.push(sessionID);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      inFlight--;
+      return session({ outcome: undefined });
+    }, NOW);
+
+    expect(snap.agents).toHaveLength(MAX_TRACKED_AGENT_CARDS);
+    const ids = new Set(snap.agents.map((card) => card.sessionID));
+    expect(ids.has("rev_active")).toBe(true);
+    expect(ids.has("w_active_1")).toBe(true);
+    expect(ids.has("w_active_2")).toBe(true);
+    expect(ids.has("hist_78")).toBe(true);
+    expect(ids.has("hist_22")).toBe(true);
+    expect(ids.has("hist_21")).toBe(false);
+    expect(ids.has("rev_old")).toBe(false);
+    expect(sessionCalls).toHaveLength(MAX_TRACKED_AGENT_CARDS);
+    expect(maxInFlight).toBeLessThanOrEqual(SESSION_GET_CONCURRENCY);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(historyCalls).toEqual(["M_active"]);
+    expect(reviewCalls).toEqual(["M_active"]);
+    expect(missionListCalls).toBe(1);
+  });
+
+  test("snapshot handler wrapper returns structured failures and normal snapshots", async () => {
+    const failingStore: AgentStorePort = {
+      ...fakeStore(undefined),
+      async readState() {
+        throw new Error("boom");
+      },
+    };
+    const failed = await runSnapshotHandler(failingStore, async () => session(), {
+      error: (type, message, data) => ({ type, message, data }),
+    });
+    expect(failed).toMatchObject({
+      type: "snapshot_failed",
+      data: { reason: "boom" },
+    });
+    if (!("canonical" in failed)) expect(failed.message).toContain("boom");
+
+    const snap = await runSnapshotHandler(fakeStore(undefined), async () => session(), {
+      error: (type, message, data) => ({ type, message, data }),
+    });
+    expect(isTowerAgentsSnapshot(snap)).toBe(true);
+  });
 
   test("propagates readState failures so the snapshot handler can return snapshot_failed", async () => {
     const store = fakeStore(undefined);

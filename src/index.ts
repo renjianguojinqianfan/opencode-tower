@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin";
 import { resolve } from "node:path";
-import { collectAgentsSnapshot } from "./agent-cards";
+import { runSnapshotHandler } from "./agent-cards";
 import { runTowerCommand } from "./command";
 import { createGitPort } from "./git";
 import {
@@ -278,14 +278,8 @@ export default Plugin.define({
 
     // Read-only desktop board RPC. Only reads canonical comms and session info; no write RPC is exposed.
     const rpcRegistration = await ctx.rpc.register(TowerRpc, {
-      snapshot: async (_input, context) => {
-        try {
-          return await collectAgentsSnapshot(store, (sessionID) => ctx.session.get({ sessionID }), Date.now());
-        } catch (cause) {
-          const reason = cause instanceof Error ? cause.message : String(cause);
-          return context.error("snapshot_failed", `读取 Tower 子 Agent 失败: ${reason.slice(0, 240)}`, { reason });
-        }
-      },
+      snapshot: async (_input, context) =>
+        runSnapshotHandler(store, (sessionID) => ctx.session.get({ sessionID }), context),
     });
 
     await registerTowerTools(ctx, { mission, store });

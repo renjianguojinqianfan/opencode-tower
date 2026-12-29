@@ -157,6 +157,14 @@ jobs:
             gh issue close "$STALE" --comment "Declared baseline no longer lags behind on minor/major and checks pass; closing automatically."
           fi
 
+      - name: Close recovered host issues after successful host checks
+        if: always() && steps.host-cli.outcome == 'success' && steps.host-e2e.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
           for TITLE_TO_CLOSE in \
             "[compat] OpenCode latest host breaks Tower mock-e2e" \
             "[compat] OpenCode latest host check failed"; do

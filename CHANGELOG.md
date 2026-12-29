@@ -18,7 +18,7 @@
 
 ### CI
 
-- 每日 `compat.yml` 始终安装最新 `@opencode/cli` 二进制并运行 `test:mock-e2e` 宿主级自动检查；按标题维护并自动关闭对应 host compatibility issue。
+- 每日 `compat.yml` 在前置基线检查（typecheck/test/两个 smoke）成功后，不受 `outdated` 限制，安装最新 `@opencode/cli` 二进制并运行 `test:mock-e2e` 宿主级自动检查；按标题维护 host compatibility issue，并在本次 host-cli 与 host-e2e 均成功时独立关闭已恢复的 host issue。
 
 ## 0.3.0 (2026-12-25)
 

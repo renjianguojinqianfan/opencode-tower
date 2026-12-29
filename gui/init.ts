@@ -1,6 +1,7 @@
 import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 import {
+  applyPanelDirectory,
   assignSerials,
   beginFetch,
   completeFetch,
@@ -35,6 +36,7 @@ export default plugin.defineWindow((ctx) => {
   let stopped = false;
   let activeDir = "";
   let canonicalDir = "";
+  let bootStarted = false;
   let fetchState = initialFetchState();
   let serialState = initialSerialState();
   let eventDebounce: TaskHandle | null = null;
@@ -64,20 +66,20 @@ export default plugin.defineWindow((ctx) => {
 
   async function refresh(source: FetchSource): Promise<void> {
     if (stopped) return;
+    const directory = canonicalDir || activeDir;
+    if (!directory) return;
     const began = beginFetch(fetchState, source);
     fetchState = began.state;
     if (began.seq === null) return;
     const seq = began.seq;
     notifyChange();
 
-    const directory = fetchState.snapshot?.canonical || canonicalDir || activeDir;
     let parsed: SnapshotParseResult;
     try {
       if (!Server.IsLive()) {
         parsed = { ok: false, message: "Server 未连接（当前不是 live server）", errorType: "offline" };
       } else {
-        const options = directory ? { directory, timeout: 10 } : { timeout: 10 };
-        const res = await Server.RpcAsync<{ output: unknown }, Record<string, never>>("tower", "snapshot", {}, options);
+        const res = await Server.RpcAsync<{ output: unknown }, Record<string, never>>("tower", "snapshot", {}, { directory, timeout: 10 });
         parsed = parseSnapshotResponse(res);
       }
     } catch (cause) {
@@ -153,7 +155,24 @@ export default plugin.defineWindow((ctx) => {
     id: "main",
     title: "后台 Agent",
     render: (view, props) => {
-      if (props.directory && (props.active || !activeDir)) activeDir = props.directory;
+      const panel = applyPanelDirectory({
+        activeDir,
+        canonicalDir,
+        fetchState,
+        bootStarted,
+        directory: props.directory,
+        active: props.active,
+      });
+      activeDir = panel.activeDir;
+      canonicalDir = panel.canonicalDir;
+      fetchState = panel.fetchState;
+      bootStarted = panel.bootStarted;
+      if (panel.shouldFetch) {
+        const source: FetchSource = panel.shouldStartBoot ? "boot" : "event";
+        task.defer(() => {
+          void refresh(source);
+        });
+      }
       const live = Server.IsLive();
       const cols = gridColumns(props.width);
       const now = Date.now();
@@ -234,5 +253,4 @@ export default plugin.defineWindow((ctx) => {
     }
   });
 
-  task.spawn(() => refresh("boot"));
 });

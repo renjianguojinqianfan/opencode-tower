@@ -30,6 +30,62 @@ export interface FetchViewState {
   inFlight: boolean;
 }
 
+export interface PanelDirectoryInput {
+  activeDir: string;
+  canonicalDir: string;
+  fetchState: FetchViewState;
+  bootStarted: boolean;
+  directory: string;
+  active: boolean;
+}
+
+export interface PanelDirectoryUpdate {
+  activeDir: string;
+  canonicalDir: string;
+  fetchState: FetchViewState;
+  bootStarted: boolean;
+  resetSnapshot: boolean;
+  shouldStartBoot: boolean;
+  shouldFetch: boolean;
+}
+
+export function applyPanelDirectory(input: PanelDirectoryInput): PanelDirectoryUpdate {
+  const unchanged: PanelDirectoryUpdate = {
+    activeDir: input.activeDir,
+    canonicalDir: input.canonicalDir,
+    fetchState: input.fetchState,
+    bootStarted: input.bootStarted,
+    resetSnapshot: false,
+    shouldStartBoot: false,
+    shouldFetch: false,
+  };
+  if (!input.directory || input.directory === input.activeDir) return unchanged;
+  if (input.activeDir && !input.active) return unchanged;
+
+  if (!input.activeDir) {
+    const shouldStartBoot = !input.bootStarted;
+    return {
+      ...unchanged,
+      activeDir: input.directory,
+      bootStarted: input.bootStarted || shouldStartBoot,
+      shouldStartBoot,
+      shouldFetch: shouldStartBoot,
+    };
+  }
+
+  return {
+    ...unchanged,
+    activeDir: input.directory,
+    canonicalDir: "",
+    fetchState: {
+      ...initialFetchState(),
+      latestSeq: input.fetchState.latestSeq + 1,
+    },
+    resetSnapshot: true,
+    shouldFetch: true,
+  };
+}
+
 const STATE_VIEW = {
   run: { label: "运行中", glyph: "●", token: "status-info" },
   done: { label: "完成", glyph: "✓", token: "status-success" },

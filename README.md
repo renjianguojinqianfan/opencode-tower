@@ -46,7 +46,7 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 - 最低支持基线为 OpenCode `>=2.6.7` 的 `2.x`；`@opencode/plugin` 类型与 `@opencode/theme` 仍按 2.6.7。
 - `package.json` 的 `@opencode/plugin` 依赖是 `^2.6.7`，允许后续 2.x。低于 2.6.7、非 2.x（如 3.x）或无法解析的运行时版本只告警，不阻止启动；跨 major 升级后需重跑 typecheck / tests / E2E 再声明兼容。
 - `bun.lock` 只固定本仓库 `bun install` 的精确解析（当前 2.6.7），用于本地/CI 复现；它不是使用方的版本限制，也不代表插件只能跑 2.6.7。
-- 当前已在真实 OpenCode 2.6.7（基线）与 2.7.0 上跑过验证（2.7.0 实跑了 `test:mock-e2e` 与命令/工具冒烟）；`compat.yml` 每日还会安装 npm latest OpenCode CLI 并自动跑 `test:mock-e2e`。
+- 当前已在真实 OpenCode 2.6.7（基线）与 2.7.0 上跑过验证（2.7.0 实跑了 `test:mock-e2e` 与命令/工具冒烟）；`compat.yml` 每日还会在前置基线检查成功后安装 npm latest OpenCode CLI 并自动跑 `test:mock-e2e`。
 - 需要 Git 在 `PATH` 上。
 - 目标目录必须是 git 仓库，且当前 checkout 在本地 base branch 上。`/tower <base>` 或 `/tower on <base>` 要求 base 已是本地 branch；当前不会自动 `git init` 或创建缺失 branch。
 - Windows 路径含空格、反斜杠、CRLF 已覆盖。
@@ -198,7 +198,7 @@ TUI part 提供状态面板：
 - 数据来自 canonical `.tower/comms` 的 `roster`（只取 `worker`/`reviewer`，不含 owner）并结合 `ctx.session.get`。`roster` 的 `released` 不等于完成：idle 未交付、pause、abandon、中断归为「已停止」并在 tooltip 写明原因；意外死亡/执行失败为「失败」。会话已删除或查询失败时保守显示为未在运行。
 - 卡片 `run` 状态按 `roster active` 且 `time.busy > idle` 展示，只用于 GUI，不参与 Tower 的 `loadedAt` 判活与救援规则。运行中耗时按最近一次执行开始时间计算，文字本地每秒刷新，不额外打 RPC。
 - 面板纯只读：server 只注册 `snapshot` 一个只读方法，异常返回声明的 `snapshot_failed`，没有写 RPC 或停止按钮。点卡片通过宿主 `Tabs.Open` 打开/聚焦该子 Agent 会话标签页查看完整对话。
-- 右上角「刷新」可手动重拉；监听 `session.` 事件后防抖自动刷新，并有 15 秒低频兜底轮询和断线重连拉取。初始请求使用面板 `props.directory` 作为 location，拿到快照后固定使用快照中的 `canonical` 目录请求，确保 `.tower` 数据始终读 canonical。
+- 右上角「刷新」可手动重拉；监听 `session.` 事件后防抖自动刷新，并有 15 秒低频兜底轮询和断线重连拉取。首次请求只在面板提供非空 `props.directory` 后发起；拿到快照后固定使用快照中的 `canonical` 目录请求，确保 `.tower` 数据始终读 canonical。active 面板切换到另一个项目时会清空旧快照与 canonical，并用新目录重新拉取。
 
 双端一次安装时，把插件写进 `opencode.json(c)` 的 `plugins`（全局或项目配置），不要写进 `cli.json`：`cli.json` 的 `plugins` 只给纯 TUI/CLI-only 插件；混合包里的 `./tui` 由 CLI 自动跟随 server 加载。本地目录示例：
 
@@ -267,7 +267,7 @@ npm 侧使用 GitHub Actions Trusted Publishing（OIDC），不需要在仓库�
 
 发布后核验注意：npm 接受上传并输出 `+ opencode-tower@<version>` 后，registry 索引与 CDN 仍有 1 到 2 分钟的异步处理期（日志提示 `may take a few minutes to become available`），这期间查询版本可能仍返回旧版。确认 workflow 全绿且 publish 日志有该版本行后，用 `npm view opencode-tower version --prefer-online` 或直接轮询 `https://registry.npmjs.org/opencode-tower` 的 `dist-tags.latest` 等它变为目标版本；不要因暂未查到就重跑发布（npm 同版本号不可覆盖）。确认版本后可再用 `npm pack opencode-tower@<version>` 下载线上包核对文件清单。
 
-`.github/workflows/compat.yml` 每天定时（也可手动触发）检查 npm 上 `@opencode/plugin` 与 `@opencode/theme` 的最新版：有新版（含纯 patch 落后）时在 CI 工作区升级到 latest 并跑 `typecheck`、`bun test` 和两个 smoke；之后始终安装最新 `@opencode/cli` 到 runner 临时目录，设置 `OPENCODE_EXE` 跑 `test:mock-e2e`。纯 patch 落后只测试不开票，只有版本查询失败、测试失败、最新 host 检查失败或跨 minor/major 落后才创建/更新带 `compat` label 的对应标题 issue（已存在时更新 body 而非每天追加评论）；检查通过且无跨 minor/major 落后时，自动关闭 baseline 以及 `[compat] OpenCode latest host breaks Tower mock-e2e`、`[compat] OpenCode latest host check failed` 旧 issue。运行时若 OpenCode 低于 `>=2.6.7` 的 2.x 基线、跨 major 或版本无法识别，插件启动只打一条 `[tower]` 警告（不阻止启动），`/tower status` 也会显示 `warning:` 行。
+`.github/workflows/compat.yml` 每天定时（也可手动触发）检查 npm 上 `@opencode/plugin` 与 `@opencode/theme` 的最新版：有新版（含纯 patch 落后）时在 CI 工作区升级到 latest 并跑 `typecheck`、`bun test` 和两个 smoke；前置基线检查成功后，不受 `outdated` 限制，安装最新 `@opencode/cli` 到 runner 临时目录，设置 `OPENCODE_EXE` 跑 `test:mock-e2e`。纯 patch 落后只测试不开票，只有版本查询失败、测试失败、最新 host 检查失败或跨 minor/major 落后才创建/更新带 `compat` label 的对应标题 issue（已存在时更新 body 而非每天追加评论）；检查通过且无跨 minor/major 落后时自动关闭 baseline 旧 issue；两个 host issue 由独立 step 在本次 host-cli 与 host-e2e 均成功时关闭，即使 dependency `cross_minor == 'true'` 或其它基线检查失败也不会漏关。运行时若 OpenCode 低于 `>=2.6.7` 的 2.x 基线、跨 major 或版本无法识别，插件启动只打一条 `[tower]` 警告（不阻止启动），`/tower status` 也会显示 `warning:` 行。
 
 ## 已知边界
 

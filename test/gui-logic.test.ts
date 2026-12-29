@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { TowerAgentCard, TowerAgentsSnapshot } from "../gui/types";
 import {
+  applyPanelDirectory,
   assignSerials,
   beginFetch,
   completeFetch,
@@ -118,6 +119,87 @@ describe("gui logic formatting", () => {
   });
 });
 
+describe("panel directory initialization", () => {
+  test("waits for a non-empty panel directory before starting boot", () => {
+    const state = initialFetchState();
+    const waiting = applyPanelDirectory({
+      activeDir: "",
+      canonicalDir: "",
+      fetchState: state,
+      bootStarted: false,
+      directory: "",
+      active: true,
+    });
+    expect(waiting).toMatchObject({ activeDir: "", bootStarted: false, shouldStartBoot: false, shouldFetch: false });
+    expect(waiting.fetchState).toBe(state);
+  });
+
+  test("starts the first boot with the panel directory", () => {
+    const ready = applyPanelDirectory({
+      activeDir: "",
+      canonicalDir: "",
+      fetchState: initialFetchState(),
+      bootStarted: false,
+      directory: "E:\\repo-a",
+      active: true,
+    });
+    expect(ready).toMatchObject({
+      activeDir: "E:\\repo-a",
+      bootStarted: true,
+      shouldStartBoot: true,
+      shouldFetch: true,
+    });
+  });
+
+  test("switching active projects clears the old snapshot and makes in-flight responses stale", () => {
+    const snapA = snapshot([card({ sessionID: "a", state: "done", order: 0 })]);
+    let state = initialFetchState();
+    const loadedA = beginFetch(state, "boot");
+    state = completeFetch(loadedA.state, loadedA.seq!, { ok: true, snapshot: snapA }, 1000).state;
+    const oldRequest = beginFetch(state, "manual");
+    state = oldRequest.state;
+
+    const switched = applyPanelDirectory({
+      activeDir: "E:\\repo-a",
+      canonicalDir: snapA.canonical,
+      fetchState: state,
+      bootStarted: true,
+      directory: "E:\\repo-b",
+      active: true,
+    });
+    expect(switched).toMatchObject({
+      activeDir: "E:\\repo-b",
+      canonicalDir: "",
+      resetSnapshot: true,
+      shouldStartBoot: false,
+      shouldFetch: true,
+    });
+    expect(switched.fetchState.snapshot).toBeNull();
+    expect(switched.fetchState.latestSeq).toBe(state.latestSeq + 1);
+    expect(switched.fetchState.inFlight).toBe(false);
+
+    const newRequest = beginFetch(switched.fetchState, "event");
+    expect(newRequest.seq).toBe(state.latestSeq + 2);
+    const stale = completeFetch(newRequest.state, oldRequest.seq!, { ok: true, snapshot: snapA }, 2000);
+    expect(stale.applied).toBe(false);
+    expect(stale.state.snapshot).toBeNull();
+  });
+
+  test("an inactive background tab cannot overwrite the active directory", () => {
+    const state = initialFetchState();
+    const unchanged = applyPanelDirectory({
+      activeDir: "E:\\repo-a",
+      canonicalDir: "E:\\repo-a",
+      fetchState: state,
+      bootStarted: true,
+      directory: "E:\\repo-b",
+      active: false,
+    });
+    expect(unchanged).toMatchObject({ activeDir: "E:\\repo-a", canonicalDir: "E:\\repo-a", shouldFetch: false });
+    expect(unchanged.fetchState).toBe(state);
+  });
+});
+
 describe("parseSnapshotResponse and fetch state machine", () => {
   test("unwraps res.json.output and rejects unwrapped DTO", () => {
     const snap = snapshot([card({ sessionID: "a", state: "done", order: 0 })]);
@@ -132,6 +214,14 @@ describe("parseSnapshotResponse and fetch state machine", () => {
   test("handles HTTP errors, rpc error bodies and transport failures", () => {
     const e1 = parseSnapshotResponse({ ok: false, status: 400, json: { type: "snapshot_failed", message: "读取失败: bad json" }, text: "{}", error: "读取失败: bad json" });
     expect(e1).toEqual({ ok: false, message: "读取失败: bad json", errorType: "snapshot_failed" });
+
+    const unavailable = parseSnapshotResponse({
+      ok: false,
+      status: 400,
+      json: { type: "rpc.unavailable", message: "RPC is unavailable: tower" },
+      text: "{}",
+    });
+    expect(unavailable).toEqual({ ok: false, message: "RPC is unavailable: tower", errorType: "rpc.unavailable" });
 
     const e2 = parseSnapshotResponse({ ok: false, status: 0, text: "", error: "request timed out" });
     expect(e2.ok).toBe(false);

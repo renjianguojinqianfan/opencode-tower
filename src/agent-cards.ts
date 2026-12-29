@@ -10,6 +10,9 @@ export interface AgentStorePort {
   listReviewHistory(missionID: string): Promise<ReviewFile[]>;
 }
 
+export const MAX_TRACKED_AGENT_CARDS = 60;
+export const SESSION_GET_CONCURRENCY = 8;
+
 export interface AgentSessionInfo {
   title?: string;
   model?: { id?: string; providerID?: string; variant?: string };
@@ -73,6 +76,11 @@ function parseReviewRound(sessionTitle: string | undefined): number | null {
   return match && match[1] ? Number(match[1]) : null;
 }
 
+function historicalFinalReviewTarget(sessionTitle: string | undefined): string {
+  const prefix = "Tower final review ";
+  return sessionTitle?.startsWith(prefix) ? sessionTitle.slice(prefix.length).trim() : "";
+}
+
 function workerTitle(missionID: string | null, mission: AgentMissionInfo | undefined, sessionTitle: string | undefined): string {
   const missionTitle = mission?.title?.trim();
   let fallback = "";
@@ -105,6 +113,7 @@ export function buildAgentCards(input: BuildAgentCardsInput): TowerAgentCard[] {
     const info = input.sessions[sessionID] ?? null;
     const review = role === "reviewer" ? reviewBySession.get(sessionID) : undefined;
     const isFinalReview = role === "reviewer" && !review && !missionID;
+    const matchedFinalReview = isFinalReview && finalReview?.reviewerSessionID === sessionID ? finalReview : null;
 
     const round = review?.round ?? parseReviewRound(info?.title);
     let title: string;
@@ -114,9 +123,10 @@ export function buildAgentCards(input: BuildAgentCardsInput): TowerAgentCard[] {
       const prefix = isFinalReview || !missionID
         ? "final review"
         : `${missionID} review${round ? ` r${round}` : ""}`;
-      const target = isFinalReview && finalReview?.target
-        ? finalReview.target
-        : (mission?.branch?.trim() || (review?.tip ? review.tip.slice(0, 8) : ""));
+      const target = matchedFinalReview?.target ||
+        (isFinalReview ? historicalFinalReviewTarget(info?.title) : "") ||
+        mission?.branch?.trim() ||
+        (review?.tip ? review.tip.slice(0, 8) : "");
       title = target ? `${prefix}: ${target}` : prefix;
     }
 
@@ -127,7 +137,7 @@ export function buildAgentCards(input: BuildAgentCardsInput): TowerAgentCard[] {
     const busy = finiteOr(info?.time.busy);
     const idle = finiteOr(info?.time.idle);
     const updated = finiteOr(info?.time.updated);
-    const requestedMs = parseIsoMs(review?.requestedAt) ?? parseIsoMs(finalReview?.requestedAt);
+    const requestedMs = parseIsoMs(review?.requestedAt) ?? parseIsoMs(matchedFinalReview?.requestedAt);
     const baseFallback = created ?? requestedMs ?? parseIsoMs(entry.lifecycleAt) ?? parseIsoMs(entry.diedAt) ?? input.now;
 
     const isRunning = entry.status === "active" && info !== null && busy !== undefined && (idle === undefined || busy > idle);
@@ -177,16 +187,19 @@ export function buildAgentCards(input: BuildAgentCardsInput): TowerAgentCard[] {
         statusNote = "执行被主动中断或接管";
       } else if (
         (role === "reviewer" && review && review.status !== "pending" && (review.completedAt || entry.status === "released")) ||
-        (isFinalReview && finalReview && finalReview.status !== "pending" && (finalReview.reviewedAt || entry.status === "released"))
+        (matchedFinalReview && matchedFinalReview.status !== "pending" && (matchedFinalReview.reviewedAt || entry.status === "released"))
       ) {
         state = "done";
-        statusNote = role === "reviewer" ? `评审已完成（${(review ?? finalReview)?.status}）` : "已完成";
+        statusNote = role === "reviewer" ? `评审已完成（${(review ?? matchedFinalReview)?.status}）` : "已完成";
       } else if (
-        info.outcome === "succeeded" ||
-        (role === "worker" && mission && (mission.status === "completed" || mission.status === "merged") && entry.status === "released")
+        (role === "worker" && mission && (mission.status === "completed" || mission.status === "merged")) ||
+        (entry.status === "released" && info.outcome === "succeeded")
       ) {
         state = "done";
         statusNote = "任务已完成交付";
+      } else if (role === "worker" && entry.status === "active" && info.outcome === "succeeded") {
+        state = "stopped";
+        statusNote = "上一轮执行正常结束，但尚未交付（未 TowerComplete）";
       } else if (entry.status === "released") {
         state = "stopped";
         statusNote = "已从 roster 释放（无明确完成标记）";
@@ -235,9 +248,27 @@ export async function collectAgentsSnapshot(
     branch: typeof m.branch === "string" ? m.branch : undefined,
   }));
 
-  const missionIDs = Array.from(new Set([...state.missions, ...missionFiles.map((m) => m.id)]));
+  const rosterEntries = Object.entries(state.roster)
+    .filter(([, entry]) => entry.role === "worker" || entry.role === "reviewer");
+  const selectedEntries = rosterEntries
+    .filter(([, entry]) => entry.status === "active")
+    .slice(0, MAX_TRACKED_AGENT_CARDS);
+  const selectedSessionIDs = new Set(selectedEntries.map(([sessionID]) => sessionID));
+  for (let i = rosterEntries.length - 1; i >= 0 && selectedEntries.length < MAX_TRACKED_AGENT_CARDS; i--) {
+    const candidate = rosterEntries[i];
+    if (!candidate || candidate[1].status === "active" || selectedSessionIDs.has(candidate[0])) continue;
+    selectedEntries.push(candidate);
+    selectedSessionIDs.add(candidate[0]);
+  }
+  const roster = Object.fromEntries(selectedEntries);
+
+  const reviewMissionIDs = Array.from(new Set(
+    selectedEntries
+      .filter(([, entry]) => entry.role === "reviewer" && typeof entry.mission === "string" && entry.mission.trim())
+      .map(([, entry]) => entry.mission as string),
+  ));
   const reviewByKey = new Map<string, AgentReviewInfo>();
-  for (const id of missionIDs) {
+  for (const id of reviewMissionIDs) {
     const history = await store.listReviewHistory(id);
     for (const r of history) {
       reviewByKey.set(`${r.missionID}#${r.round}`, toAgentReview(r));
@@ -246,23 +277,24 @@ export async function collectAgentsSnapshot(
     if (current) reviewByKey.set(`${current.missionID}#${current.round}`, toAgentReview(current));
   }
 
-  const sessionIDs = Object.entries(state.roster)
-    .filter(([, entry]) => entry.role === "worker" || entry.role === "reviewer")
-    .map(([sessionID]) => sessionID);
-  const sessionEntries = await Promise.all(
-    sessionIDs.map(async (sessionID) => {
-      try {
-        return [sessionID, await getSession(sessionID)] as const;
-      } catch {
-        return [sessionID, null] as const;
-      }
-    }),
-  );
+  const sessionIDs = selectedEntries.map(([sessionID]) => sessionID);
   const sessions: Record<string, AgentSessionInfo | null> = {};
-  for (const [sessionID, info] of sessionEntries) sessions[sessionID] = info;
+  for (let i = 0; i < sessionIDs.length; i += SESSION_GET_CONCURRENCY) {
+    const batch = sessionIDs.slice(i, i + SESSION_GET_CONCURRENCY);
+    const sessionEntries = await Promise.all(
+      batch.map(async (sessionID) => {
+        try {
+          return [sessionID, await getSession(sessionID)] as const;
+        } catch {
+          return [sessionID, null] as const;
+        }
+      }),
+    );
+    for (const [sessionID, info] of sessionEntries) sessions[sessionID] = info;
+  }
 
   const agents = buildAgentCards({
-    roster: state.roster,
+    roster,
     missions,
     reviews: Array.from(reviewByKey.values()),
     finalReview: state.finalReview ?? null,
@@ -277,6 +309,19 @@ export async function collectAgentsSnapshot(
     generatedAt: now,
     agents,
   };
+}
+
+export async function runSnapshotHandler<ErrorResult>(
+  store: AgentStorePort,
+  getSession: (sessionID: string) => Promise<AgentSessionInfo>,
+  context: { error: (type: "snapshot_failed", message: string, data: { reason: string }) => ErrorResult },
+): Promise<TowerAgentsSnapshot | ErrorResult> {
+  try {
+    return await collectAgentsSnapshot(store, getSession, Date.now());
+  } catch (cause) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    return context.error("snapshot_failed", `读取 Tower 子 Agent 失败: ${reason.slice(0, 240)}`, { reason });
+  }
 }
 
 function toAgentReview(r: ReviewFile): AgentReviewInfo {
