@@ -14,6 +14,7 @@ import {
   initialSerialState,
   modelLine,
   parseSnapshotResponse,
+  resetSerialsForProjectSwitch,
   sortCards,
   variantLabel,
   type RpcResponseLike,
@@ -183,6 +184,48 @@ describe("panel directory initialization", () => {
     const stale = completeFetch(newRequest.state, oldRequest.seq!, { ok: true, snapshot: snapA }, 2000);
     expect(stale.applied).toBe(false);
     expect(stale.state.snapshot).toBeNull();
+  });
+
+  test("project switches reset serials so new sessions restart at 1 without old session IDs", () => {
+    const current = assignSerials([
+      card({ sessionID: "a1", state: "done", order: 0 }),
+      card({ sessionID: "a2", state: "done", order: 1 }),
+    ], initialSerialState());
+    const switched = applyPanelDirectory({
+      activeDir: "E:\\repo-a",
+      canonicalDir: "E:\\repo-a",
+      fetchState: initialFetchState(),
+      bootStarted: true,
+      directory: "E:\\repo-b",
+      active: true,
+    });
+    expect(switched.resetSnapshot).toBe(true);
+
+    const reset = resetSerialsForProjectSwitch(current, switched.resetSnapshot);
+    expect(reset).toEqual({ serials: {}, nextSerial: 1 });
+    expect(reset.serials).not.toBe(current.serials);
+    expect(reset.serials.a1).toBeUndefined();
+    expect(reset.serials.a2).toBeUndefined();
+    expect(assignSerials([card({ sessionID: "b1", state: "done", order: 0 })], reset).serials).toEqual({ b1: 1 });
+    expect(current).toEqual({ serials: { a1: 1, a2: 2 }, nextSerial: 3 });
+  });
+
+  test("unchanged panel state preserves serials without mutating them", () => {
+    const current = assignSerials([card({ sessionID: "a1", state: "done", order: 0 })], initialSerialState());
+    const unchanged = applyPanelDirectory({
+      activeDir: "E:\\repo-a",
+      canonicalDir: "E:\\repo-a",
+      fetchState: initialFetchState(),
+      bootStarted: true,
+      directory: "E:\\repo-a",
+      active: true,
+    });
+    expect(unchanged.resetSnapshot).toBe(false);
+
+    const preserved = resetSerialsForProjectSwitch(current, unchanged.resetSnapshot);
+    expect(preserved).toBe(current);
+    expect(preserved).toEqual({ serials: { a1: 1 }, nextSerial: 2 });
+    expect(current).toEqual({ serials: { a1: 1 }, nextSerial: 2 });
   });
 
   test("an inactive background tab cannot overwrite the active directory", () => {

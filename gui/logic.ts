@@ -153,6 +153,10 @@ export function initialSerialState(): SerialState {
   return { serials: {}, nextSerial: 1 };
 }
 
+export function resetSerialsForProjectSwitch(current: SerialState, resetSnapshot: boolean): SerialState {
+  return resetSnapshot ? initialSerialState() : current;
+}
+
 export function assignSerials(cards: TowerAgentCard[], current: SerialState): SerialState {
   const serials = { ...current.serials };
   let nextSerial = current.nextSerial;

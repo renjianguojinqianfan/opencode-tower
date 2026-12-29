@@ -266,6 +266,33 @@ describe("collectAgentsSnapshot", () => {
     expect(missionListCalls).toBe(1);
   });
 
+  test("keeps the first MAX_TRACKED_AGENT_CARDS active sessions in roster order", async () => {
+    const sessionIDs = Array.from({ length: 65 }, (_, i) => `active_${i}`);
+    const roster: Record<string, RosterEntry> = Object.fromEntries(
+      sessionIDs.map((sessionID) => [sessionID, { role: "worker", mission: "M1", status: "active" }]),
+    );
+    const state: TowerState = {
+      version: 1,
+      base: "main",
+      ownerSessionID: "owner",
+      mode: "on",
+      missions: ["M1"],
+      roster,
+      reviews: {},
+    };
+    const sessionCalls: string[] = [];
+    const snap = await collectAgentsSnapshot(fakeStore(state), async (sessionID) => {
+      sessionCalls.push(sessionID);
+      return session({ outcome: undefined, time: { created: NOW - 50_000, busy: NOW - 18_000 } });
+    }, NOW);
+
+    const expectedIDs = sessionIDs.slice(0, MAX_TRACKED_AGENT_CARDS);
+    expect(snap.agents).toHaveLength(MAX_TRACKED_AGENT_CARDS);
+    expect(snap.agents.map((card) => card.sessionID)).toEqual(expectedIDs);
+    expect(sessionCalls).toHaveLength(MAX_TRACKED_AGENT_CARDS);
+    expect(sessionCalls).toEqual(expectedIDs);
+  });
+
   test("snapshot handler wrapper returns structured failures and normal snapshots", async () => {
     const failingStore: AgentStorePort = {
       ...fakeStore(undefined),

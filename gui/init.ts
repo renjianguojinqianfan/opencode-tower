@@ -14,6 +14,7 @@ import {
   modelLine,
   pad2,
   parseSnapshotResponse,
+  resetSerialsForProjectSwitch,
   sortCards,
   stateView,
   type FetchSource,
@@ -167,6 +168,7 @@ export default plugin.defineWindow((ctx) => {
       canonicalDir = panel.canonicalDir;
       fetchState = panel.fetchState;
       bootStarted = panel.bootStarted;
+      serialState = resetSerialsForProjectSwitch(serialState, panel.resetSnapshot);
       if (panel.shouldFetch) {
         const source: FetchSource = panel.shouldStartBoot ? "boot" : "event";
         task.defer(() => {
