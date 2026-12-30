@@ -321,9 +321,11 @@ export async function runSnapshotHandler<ErrorResult>(
   try {
     return await collectAgentsSnapshot(store, getSession, Date.now());
   } catch (cause) {
+    const foreign = isForeignTowerStateError(cause);
     const message = cause instanceof Error ? cause.message : String(cause);
-    const reason = isForeignTowerStateError(cause) ? cause.reason : message;
-    return context.error("snapshot_failed", `读取 Tower 子 Agent 失败: ${message.slice(0, 240)}`, { reason });
+    const reason = foreign ? cause.reason : message;
+    const detail = foreign ? message : message.slice(0, 240);
+    return context.error("snapshot_failed", `读取 Tower 子 Agent 失败: ${detail}`, { reason });
   }
 }
 

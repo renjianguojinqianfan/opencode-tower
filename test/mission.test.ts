@@ -4768,6 +4768,29 @@ describe("mission service", () => {
     expect(await readFile(store.paths.log, "utf8")).toContain("review-archive-failed");
   });
 
+  for (const foreignLog of [false, true]) {
+    test(`review keeps a committed verdict when archive throws foreign-state${foreignLog ? " and logging also fails" : ""}`, async () => {
+      const { service, store, git, sessions, notifications } = await harness();
+      await plan(service);
+      await completeMission(service, store, git, "t1");
+      const request = await service.requestReview({ missionID: "t1" });
+      if (!request.ok || !request.data) throw new Error(request.message);
+      store.archiveReview = async () => { throw new ForeignTowerStateError("Kimi Code Tower state"); };
+      if (foreignLog) store.appendLog = async () => { throw new ForeignTowerStateError("Kimi Code Tower state"); };
+
+      const verdict = await service.review({
+        sessionID: request.data.sessionID,
+        missionID: "t1",
+        status: "hold",
+        findings: ["fix the edge"],
+      });
+      expect(verdict).toMatchObject({ ok: true });
+      expect((await store.readReview("t1"))?.status).toBe("hold");
+      expect(notifications.some((note) => note.includes("Review hold"))).toBe(true);
+      expect(sessions.prompts.at(-1)?.text).toContain("fix the edge");
+    });
+  }
+
   test("reviewerBrief tolerates malformed history findings and finalReviewerBrief formats structured findings", async () => {
     const { service, store } = await harness();
     await plan(service);

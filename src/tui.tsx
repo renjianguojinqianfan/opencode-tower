@@ -134,7 +134,7 @@ function sortSnapshotData(missions: Mission[], reviews: Review[]): void {
 async function snapshotFrom(directory: string): Promise<Snapshot | null> {
   const comms = join(directory, ".tower", "comms");
   const stateResult = await readJSON<ModeState>(join(comms, "state.json"), isModeState);
-  if (await hasKimiOnlyDirectory(directory) || (stateResult.status === "corrupt" && looksLikeKimiTowerState(stateResult.value))) {
+  if (await hasKimiOnlyDirectory(directory) || (stateResult.status !== "missing" && looksLikeKimiTowerState(stateResult.value))) {
     return {
       directory,
       state: { mode: "off", base: null, ownerSessionID: null, roster: {} },

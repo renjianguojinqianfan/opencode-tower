@@ -1875,12 +1875,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         { type: "review-completed", missionID: mission.id, status: input.status, round: review.round, tip: review.tip },
       );
       // State is committed first; archiving is idempotent per round and only
-      // adds reviewer context for the next round, so archive failure is logged
-      // and must not fail the review.
+      // adds reviewer context for the next round. Archive failure, including
+      // foreign-state, is logged best-effort and must not fail the committed review.
       try {
         await store.archiveReview(completedReview);
       } catch (error) {
-        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
         await store
           .appendLog({
             type: "review-archive-failed",
