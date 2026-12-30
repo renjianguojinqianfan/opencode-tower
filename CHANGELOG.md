@@ -16,6 +16,10 @@
 - `typecheck` 纳入 `tsc -p gui/tsconfig.json`，npm `files` 包含 `gui`。
 - OpenCode 运行时版本基线从仅 `2.6.x` 放宽为 `>=2.6.7` 的 `2.x`；低于基线、跨 major 或无法解析时只告警不阻断。
 
+### Fixed
+
+- 修复 clean 评审提交后 reviewer 会话空闲被误记为 `idle-without-review`、桌面「后台 Agent」看板把已完成评审显示为「已停止」的问题；评审完成时会清理 reviewer 的 lifecycle 状态。
+
 ### CI
 
 - 每日 `compat.yml` 在前置基线检查（typecheck/test/两个 smoke）成功后，不受 `outdated` 限制，安装最新 `@opencode/cli` 二进制并运行 `test:mock-e2e` 宿主级自动检查；按标题维护 host compatibility issue，并在本次 host-cli 与 host-e2e 均成功时独立关闭已恢复的 host issue。

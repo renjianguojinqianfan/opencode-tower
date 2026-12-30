@@ -1901,6 +1901,64 @@ describe("mission service", () => {
     });
   });
 
+  test("clean review clears a previously recorded idle-without-review", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerSessionID = request.data.sessionID;
+
+    expect(await service.lifecycle({ sessionID: reviewerSessionID, state: "idle" })).toMatchObject({ ok: true });
+    expect((await store.readState())?.roster[reviewerSessionID]).toMatchObject({
+      status: "released",
+      lifecycle: "idle-without-review",
+    });
+
+    expect(await service.review({ sessionID: reviewerSessionID, missionID: "t1", status: "clean" })).toMatchObject({ ok: true });
+    const roster = (await store.readState())?.roster[reviewerSessionID];
+    expect(roster).toMatchObject({ status: "released" });
+    expect(roster?.lifecycle).toBeUndefined();
+    expect(roster?.lifecycleAt).toBeUndefined();
+  });
+
+  test("lifecycle ignores a previous round's reviewer while a newer review is pending", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    const { spawned } = await completeMission(service, store, git, "t1");
+    const first = await service.requestReview({ missionID: "t1" });
+    if (!first.ok || !first.data) throw new Error(first.message);
+    const firstReviewerID = first.data.sessionID;
+    expect(await service.review({ sessionID: firstReviewerID, missionID: "t1", status: "hold", findings: ["missing test"] })).toMatchObject({
+      ok: true,
+    });
+
+    const worktree = spawned.worktree;
+    git.commits.add(worktree);
+    git.heads.set(worktree, "tip:t1-rework");
+    git.branchTips.set("feat/alpha-feature", "tip:t1-rework");
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(
+      await service.complete({
+        sessionID: spawned.sessionID,
+        missionID: "t1",
+        summary: "added test",
+        tasksDone: mission.tasks.map((task) => task.id),
+      }),
+    ).toMatchObject({ ok: true });
+
+    const second = await service.requestReview({ missionID: "t1" });
+    if (!second.ok || !second.data) throw new Error(second.message);
+    const secondReviewerID = second.data.sessionID;
+    expect(secondReviewerID).not.toBe(firstReviewerID);
+    expect(await store.readReview("t1")).toMatchObject({ status: "pending", round: 2, reviewerSessionID: secondReviewerID });
+
+    expect(await service.lifecycle({ sessionID: firstReviewerID, state: "idle" })).toMatchObject({ ok: true });
+    const roster = (await store.readState())?.roster[firstReviewerID];
+    expect(roster).toMatchObject({ status: "released" });
+    expect(roster?.lifecycle).toBeUndefined();
+  });
+
   test("a hold verdict sends the mission back to the worker without losing the review", async () => {
     const { service, store, git, sessions } = await harness();
     await plan(service);

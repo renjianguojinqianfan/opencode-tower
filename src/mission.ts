@@ -1850,7 +1850,12 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         async (tx) => {
           await tx.writeReview(completedReview);
           await tx.writeMission(updated);
-          tx.state.roster[input.sessionID] = { ...roster, status: "released" };
+          const current = tx.state.roster[input.sessionID];
+          if (current) {
+            const released: RosterEntry = { ...current, status: "released" };
+            clearRosterLifecycle(released);
+            tx.state.roster[input.sessionID] = released;
+          }
           if (input.status !== "clean") {
             reactivateWorker(tx, mission);
           }
