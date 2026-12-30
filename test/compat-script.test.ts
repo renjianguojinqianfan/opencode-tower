@@ -4,6 +4,7 @@ const compat = (await import(new URL("../scripts/check-compat-latest.mjs", impor
   parseSemver: (version: string) => { major: number; minor: number; patch: number } | null;
   isOutdated: (baseline: string, latest: string) => boolean;
   classifyVersionGap: (baseline: string, latest: string) => "none" | "patch" | "cross-minor";
+  isMajorAhead: (baseline: string, latest: string) => boolean;
 };
 
 describe("compat latest script", () => {
@@ -32,5 +33,17 @@ describe("compat latest script", () => {
     expect(compat.classifyVersionGap("2.6.7", "2.7.0")).toBe("cross-minor");
     expect(compat.classifyVersionGap("2.6.7", "3.0.0")).toBe("cross-minor");
     expect(compat.classifyVersionGap("2.6.7", "2.6.6")).toBe("none");
+  });
+
+  test("isMajorAhead ignores minor and patch upgrades", () => {
+    expect(compat.isMajorAhead("2.6.7", "2.7.0")).toBe(false);
+    expect(compat.isMajorAhead("^2.6.7", "2.7.0")).toBe(false);
+    expect(compat.isMajorAhead("2.6.7", "2.6.8")).toBe(false);
+    expect(compat.isMajorAhead("2.6.7", "2.6.6")).toBe(false);
+  });
+
+  test("isMajorAhead detects a newer major with or without a range prefix", () => {
+    expect(compat.isMajorAhead("2.6.7", "3.0.0")).toBe(true);
+    expect(compat.isMajorAhead("^2.6.7", "3.0.0")).toBe(true);
   });
 });

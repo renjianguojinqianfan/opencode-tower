@@ -73,7 +73,7 @@ jobs:
         run: bun run test:mock-e2e
 
       - name: Report compat issue
-        if: failure() || steps.versions.outputs.cross_minor == 'true'
+        if: failure() || steps.versions.outputs.cross_major == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -108,7 +108,7 @@ jobs:
             SUMMARY="The workflow failed on the current baseline; the latest packages were not installed or were not tested."
           else
             TITLE="[compat] OpenCode dependency baseline is outdated"
-            SUMMARY="A newer minor/major @opencode/plugin or @opencode/theme version is available than the declared baseline."
+            SUMMARY="A newer major @opencode/plugin or @opencode/theme version is available than the declared baseline."
           fi
 
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
@@ -143,7 +143,7 @@ jobs:
           fi
 
       - name: Close outdated baseline issue when resolved
-        if: success() && steps.versions.outputs.cross_minor != 'true'
+        if: success() && steps.versions.outputs.cross_major != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -154,7 +154,7 @@ jobs:
             | node -e 'const fs=require("fs");const title="[compat] OpenCode dependency baseline is outdated";const list=JSON.parse(fs.readFileSync(0,"utf8"));const hit=list.find((issue)=>issue.title===title);if(hit)console.log(hit.number);')
 
           if [ -n "$STALE" ]; then
-            gh issue close "$STALE" --comment "Declared baseline no longer lags behind on minor/major and checks pass; closing automatically."
+            gh issue close "$STALE" --comment "Declared baseline is not behind a newer major and checks pass; closing automatically."
           fi
 
       - name: Close recovered host issues after successful host checks

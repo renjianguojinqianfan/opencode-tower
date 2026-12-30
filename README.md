@@ -12,7 +12,7 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 - 运行时基线为 OpenCode `>=2.6.7` 的 `2.x`；低于基线、非 2.x（如 3.x）或版本无法解析时只告警，不阻止启动。
 - `package.json` 使用 `@opencode/plugin ^2.6.7`；`bun.lock` 只固定本仓库依赖解析，用于本地/CI 复现，不是使用方限制。
 - 需要 Git 在 `PATH` 上；目标目录必须是 git 仓库，且 checkout 在本地 base branch 上，Tower 不会自动 `git init` 或创建 branch；Windows 空格路径、反斜杠与 CRLF 已覆盖。
-- `compat.yml` 检查 npm latest `@opencode/plugin` / `@opencode/theme` 和最新 `@opencode/cli`，基线检查通过后运行 `test:mock-e2e`；细节见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §7。
+- `compat.yml` 检查 npm latest `@opencode/plugin` / `@opencode/theme` 和最新 `@opencode/cli`，基线检查通过后运行 `test:mock-e2e`；细节见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §7；2.x 新 minor 只验证不自动开票。
 
 ## 安装与加载
 本包的 npm 包名是 `opencode-tower`。在 OpenCode 的 `opencode.json(c)` 中加入：
