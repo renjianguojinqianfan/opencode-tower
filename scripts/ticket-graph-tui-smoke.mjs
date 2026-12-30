@@ -164,6 +164,47 @@ assert.match(corruptSnapshotText, /state recovered \(corrupt\)/);
 assert.match(corruptSnapshotText, /Corrupt state mission/);
 cleanupCorruptSnapshot();
 
+const foreign = join(root, "foreign state");
+await mkdir(join(foreign, ".tower", "comms"), { recursive: true });
+await writeJSON(join(foreign, ".tower", "comms", "state.json"), {
+  version: 1, base: "main", mode: "branch", createdAt: "2026-01-01T00:00:00.000Z",
+  roster: { agents: [] },
+  missions: [{ id: "KIMI-MISSION-1", title: "Kimi mission", slug: "x", kind: "build", scope: [], branch: "feat/x", worktree: "wt-1", deps: [], status: "planned", tasks: [], notes: [], blockers: [] }],
+});
+const foreignSnapshot = contextFor(foreign);
+const cleanupForeignSnapshot = await plugin.setup(foreignSnapshot.context);
+const foreignSnapshotPanel = foreignSnapshot.slots.find((slot) => slot.append === "session.panel");
+const foreignSnapshotText = await renderText(foreignSnapshot.context, () => foreignSnapshotPanel.render({ name: "tower" }), 120, 24);
+assert.match(foreignSnapshotText, /state recovered \(foreign\)/);
+assert.doesNotMatch(foreignSnapshotText, /corrupt|Kimi mission|KIMI-MISSION-1/);
+cleanupForeignSnapshot();
+
+const foreignValidShape = join(root, "foreign valid shape");
+await mkdir(join(foreignValidShape, ".tower", "comms"), { recursive: true });
+await writeJSON(join(foreignValidShape, ".tower", "comms", "state.json"), {
+  version: 1, mode: "off", base: null, ownerSessionID: null, missions: [], roster: {}, reviews: {},
+  createdAt: "2026-01-01T00:00:00.000Z",
+});
+const foreignValidShapeSnapshot = contextFor(foreignValidShape);
+const cleanupForeignValidShapeSnapshot = await plugin.setup(foreignValidShapeSnapshot.context);
+const foreignValidShapePanel = foreignValidShapeSnapshot.slots.find((slot) => slot.append === "session.panel");
+const foreignValidShapeText = await renderText(foreignValidShapeSnapshot.context, () => foreignValidShapePanel.render({ name: "tower" }), 120, 24);
+assert.match(foreignValidShapeText, /state recovered \(foreign\)/);
+assert.doesNotMatch(foreignValidShapeText, /corrupt|Kimi mission|KIMI-MISSION-1/);
+cleanupForeignValidShapeSnapshot();
+
+const foreignDirectory = join(root, "foreign directory");
+await mkdir(join(foreignDirectory, ".tower", "comms", "log"), { recursive: true });
+await writeFile(join(foreignDirectory, ".tower", "comms", "MISSIONS.md"), "kimi", "utf8");
+await writeFile(join(foreignDirectory, ".tower", "comms", "log", "activity.log"), "kimi", "utf8");
+const foreignDirectorySnapshot = contextFor(foreignDirectory);
+const cleanupForeignDirectorySnapshot = await plugin.setup(foreignDirectorySnapshot.context);
+const foreignDirectoryPanel = foreignDirectorySnapshot.slots.find((slot) => slot.append === "session.panel");
+const foreignDirectoryText = await renderText(foreignDirectorySnapshot.context, () => foreignDirectoryPanel.render({ name: "tower" }), 120, 24);
+assert.match(foreignDirectoryText, /state recovered \(foreign\)/);
+assert.doesNotMatch(foreignDirectoryText, /corrupt/);
+cleanupForeignDirectorySnapshot();
+
 const badShapes = join(root, "bad shapes");
 await mkdir(join(badShapes, ".tower", "comms", "missions"), { recursive: true });
 await mkdir(join(badShapes, ".tower", "comms", "reviews"), { recursive: true });
@@ -232,4 +273,4 @@ assert.match(badRosterText, /Good roster mission/);
 cleanupBadRoster();
 
 await rm(root, { recursive: true, force: true });
-console.log("Ticket-graph TUI smoke passed: frontier/reason/wave/review/footer/canonical/missing-state/recovered-state/bad-shapes");
+console.log("Ticket-graph TUI smoke passed: frontier/reason/wave/review/footer/canonical/missing-state/recovered-state/foreign-state/bad-shapes");

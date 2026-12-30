@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readdir, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runTowerCommand } from "../src/command";
@@ -35,6 +35,7 @@ import {
 } from "../src/mission";
 import { createTowerMode } from "../src/mode";
 import { TowerStore, type ReviewFile } from "../src/store";
+import { ForeignTowerStateError } from "../src/foreign-state";
 
 const dirs: string[] = [];
 
@@ -1812,6 +1813,19 @@ describe("mission service", () => {
     expect(notifications.at(-1)).toContain("Mission t1 completed");
   });
 
+  test("requestReview maps foreign history failures to foreign-state", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    store.listReviewHistory = async () => { throw new ForeignTowerStateError("Kimi Code Tower state"); };
+
+    expect(await service.requestReview({ missionID: "t1" })).toMatchObject({
+      ok: false,
+      reason: "foreign-state",
+      message: "Kimi Code Tower state",
+    });
+  });
+
   test("requests a detached review worktree at the completion tip and binds the reviewer session", async () => {
     const { service, store, git, sessions } = await harness();
     await plan(service);
@@ -2238,6 +2252,21 @@ describe("mission service", () => {
     ).toMatchObject({ ok: true });
     expect((await store.readState())?.roster[worker2]).toMatchObject({ role: "worker", mission: "t2", status: "active" });
     expect((await store.readState())?.roster[worker2]?.diedAt).toBeUndefined();
+  });
+
+  test("reconcile skips foreign state without writing", async () => {
+    const { service, store, notifications } = await harness();
+    const content = JSON.stringify({ version: 1, mode: "branch", createdAt: "2026-01-01", roster: { agents: [] }, missions: [] });
+    await writeFile(store.paths.state, content, "utf8");
+
+    expect(await service.reconcile()).toEqual({
+      ok: true,
+      message: "Foreign Tower state; reconcile skipped.",
+      data: { gaps: [], woke: false, skipped: "foreign-state" },
+    });
+    expect(await readFile(store.paths.state, "utf8")).toBe(content);
+    expect(notifications).toEqual([]);
+    expect(await readdir(store.paths.comms)).toEqual(["state.json"]);
   });
 
   test("reconcile confirms a worker gap on the second tick and records autoWake", async () => {
@@ -4738,6 +4767,29 @@ describe("mission service", () => {
     expect(sessions.prompts.at(-1)?.text).toContain("fix the edge");
     expect(await readFile(store.paths.log, "utf8")).toContain("review-archive-failed");
   });
+
+  for (const foreignLog of [false, true]) {
+    test(`review keeps a committed verdict when archive throws foreign-state${foreignLog ? " and logging also fails" : ""}`, async () => {
+      const { service, store, git, sessions, notifications } = await harness();
+      await plan(service);
+      await completeMission(service, store, git, "t1");
+      const request = await service.requestReview({ missionID: "t1" });
+      if (!request.ok || !request.data) throw new Error(request.message);
+      store.archiveReview = async () => { throw new ForeignTowerStateError("Kimi Code Tower state"); };
+      if (foreignLog) store.appendLog = async () => { throw new ForeignTowerStateError("Kimi Code Tower state"); };
+
+      const verdict = await service.review({
+        sessionID: request.data.sessionID,
+        missionID: "t1",
+        status: "hold",
+        findings: ["fix the edge"],
+      });
+      expect(verdict).toMatchObject({ ok: true });
+      expect((await store.readReview("t1"))?.status).toBe("hold");
+      expect(notifications.some((note) => note.includes("Review hold"))).toBe(true);
+      expect(sessions.prompts.at(-1)?.text).toContain("fix the edge");
+    });
+  }
 
   test("reviewerBrief tolerates malformed history findings and finalReviewerBrief formats structured findings", async () => {
     const { service, store } = await harness();

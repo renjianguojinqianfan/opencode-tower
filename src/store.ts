@@ -3,6 +3,7 @@ import { appendFile, mkdir, open, readFile, readdir, rename, stat, truncate, unl
 import { basename, join } from "node:path";
 import { validateFinding, validateFindings, type Finding, type ReviewFinding } from "./findings";
 import type { TowerRole } from "./roles";
+import { ForeignTowerStateError, isErrno, kimiDirectoryEvidence, kimiStateEvidence, looksLikeKimiTowerState } from "./foreign-state";
 
 export type TowerModeState = "on" | "off";
 
@@ -151,10 +152,6 @@ function emptyState(): TowerState {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function isErrno(error: unknown, code: string): boolean {
-  return typeof error === "object" && error !== null && (error as NodeJS.ErrnoException).code === code;
 }
 
 async function writeJsonAtomic(target: string, value: unknown): Promise<void> {
@@ -319,8 +316,23 @@ export class TowerStore {
     return this.readStateInternal(false);
   }
 
+  private async assertNotForeign(result: JsonFileRead): Promise<void> {
+    const directoryEvidence = await kimiDirectoryEvidence(this.canonical);
+    if (directoryEvidence.length > 0) {
+      throw this.foreignStateError(`directory looks like Kimi Code Tower (${directoryEvidence.join(", ")})`);
+    }
+    if (result.kind === "ok" && looksLikeKimiTowerState(result.value)) {
+      throw this.foreignStateError(`state.json looks like Kimi Code Tower (${kimiStateEvidence(result.value).join(", ")})`);
+    }
+  }
+
+  private async assertNotForeignState(): Promise<void> {
+    await this.assertNotForeign(await readJsonFile(this.paths.state));
+  }
+
   private async readStateInternal(heldLock: boolean): Promise<TowerState | undefined> {
     const result = await readJsonFile(this.paths.state);
+    await this.assertNotForeign(result);
     if (result.kind === "ok" && isValidStateShape(result.value)) {
       const state = result.value;
       state.missions ??= [];
@@ -370,10 +382,17 @@ export class TowerStore {
     };
   }
 
+  private foreignStateError(evidence: string): ForeignTowerStateError {
+    return new ForeignTowerStateError(
+      `Foreign Tower state at .tower/comms: ${evidence}; this plugin refuses to read, back up, or overwrite it. Move .tower/comms (and .tower/worktrees if present) away or continue in Kimi Code Tower.`,
+    );
+  }
+
   async updateState(
     mutate: (state: TowerState) => void | Promise<void>,
     event?: Record<string, unknown>,
   ): Promise<TowerState> {
+    await this.assertNotForeignState();
     const hadCommsDir = await this.commsDirExists();
     await mkdir(this.paths.comms, { recursive: true });
     const release = await this.acquireLock();
@@ -390,6 +409,7 @@ export class TowerStore {
   }
 
   async appendLog(event: Record<string, unknown>): Promise<void> {
+    await this.assertNotForeignState();
     await mkdir(this.paths.comms, { recursive: true });
     const release = await this.acquireLock();
     try {
@@ -403,6 +423,7 @@ export class TowerStore {
     run: (tx: TowerTransaction) => Promise<T> | T,
     event?: Record<string, unknown>,
   ): Promise<T> {
+    await this.assertNotForeignState();
     const hadCommsDir = await this.commsDirExists();
     await mkdir(this.paths.comms, { recursive: true });
     const release = await this.acquireLock();
@@ -481,6 +502,7 @@ export class TowerStore {
 
   async archiveReview(review: ReviewFile): Promise<void> {
     if (!MISSION_ID_PATTERN.test(review.missionID)) throw new Error(`invalid mission id: ${review.missionID}`);
+    await this.assertNotForeignState();
     if (!Number.isInteger(review.round) || review.round < 1) {
       throw new Error(`invalid review round: ${String(review.round)}`);
     }
@@ -507,6 +529,7 @@ export class TowerStore {
   }
 
   async listReviewHistory(missionID: string): Promise<ReviewFile[]> {
+    await this.assertNotForeignState();
     if (!MISSION_ID_PATTERN.test(missionID)) return [];
     const names = await this.listJsonFiles(this.paths.reviewHistory);
     const prefix = `${missionID}-r`;
@@ -541,6 +564,7 @@ export class TowerStore {
 
   async writeInbox(message: InboxMessage): Promise<void> {
     if (!SAFE_ID_PATTERN.test(message.id)) throw new Error(`invalid inbox id: ${message.id}`);
+    await this.assertNotForeignState();
     await mkdir(this.paths.comms, { recursive: true });
     const release = await this.acquireLock();
     try {
@@ -552,6 +576,7 @@ export class TowerStore {
   }
 
   async listInbox(): Promise<InboxMessage[]> {
+    await this.assertNotForeignState();
     const messages: InboxMessage[] = [];
     for (const name of await this.listJsonFiles(this.paths.inbox)) {
       try {
@@ -568,6 +593,7 @@ export class TowerStore {
 
   async markInboxRead(id: string): Promise<boolean> {
     if (!SAFE_ID_PATTERN.test(id)) return false;
+    await this.assertNotForeignState();
     const target = join(this.paths.inbox, `${id}.json`);
     try {
       await mkdir(this.paths.comms, { recursive: true });
@@ -587,6 +613,7 @@ export class TowerStore {
 
   async writeFinding(record: StoredFinding): Promise<void> {
     if (!SAFE_ID_PATTERN.test(record.id)) throw new Error(`invalid finding id: ${record.id}`);
+    await this.assertNotForeignState();
     await mkdir(this.paths.comms, { recursive: true });
     const release = await this.acquireLock();
     try {
@@ -598,6 +625,7 @@ export class TowerStore {
   }
 
   async listFindings(): Promise<StoredFinding[]> {
+    await this.assertNotForeignState();
     const findings: StoredFinding[] = [];
     for (const name of await this.listJsonFiles(this.paths.findings)) {
       try {
@@ -613,6 +641,7 @@ export class TowerStore {
   }
 
   async listMissions(): Promise<MissionFile[]> {
+    await this.assertNotForeignState();
     const names = await this.listJsonFiles(this.paths.missions);
     const missions: MissionFile[] = [];
     for (const name of names) {
@@ -634,6 +663,7 @@ export class TowerStore {
   }
 
   private async readValidatedFile<T>(target: string, isValid: (value: unknown) => value is T): Promise<T | undefined> {
+    await this.assertNotForeignState();
     const result = await readJsonFile(target);
     if (result.kind === "missing") return undefined;
     if (result.kind === "ok" && isValid(result.value)) return result.value;

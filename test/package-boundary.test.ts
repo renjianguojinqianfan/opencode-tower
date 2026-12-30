@@ -36,7 +36,7 @@ describe("package and GUI boundaries", () => {
   };
 
   test("package.json exports, files, version and typecheck script include RPC and GUI", () => {
-    expect(pkg.version).toBe("0.4.0");
+    expect(pkg.version).toBe("0.4.1");
     expect(pkg.exports["."]).toBe("./src/index.ts");
     expect(pkg.exports["./tui"]).toBe("./src/tui.tsx");
     expect(pkg.exports["./rpc"]).toBe("./src/rpc.ts");

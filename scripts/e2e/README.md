@@ -1,6 +1,6 @@
 # Tower 端到端驱动脚本
 
-这些是手动、模型驱动的检查。它们需要运行中的 OpenCode server 和支持工具的模型，因此**不属于** `bun test`。每次改动仍以确定性的单元/集成测试套件为准：
+这些是手动端到端检查，**不属于** `bun test`；除零模型额度 mock E2E 外，模型驱动检查需要运行中的 OpenCode server 和支持工具的模型。每次改动仍以确定性的单元/集成测试套件为准：
 
 ```bash
 bun run typecheck
@@ -81,7 +81,7 @@ OPENCODE_SERVER=http://127.0.0.1:4099 OPENCODE_PASSWORD=... \
 
 ```bash
 npm pack --pack-destination .spike/pack
-# 把 .spike/pack/opencode-tower-0.2.0.tgz 安装到临时项目，
+# 把 .spike/pack/opencode-tower-<version>.tgz 安装到临时项目，
 # 并把隔离 profile 配置为加载该安装路径
 OPENCODE_SERVER=http://127.0.0.1:4099 OPENCODE_PASSWORD=... \
   node scripts/e2e/packed-one-mission.mjs <sample-directory>

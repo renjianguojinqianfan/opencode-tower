@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { runTowerCommand } from "../src/command";
-import type { ModeResult, TowerMode, TowerStatus } from "../src/mode";
+import { createTowerMode, type GitPort, type ModeResult, type TowerMode, type TowerStatus } from "../src/mode";
+import { TowerStore } from "../src/store";
+import { ForeignTowerStateError } from "../src/foreign-state";
 
 function status(): TowerStatus {
   return {
@@ -41,6 +46,64 @@ function fakeMode(
 }
 
 describe("/tower command", () => {
+  for (const command of ["on", "status", "off", "teardown"]) {
+    test(`${command} formats a typed foreign state refusal`, async () => {
+      const refusal = () => {
+        throw new ForeignTowerStateError("Kimi Code Tower state");
+      };
+      const mode: TowerMode = {
+        enable: refusal,
+        disable: async () => ({ ok: false, reason: "foreign-state", message: "Kimi Code Tower state" }),
+        teardown: async () => ({ ok: false, reason: "foreign-state", message: "Kimi Code Tower state" }),
+        status: refusal,
+      };
+      expect(await runTowerCommand(mode, "ses_owner", command)).toBe("Tower refused (foreign-state): Kimi Code Tower state");
+    });
+  }
+
+  test("real mode formats on failures and status refusals for foreign state", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "tower-command-foreign-"));
+    try {
+      const store = new TowerStore(dir);
+      await mkdir(store.paths.comms, { recursive: true });
+      const content = JSON.stringify({ mode: "branch", roster: { agents: [] }, missions: [] });
+      await writeFile(store.paths.state, content, "utf8");
+      const git: GitPort = {
+        currentBranch: async () => "main",
+        branchExists: async () => true,
+        branchTip: async () => "tip",
+        head: async () => "tip",
+        isClean: async () => true,
+        isAncestor: async () => true,
+        hasCommitsSince: async () => true,
+        changedFiles: async () => [],
+        dirtyFiles: async () => [],
+        switchNewBranch: async () => undefined,
+        isRegisteredWorktree: async () => true,
+        mergeNoFf: async () => undefined,
+        abortMerge: async () => undefined,
+        rebase: async () => undefined,
+        abortRebase: async () => undefined,
+      };
+      const mode = createTowerMode({ store, git, isSessionActive: async () => false });
+
+      for (const command of ["on", "status"]) {
+        const text = await runTowerCommand(mode, "ses_owner", command);
+        expect(text.startsWith("Tower refused (foreign-state): ")).toBe(true);
+      }
+      expect(await readFile(store.paths.state, "utf8")).toBe(content);
+      expect(await readdir(store.paths.comms)).toEqual(["state.json"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rethrows unrelated errors", async () => {
+    const mode = fakeMode([]);
+    mode.status = async () => { throw new Error("boom"); };
+    await expect(runTowerCommand(mode, "ses_owner", "status")).rejects.toThrow("boom");
+  });
+
   test("on enables on the current branch", async () => {
     const calls: Array<[string, unknown]> = [];
     const text = await runTowerCommand(fakeMode(calls), "ses_owner", "on");

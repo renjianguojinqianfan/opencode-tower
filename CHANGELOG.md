@@ -2,6 +2,14 @@
 
 本文件记录 `opencode-tower` 的版本变化。日期使用 UTC。
 
+## 0.4.1 (2026-12-31)
+
+### Fixed
+
+- 检测到 Kimi Code Tower 的 `.tower/comms` 标记或 `.tower/worktrees` 时，命令与工具返回 `Tower refused (foreign-state)`，桌面 RPC 返回 `snapshot_failed` 且 `reason: "foreign-state"`，TUI 显示 `state recovered (foreign)` 只读占位，reconcile 跳过；拒绝消息列出检测证据并提示一并移走 `.tower/worktrees`，不备份、不覆盖、不创建状态或锁文件。Kimi 形状的 `state.json` 始终拒绝；目录启发式仅在没有本插件证据（`log.jsonl`、`lock`、协议子目录含 `reviews/history` 的 `.json`）时生效，混有证据时保持原有恢复行为。
+- Tower 的 `context` / `execute.before` / `experimental.idle` hook 在意外内部错误时 fail-open（`console.warn` 后跳过 Tower 逻辑，不拦截命令、不改事件），只有显式 `TowerRefusal` 拒绝继续抛出；事件订阅逐条捕获异常，跳过当前事件并继续后续事件。避免插件异常拖垮 OpenCode 的 prompt/shell。
+- review 先提交 verdict；`reviews/history` 归档失败（包括 foreign-state）不会让已提交的 review 失败，仅尽力记录 `review-archive-failed` 日志。
+
 ## 0.4.0 (2026-12-30)
 
 相对 `0.3.0`。运行时最低基线放宽为 `>=2.6.7` 的 OpenCode 2.x。

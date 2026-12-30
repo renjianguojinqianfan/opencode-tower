@@ -5,6 +5,7 @@ import type { WorkItem } from "./work-item";
 import type { WorkItemScopeMap } from "./importer";
 import { withGitLease } from "./lease";
 import type { TowerStore } from "./store";
+import { foreignRefusalMessage, isForeignTowerStateError } from "./foreign-state";
 
 type Context = Plugin.Context;
 
@@ -20,14 +21,19 @@ function toResult(result: ServiceResult): { content: string } {
 }
 
 export async function requireTowerOwner(store: TowerStore, sessionID: string): Promise<void> {
-  const state = await store.readState();
-  if (!state || state.mode !== "on") {
-    throw new Error("Tower refused (mode-off): Tower is off.");
-  }
-  if (state.ownerSessionID !== sessionID) {
-    throw new Error(
-      `Tower refused (not-owner): Tower is owned by ${state.ownerSessionID ?? "another session"}.`,
-    );
+  try {
+    const state = await store.readState();
+    if (!state || state.mode !== "on") {
+      throw new Error("Tower refused (mode-off): Tower is off.");
+    }
+    if (state.ownerSessionID !== sessionID) {
+      throw new Error(
+        `Tower refused (not-owner): Tower is owned by ${state.ownerSessionID ?? "another session"}.`,
+      );
+    }
+  } catch (error) {
+    if (isForeignTowerStateError(error)) throw new Error(foreignRefusalMessage(error));
+    throw error;
   }
 }
 
@@ -159,7 +165,19 @@ export async function registerTowerTools(
   const { mission, store } = deps;
 
   await ctx.tool.transform((editor) => {
-    editor.add({
+    const add = (spec: Parameters<typeof editor.add>[0]) => editor.add({
+      ...spec,
+      execute: async (input, context) => {
+        try {
+          return await spec.execute(input, context);
+        } catch (error) {
+          if (isForeignTowerStateError(error)) throw new Error(foreignRefusalMessage(error));
+          throw error;
+        }
+      },
+    });
+
+    add({
       name: "TowerPlan",
       description:
         "Tower controller only. Create build, survey, or artifact missions with scope, tasks, and deps. Survey missions are read-only and merge as a noop. Artifact missions deliver committed keyArtifacts accepted as a whole tip before merging. Overlapping scopes get an automatic merge dep.",
@@ -177,7 +195,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerPlanItems",
       description:
         "Tower controller only. Validate neutral WorkItem values and preview missions, or explicitly apply them in ticket-graph mode. No skill is required.",
@@ -217,7 +235,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerSpawn",
       description:
         "Tower controller only. Create a mission branch and worktree and start a worker session in it. Optional model overrides workerModel for this new session and is saved on the mission for later spawns.",
@@ -253,7 +271,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerSpawnFrontier",
       description:
         "Tower controller only. Start every planned mission with satisfied deps and no active scope conflict in any mode; report ready, spawned, skipped, and blocked missions.",
@@ -266,7 +284,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerMission",
       description:
         "Tower controller only. Inspect, review, accept an artifact tip, steer, pause, resume, abandon, retry a timed-out review, read the worker transcript, or read/acknowledge inbox messages for a mission.",
@@ -326,7 +344,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerMerge",
       description:
         "Tower controller only. Merge a completed, clean-reviewed build mission into the base with --no-ff after all gates pass; artifact missions merge after tip-bound acceptance without a required review; survey missions merge as a noop without review or git merge. Pass dryRun: true for a read-only pre-merge gate check that returns { ready, blocks: [{ reason, message }] } (first blocking gate, stable reason codes; merge conflicts not predicted) without merging, taking the git write lease, or throwing on gate refusal.",
@@ -350,7 +368,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerRebase",
       description:
         "Tower controller only. Rebase a completed build or artifact mission branch onto the base when it is stale. A conflict aborts the rebase and blocks the mission; a conflict-free rebase records a review waiver for build missions, while artifact missions clear acceptance so the new tip must be accepted again. Survey missions are refused.",
@@ -368,7 +386,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerFinalize",
       description:
         "Tower controller only. Available in any Tower mode once every mission is merged or abandoned. Start or resume an idempotent read-only final review of the integrated target, close local tickets for ticket-backed missions after a clean verdict, and report merged/abandoned missions, findings, and ticket status.",
@@ -387,7 +405,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerStatus",
       description: "Tower controller only. Show mode, missions, branches, worktrees, deps, final review, and roster. No model call.",
       input: { type: "object", properties: {}, additionalProperties: false },
@@ -397,7 +415,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerTeardown",
       description:
         "Tower controller only. Remove mission/review worktrees. Dirty worktrees need force; live workers/reviewers are never force-removed; branches and .tower/comms stay, and Tower mode stays on.",
@@ -420,7 +438,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerComplete",
       description:
         "Worker only. Report a clean, committed worktree (or zero-diff survey branch) and mark every task done. Artifact missions must also pass keyArtifacts: repository-relative paths inside scope, in the branch diff, and present as blobs at the tip. Tower is woken automatically.",
@@ -450,7 +468,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerReview",
       description:
         "Reviewer only. Bind a verdict to the exact mission tip. Only clean + merge approves; hold and fix-then-merge send the mission back.",
@@ -480,7 +498,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerFinalReview",
       description:
         "Pending final reviewer only. Bind a clean or hold verdict to the exact integrated target and record findings. Tower closes local tickets for ticket-backed missions only after clean; other missions stay retained.",
@@ -506,7 +524,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerSend",
       description:
         "Roster tower/worker/reviewer only. Send an inbox message to the Tower controller; the controller reads it with TowerMission action \"inbox\".",
@@ -529,7 +547,7 @@ export async function registerTowerTools(
       },
     });
 
-    editor.add({
+    add({
       name: "TowerFinding",
       description:
         "Roster tower/worker/reviewer only. Record a structured finding under .tower/comms/findings without sending an inbox message or notifying the controller.",

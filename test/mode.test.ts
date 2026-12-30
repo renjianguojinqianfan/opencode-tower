@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTowerMode, type GitPort, type ModeResult } from "../src/mode";
 import { TowerStore } from "../src/store";
+import { ForeignTowerStateError } from "../src/foreign-state";
 
 const dirs: string[] = [];
 
@@ -67,6 +68,23 @@ async function writeMission(store: TowerStore, id: string, status: string): Prom
 }
 
 describe("Tower mode", () => {
+  test("refuses foreign state through every mode entry point without writing", async () => {
+    const { store, mode, teardownCalls } = await harness();
+    await mkdir(store.paths.comms, { recursive: true });
+    const content = JSON.stringify({ version: 1, mode: "branch", createdAt: "2026-01-01", roster: { agents: [] }, missions: [] });
+    await writeFile(store.paths.state, content, "utf8");
+
+    for (const result of [
+      await mode.enable({ sessionID: "ses_owner" }),
+      await mode.disable({ sessionID: "ses_owner" }),
+      await mode.teardown({ sessionID: "ses_owner" }),
+    ]) expect(result).toMatchObject({ ok: false, reason: "foreign-state" });
+    await expect(mode.status()).rejects.toBeInstanceOf(ForeignTowerStateError);
+    expect(teardownCalls).toEqual([]);
+    expect(await readFile(store.paths.state, "utf8")).toBe(content);
+    expect(await readdir(store.paths.comms)).toEqual(["state.json"]);
+  });
+
   test("enable records mode, base, and owner", async () => {
     const { store, mode } = await harness();
     const result = await mode.enable({ sessionID: "ses_owner" });

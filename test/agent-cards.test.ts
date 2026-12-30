@@ -10,6 +10,7 @@ import {
 } from "../src/agent-cards";
 import type { MissionFile, ReviewFile, RosterEntry, TowerState } from "../src/store";
 import { isTowerAgentsSnapshot } from "../gui/logic";
+import { ForeignTowerStateError } from "../src/foreign-state";
 
 const NOW = 1_800_000_000_000;
 
@@ -324,6 +325,49 @@ describe("collectAgentsSnapshot", () => {
       },
     };
     await expect(collectAgentsSnapshot(failingStore, async () => session(), NOW)).rejects.toThrow("store unavailable");
+  });
+
+  test("maps foreign state to the stable snapshot failure reason", async () => {
+    const store = fakeStore(undefined);
+    const failingStore: AgentStorePort = {
+      ...store,
+      async readState() {
+        throw new ForeignTowerStateError("Kimi Code Tower state");
+      },
+    };
+    const failed = await runSnapshotHandler(failingStore, async () => session(), {
+      error: (type, message, data) => ({ type, message, data }),
+    });
+    expect(failed).toMatchObject({ type: "snapshot_failed", data: { reason: "foreign-state" } });
+    if (!("canonical" in failed)) expect(failed.message).toContain("Kimi Code Tower state");
+  });
+
+  test("keeps the full foreign refusal remedy while truncating generic failures", async () => {
+    const remedy = "Move .tower/comms (and .tower/worktrees if present) away or continue in Kimi Code Tower.";
+    const store = fakeStore(undefined);
+    const foreignStore: AgentStorePort = {
+      ...store,
+      async readState() {
+        throw new ForeignTowerStateError(`${"evidence ".repeat(40)}${remedy}`);
+      },
+    };
+    const foreign = await runSnapshotHandler(foreignStore, async () => session(), {
+      error: (type, message, data) => ({ type, message, data }),
+    });
+    expect(foreign).toMatchObject({ type: "snapshot_failed", data: { reason: "foreign-state" } });
+    if (!("canonical" in foreign)) expect(foreign.message).toContain(remedy);
+
+    const genericStore: AgentStorePort = {
+      ...store,
+      async readState() {
+        throw new Error("x".repeat(400));
+      },
+    };
+    const generic = await runSnapshotHandler(genericStore, async () => session(), {
+      error: (type, message, data) => ({ type, message, data }),
+    });
+    expect(generic).toMatchObject({ type: "snapshot_failed" });
+    if (!("canonical" in generic)) expect(generic.message.length).toBe("读取 Tower 子 Agent 失败: ".length + 240);
   });
 
   test("returns empty mode-off snapshot when state.json is absent", async () => {

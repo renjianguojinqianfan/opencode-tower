@@ -20,6 +20,7 @@ import {
   sameReviewBinding,
 } from "./store";
 import { TowerStore } from "./store";
+import { isForeignTowerStateError } from "./foreign-state";
 import { slugify, TicketGraphPlanner, type MissionKind, type WorkItem, type WorkItemMissionPlan } from "./work-item";
 
 export type { MissionKind } from "./work-item";
@@ -250,6 +251,11 @@ function fail(reason: string, message: string): { ok: false; reason: string; mes
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function storeFailure(error: unknown): { ok: false; reason: string; message: string } {
+  if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
+  return fail("store-error", errorMessage(error));
 }
 
 function snapshotSensitiveFailure(paths: string[], base: string) {
@@ -1186,7 +1192,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (message.startsWith("max-running:")) {
         return fail("max-running", message.slice("max-running:".length).trim());
       }
-      return fail("store-error", message);
+      return storeFailure(error);
     }
 
     try {
@@ -1273,7 +1279,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("mission-exists:")) {
           return fail("mission-exists", error.message.slice("mission-exists:".length).trim());
         }
-        return fail("store-error", errorMessage(error));
+        return storeFailure(error);
       }
       await noteProgress();
       return {
@@ -1793,6 +1799,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           text: reviewerBrief(updated, review, mission.base, history),
         });
       } catch (error) {
+        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
         return fail(
           "reviewer-prompt-failed",
           `Reviewer session ${reviewerSessionID} was created but the briefing failed: ${errorMessage(error)}`,
@@ -1868,8 +1875,8 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         { type: "review-completed", missionID: mission.id, status: input.status, round: review.round, tip: review.tip },
       );
       // State is committed first; archiving is idempotent per round and only
-      // adds reviewer context for the next round, so archive failure is logged
-      // and must not fail the review.
+      // adds reviewer context for the next round. Archive failure, including
+      // foreign-state, is logged best-effort and must not fail the committed review.
       try {
         await store.archiveReview(completedReview);
       } catch (error) {
@@ -2725,7 +2732,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("terminal-mission:")) {
           return fail("terminal-mission", error.message.slice("terminal-mission:".length).trim());
         }
-        return fail("store-error", errorMessage(error));
+        return storeFailure(error);
       }
 
       for (const sessionID of sessionsToStop) {
@@ -3033,7 +3040,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           { type: "final-review-requested", target: input.target, targetTip, integrationTip, reviewerSessionID },
         );
       } catch (error) {
-        return fail("store-error", errorMessage(error));
+        return storeFailure(error);
       }
       try {
         await sessions.prompt({
@@ -3093,7 +3100,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("no-pending-final-review:")) {
           return fail("no-pending-final-review", error.message.slice("no-pending-final-review:".length).trim());
         }
-        return fail("store-error", errorMessage(error));
+        return storeFailure(error);
       }
       if (completed.status === "clean") {
         const closed = await closeFinalTickets(completed);
@@ -3116,7 +3123,19 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     },
 
     async reconcile() {
-      const state = await readState();
+      let state: TowerState | undefined;
+      try {
+        state = await readState();
+      } catch (error) {
+        if (!isForeignTowerStateError(error)) throw error;
+        pendingGaps.clear();
+        alertedGaps.clear();
+        return {
+          ok: true,
+          message: "Foreign Tower state; reconcile skipped.",
+          data: { gaps: [], woke: false, skipped: "foreign-state" },
+        };
+      }
       if (!state || state.mode !== "on") {
         pendingGaps.clear();
         alertedGaps.clear();

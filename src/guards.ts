@@ -1,6 +1,17 @@
 import { resolve, win32 } from "node:path";
 import type { TowerRole } from "./roles";
 
+export class TowerRefusal extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TowerRefusal";
+  }
+}
+
+export function isTowerRefusal(error: unknown): error is TowerRefusal {
+  return error instanceof TowerRefusal;
+}
+
 export function isForbiddenWorkerGitCommand(command: string): boolean {
   return command
     .split(/[;&|\n]/)
