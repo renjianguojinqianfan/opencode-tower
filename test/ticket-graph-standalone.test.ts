@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -269,6 +269,53 @@ test("execute.before blocks destructive shell commands while Tower is on", async
   }
 }, 30000);
 
+test("execute.before fails open when reading Tower state throws", async () => {
+  const loaded = await load();
+  const readState = spyOn(TowerStore.prototype, "readState").mockImplementation(async () => {
+    throw new ReferenceError("hasKimiOnlyDirectory is not defined");
+  });
+  try {
+    await loaded.executeShell("ses_tower", "git reset --hard");
+  } finally {
+    readState.mockRestore();
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("context hook fails open without partial mutation when reading Tower state throws", async () => {
+  const loaded = await load();
+  const readState = spyOn(TowerStore.prototype, "readState").mockImplementation(async () => {
+    throw new Error("boom");
+  });
+  try {
+    const event = await loaded.context("ses_tower", ["TowerPlan", "read"]);
+    expect(Object.keys(event.tools).sort()).toEqual(["TowerPlan", "read"]);
+    expect(event.system).toEqual([]);
+  } finally {
+    readState.mockRestore();
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("context hook fails open without partial mutation when reading a worker mission throws", async () => {
+  const loaded = await load();
+  const store = new TowerStore(loaded.dir);
+  await store.updateState((state) => {
+    state.roster["ses_worker"] = { role: "worker", mission: "m1", status: "active" };
+  });
+  const readMission = spyOn(TowerStore.prototype, "readMission").mockImplementation(async () => {
+    throw new Error("boom");
+  });
+  try {
+    const event = await loaded.context("ses_worker", ["TowerPlan", "TowerComplete", "subagent", "question", "read"]);
+    expect(Object.keys(event.tools).sort()).toEqual(["TowerComplete", "TowerPlan", "question", "read", "subagent"]);
+    expect(event.system).toEqual([]);
+  } finally {
+    readMission.mockRestore();
+    await loaded.cleanup();
+  }
+}, 30000);
+
 test("server plugin loads with zero skills and keeps manual TowerPlan available", async () => {
   const loaded = await load();
   try {
@@ -408,6 +455,17 @@ test("context hook injects recent review history into the reviewer brief", async
     expect(brief).toContain("Previous review rounds:");
     expect(brief).toContain("- Round 1: hold — fix the edge");
     expect(brief).toContain("Findings: (none)");
+
+    const listReviewHistory = spyOn(TowerStore.prototype, "listReviewHistory").mockImplementation(async () => {
+      throw new Error("boom");
+    });
+    try {
+      const withoutHistory = await loaded.context("ses_review", [...ALL_TOWER_TOOLS]);
+      expect(Object.keys(withoutHistory.tools).sort()).toEqual(["TowerFinding", "TowerReview", "TowerSend"]);
+      expect(withoutHistory.system.some((entry) => entry.text.includes("Tower reviewer briefing"))).toBe(true);
+    } finally {
+      listReviewHistory.mockRestore();
+    }
   } finally {
     await loaded.cleanup();
   }
@@ -724,6 +782,29 @@ test("server plugin clears owner autoWake backoff on owner success but not worke
     loaded.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_worker" } });
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect((await store.readState())?.autoWake?.consecutive).toBe(3);
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("event subscription skips malformed events and continues processing", async () => {
+  const loaded = await load();
+  try {
+    const store = new TowerStore(loaded.dir);
+    await store.updateState((state) => {
+      state.autoWake = {
+        lastWakeAt: "2026-01-01T00:00:00.000Z",
+        consecutive: 3,
+        backoffUntil: "2026-01-01T00:05:00.000Z",
+      };
+    });
+    loaded.emitEvent({ type: "session.execution.failed", data: {} });
+    loaded.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_tower" } });
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if ((await store.readState())?.autoWake?.backoffUntil === undefined) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect((await store.readState())?.autoWake?.backoffUntil).toBeUndefined();
   } finally {
     await loaded.cleanup();
   }

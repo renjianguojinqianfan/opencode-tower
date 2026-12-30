@@ -6,8 +6,10 @@ import { createGitPort } from "./git";
 import {
   detectDestructiveCommand,
   isConflictResolutionCommand,
+  isTowerRefusal,
   isForbiddenWorkerGitCommand,
   manualGitRefusal,
+  TowerRefusal,
   type DestructiveCommandKind,
 } from "./guards";
 import { gitLeaseActive } from "./lease";
@@ -161,8 +163,10 @@ export default Plugin.define({
     const loadedAt = Date.now();
     const store = new TowerStore(canonical);
     const readStateSafely = () => store.readState().catch((error: unknown) => {
-      if (isForeignTowerStateError(error)) return undefined;
-      throw error;
+      if (!isForeignTowerStateError(error)) {
+        console.warn(`[tower] state read failed; skipped: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      return undefined;
     });
 
     const versionWarning = opencodeVersionWarning(ctx.app.version);
@@ -297,9 +301,20 @@ export default Plugin.define({
       await mission.lifecycle({ sessionID, state, ...(detail ? { detail } : {}) }).catch(() => undefined);
     }
 
+    async function safeHook(name: string, run: () => Promise<void>): Promise<void> {
+      try {
+        await run();
+      } catch (error) {
+        if (isTowerRefusal(error)) throw error;
+        console.warn(`[tower] ${name} hook failed; skipped: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+
     try {
       await ctx.session.hook("experimental.idle", async (event) => {
-        await recordLifecycle(event.sessionID, "idle");
+        await safeHook("experimental.idle", async () => {
+          await recordLifecycle(event.sessionID, "idle");
+        });
       });
     } catch (error) {
       console.warn(`[tower] idle hook unavailable; using execution events: ${String(error)}`);
@@ -310,27 +325,31 @@ export default Plugin.define({
       try {
         for await (const event of ctx.event.subscribe()) {
           if (!listening) return;
-          if (event.type === "session.idle") {
-            await recordLifecycle(event.data.sessionID, "idle");
-          } else if (event.type === "session.execution.failed") {
-            await recordLifecycle(event.data.sessionID, "failed", event.data.error.message);
-            await handleOwnerWakeFailure(
-              {
-                sessionID: event.data.sessionID,
-                message: event.data.error.message,
-                ...(event.data.error.retryAfterMs !== undefined
-                  ? { retryAfterMs: event.data.error.retryAfterMs }
-                  : {}),
-              },
-              {
-                readState: () => store.readState(),
-                noteWakeFailure: (message, retryAfterMs) => mission.noteWakeFailure(message, retryAfterMs),
-              },
-            );
-          } else if (event.type === "session.execution.interrupted") {
-            await recordLifecycle(event.data.sessionID, "interrupted", event.data.reason);
-          } else if (event.type === "session.execution.succeeded") {
-            await mission.ownerSucceeded(event.data.sessionID).catch(() => false);
+          try {
+            if (event.type === "session.idle") {
+              await recordLifecycle(event.data.sessionID, "idle");
+            } else if (event.type === "session.execution.failed") {
+              await recordLifecycle(event.data.sessionID, "failed", event.data.error.message);
+              await handleOwnerWakeFailure(
+                {
+                  sessionID: event.data.sessionID,
+                  message: event.data.error.message,
+                  ...(event.data.error.retryAfterMs !== undefined
+                    ? { retryAfterMs: event.data.error.retryAfterMs }
+                    : {}),
+                },
+                {
+                  readState: () => store.readState(),
+                  noteWakeFailure: (message, retryAfterMs) => mission.noteWakeFailure(message, retryAfterMs),
+                },
+              );
+            } else if (event.type === "session.execution.interrupted") {
+              await recordLifecycle(event.data.sessionID, "interrupted", event.data.reason);
+            } else if (event.type === "session.execution.succeeded") {
+              await mission.ownerSucceeded(event.data.sessionID).catch(() => false);
+            }
+          } catch (error) {
+            console.warn(`[tower] event handling failed; skipped: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
       } catch (error) {
@@ -344,109 +363,116 @@ export default Plugin.define({
     })();
 
     await ctx.session.hook("context", async (event) => {
-      const state = await readStateSafely();
-      const entry = state && state.mode === "on" ? state.roster[event.sessionID] : undefined;
-      const role = entry?.role ?? null;
-      const finalReview = state?.finalReview;
-      const isFinalReviewer = Boolean(
-        role === "reviewer" &&
-          entry?.mission === null &&
-          entry.status === "active" &&
-          finalReview?.status === "pending" &&
-          finalReview.reviewerSessionID === event.sessionID,
-      );
-      const allowed = allowedTools(role, { finalReviewer: isFinalReviewer });
-
-      for (const name of ALL_TOWER_TOOLS) {
-        if (!allowed.has(name)) delete event.tools[name];
-      }
-      if (role === "worker" || role === "reviewer") {
-        delete event.tools.subagent;
-        delete event.tools.question;
-      }
-
-      if (role === "tower") {
-        event.system.push({
-          type: "text",
-          text: "You are the Tower controller. Plan, spawn, and review missions; do not write mission code yourself.",
+      await safeHook("context", async () => {
+        const state = await store.readState().catch((error: unknown) => {
+          if (isForeignTowerStateError(error)) return undefined;
+          throw error;
         });
-      }
-      if (role === "worker" && entry?.mission) {
-        const current = (await store.readMission(entry.mission)) as Mission | undefined;
-        if (current) {
-          event.system.push({ type: "text", text: `Tower worker briefing:\n${workerBrief(current)}` });
-        }
-      }
-      if (role === "reviewer" && entry?.mission) {
-        const current = (await store.readMission(entry.mission)) as Mission | undefined;
-        const review = await store.readReview(entry.mission);
-        if (current && review) {
-          const history = await store.listReviewHistory(current.id).catch(() => []);
-          event.system.push({
+        const entry = state && state.mode === "on" ? state.roster[event.sessionID] : undefined;
+        const role = entry?.role ?? null;
+        const finalReview = state?.finalReview;
+        const isFinalReviewer = Boolean(
+          role === "reviewer" &&
+            entry?.mission === null &&
+            entry.status === "active" &&
+            finalReview?.status === "pending" &&
+            finalReview.reviewerSessionID === event.sessionID,
+        );
+        const allowed = allowedTools(role, { finalReviewer: isFinalReviewer });
+        const system: Array<{ type: "text"; text: string }> = [];
+
+        if (role === "tower") {
+          system.push({
             type: "text",
-            text: `Tower reviewer briefing:\n${reviewerBrief(current, review, current.base, history)}`,
+            text: "You are the Tower controller. Plan, spawn, and review missions; do not write mission code yourself.",
           });
         }
-      }
-      if (isFinalReviewer && finalReview && state?.base) {
-        const missions = (await store.listMissions()) as Mission[];
-        event.system.push({
-          type: "text",
-          text: `Tower final reviewer briefing:\n${finalReviewerBrief(finalReview, state.base, finalAcceptance(missions))}`,
-        });
-      }
+        if (role === "worker" && entry?.mission) {
+          const current = (await store.readMission(entry.mission)) as Mission | undefined;
+          if (current) system.push({ type: "text", text: `Tower worker briefing:\n${workerBrief(current)}` });
+        }
+        if (role === "reviewer" && entry?.mission) {
+          const current = (await store.readMission(entry.mission)) as Mission | undefined;
+          const review = await store.readReview(entry.mission);
+          if (current && review) {
+            const history = await store.listReviewHistory(current.id).catch(() => []);
+            system.push({
+              type: "text",
+              text: `Tower reviewer briefing:\n${reviewerBrief(current, review, current.base, history)}`,
+            });
+          }
+        }
+        if (isFinalReviewer && finalReview && state?.base) {
+          const missions = (await store.listMissions()) as Mission[];
+          system.push({
+            type: "text",
+            text: `Tower final reviewer briefing:\n${finalReviewerBrief(finalReview, state.base, finalAcceptance(missions))}`,
+          });
+        }
+
+        for (const name of ALL_TOWER_TOOLS) {
+          if (!allowed.has(name)) delete event.tools[name];
+        }
+        if (role === "worker" || role === "reviewer") {
+          delete event.tools.subagent;
+          delete event.tools.question;
+        }
+        event.system.push(...system);
+      });
     });
 
     await ctx.tool.hook("execute.before", async (event) => {
-      if (event.tool !== "shell") return;
-      const state = await readStateSafely();
-      if (!state || state.mode !== "on") return;
-      const entry = state.roster[event.sessionID];
-      const role = entry?.role;
-      const command = (event.input as { command?: string } | undefined)?.command ?? "";
+      await safeHook("execute.before", async () => {
+        if (event.tool !== "shell") return;
+        const state = await readStateSafely();
+        if (!state || state.mode !== "on") return;
+        const entry = state.roster[event.sessionID];
+        const role = entry?.role;
+        const command = (event.input as { command?: string } | undefined)?.command ?? "";
 
-      let directory: string | undefined;
-      try {
-        const info = await ctx.session.get({ sessionID: event.sessionID });
-        const candidate = info?.location?.directory;
-        if (typeof candidate === "string" && candidate.length > 0) directory = candidate;
-      } catch {
-        directory = undefined;
-      }
-      // Unknown session directory is treated conservatively: only .tower deletion is
-      // blocked so a worktree worker is never refused by mistake.
-      const destructive = detectDestructiveCommand(command, {
-        ...(directory !== undefined ? { sessionDirectory: directory } : {}),
-        canonical: store.canonical,
+        let directory: string | undefined;
+        try {
+          const info = await ctx.session.get({ sessionID: event.sessionID });
+          const candidate = info?.location?.directory;
+          if (typeof candidate === "string" && candidate.length > 0) directory = candidate;
+        } catch {
+          directory = undefined;
+        }
+        // Unknown session directory is treated conservatively: only .tower deletion is
+        // blocked so a worktree worker is never refused by mistake.
+        const destructive = detectDestructiveCommand(command, {
+          ...(directory !== undefined ? { sessionDirectory: directory } : {}),
+          canonical: store.canonical,
+        });
+        if (destructive) {
+          throw new TowerRefusal(DESTRUCTIVE_REFUSALS[destructive]);
+        }
+
+        if (!isForbiddenWorkerGitCommand(command)) return;
+
+        let conflictResolution = false;
+        if (role === "worker" && entry?.mission) {
+          const mission = (await store.readMission(entry.mission)) as Mission | undefined;
+          conflictResolution = Boolean(
+            mission &&
+              needsWorkerConflictResolution(mission) &&
+              isConflictResolutionCommand(command, mission.base),
+          );
+        }
+
+        const refusal = manualGitRefusal({
+          mode: state.mode,
+          role,
+          lease: gitLeaseActive(event.sessionID),
+          conflictResolution,
+        });
+        if (refusal === "worker-merge") {
+          throw new TowerRefusal("Tower refused (worker-merge): workers and reviewers cannot merge or rebase.");
+        }
+        if (refusal === "manual-git") {
+          throw new TowerRefusal("Tower refused (manual-git): use TowerMerge or TowerRebase; manual git merge/rebase is blocked.");
+        }
       });
-      if (destructive) {
-        throw new Error(DESTRUCTIVE_REFUSALS[destructive]);
-      }
-
-      if (!isForbiddenWorkerGitCommand(command)) return;
-
-      let conflictResolution = false;
-      if (role === "worker" && entry?.mission) {
-        const mission = (await store.readMission(entry.mission)) as Mission | undefined;
-        conflictResolution = Boolean(
-          mission &&
-            needsWorkerConflictResolution(mission) &&
-            isConflictResolutionCommand(command, mission.base),
-        );
-      }
-
-      const refusal = manualGitRefusal({
-        mode: state.mode,
-        role,
-        lease: gitLeaseActive(event.sessionID),
-        conflictResolution,
-      });
-      if (refusal === "worker-merge") {
-        throw new Error("Tower refused (worker-merge): workers and reviewers cannot merge or rebase.");
-      }
-      if (refusal === "manual-git") {
-        throw new Error("Tower refused (manual-git): use TowerMerge or TowerRebase; manual git merge/rebase is blocked.");
-      }
     });
 
     await ctx.command.transform((editor) => {
