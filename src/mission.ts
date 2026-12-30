@@ -269,6 +269,12 @@ function clearRosterLifecycle(entry: RosterEntry): void {
   delete entry.expectedInterrupt;
 }
 
+function clearRosterLifecycleKeepingInterrupt(entry: RosterEntry): void {
+  const expectedInterrupt = entry.expectedInterrupt;
+  clearRosterLifecycle(entry);
+  if (expectedInterrupt !== undefined) entry.expectedInterrupt = expectedInterrupt;
+}
+
 function normalizeArtifactPaths(paths: string[]): { ok: true; paths: string[] } | { ok: false; message: string } {
   const normalized: string[] = [];
   for (const raw of paths) {
@@ -1852,11 +1858,8 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           await tx.writeMission(updated);
           const current = tx.state.roster[input.sessionID];
           if (current) {
-            const released: RosterEntry = { ...current, status: "released" };
-            const expectedInterrupt = released.expectedInterrupt;
-            clearRosterLifecycle(released);
-            if (expectedInterrupt !== undefined) released.expectedInterrupt = expectedInterrupt;
-            tx.state.roster[input.sessionID] = released;
+            current.status = "released";
+            clearRosterLifecycleKeepingInterrupt(current);
           }
           if (input.status !== "clean") {
             reactivateWorker(tx, mission);
@@ -2768,10 +2771,8 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           await tx.writeMission(updated);
           const roster = tx.state.roster[mission.owner!];
           if (roster) {
-            const expectedInterrupt = roster.expectedInterrupt;
             roster.status = "active";
-            clearRosterLifecycle(roster);
-            if (expectedInterrupt !== undefined) roster.expectedInterrupt = expectedInterrupt;
+            clearRosterLifecycleKeepingInterrupt(roster);
           }
         },
         { type: "mission-resumed", missionID: mission.id, sessionID: mission.owner, previousStatus: mission.status },
