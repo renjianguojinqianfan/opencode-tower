@@ -91,7 +91,7 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
     }
   }
 
-  async function foreignSafe<T>(run: () => Promise<T>): Promise<T | ModeResult> {
+  async function foreignSafe(run: () => Promise<ModeResult>): Promise<ModeResult> {
     try {
       return await run();
     } catch (error) {
@@ -111,14 +111,14 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
 
   return {
     async enable(input) {
-      return foreignSafe(() => enable(input));
+      return foreignSafe(() => enableImpl(input));
     },
 
     async disable(input) {
       return foreignSafe(async () => {
         const missingOwner = await requireOwner(input.sessionID);
         if (missingOwner) return missingOwner;
-        return disable(input.sessionID);
+        return disableImpl(input.sessionID);
       });
     },
 
@@ -126,7 +126,7 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
       return foreignSafe(async () => {
         const missingOwner = await requireOwner(input.sessionID);
         if (missingOwner) return missingOwner;
-        return teardown(input);
+        return teardownImpl(input);
       });
     },
 
@@ -193,7 +193,7 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
     },
   };
 
-  async function enable(input: { sessionID: string; base?: string }): Promise<ModeResult> {
+  async function enableImpl(input: { sessionID: string; base?: string }): Promise<ModeResult> {
     const current = await store.readState();
     const explicitBase = input.base?.trim() || null;
     if (explicitBase && current?.mode === "on") {
@@ -244,7 +244,7 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
     return { ok: true, message: `on; base ${requestedBase}.` };
   }
 
-  async function disable(ownerSessionID: string): Promise<ModeResult> {
+  async function disableImpl(ownerSessionID: string): Promise<ModeResult> {
     const state = (await store.readState())!;
     const liveWorkers: string[] = [];
     for (const [workerSessionID, entry] of Object.entries(state.roster)) {
@@ -278,7 +278,7 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
     return { ok: true, message: "off; branches and .tower/comms were retained." };
   }
 
-  async function teardown(input: { sessionID: string }): Promise<ModeResult> {
+  async function teardownImpl(input: { sessionID: string }): Promise<ModeResult> {
     if (!options.teardown) {
       return fail("teardown-unavailable", "Worktree teardown is not wired to the mission service.");
     }

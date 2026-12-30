@@ -3,7 +3,7 @@ import { appendFile, mkdir, open, readFile, readdir, rename, stat, truncate, unl
 import { basename, join } from "node:path";
 import { validateFinding, validateFindings, type Finding, type ReviewFinding } from "./findings";
 import type { TowerRole } from "./roles";
-import { ForeignTowerStateError, hasKimiOnlyDirectory, kimiStateEvidence, looksLikeKimiTowerState } from "./foreign-state";
+import { ForeignTowerStateError, isErrno, kimiDirectoryEvidence, kimiStateEvidence, looksLikeKimiTowerState } from "./foreign-state";
 
 export type TowerModeState = "on" | "off";
 
@@ -152,10 +152,6 @@ function emptyState(): TowerState {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function isErrno(error: unknown, code: string): boolean {
-  return typeof error === "object" && error !== null && (error as NodeJS.ErrnoException).code === code;
 }
 
 async function writeJsonAtomic(target: string, value: unknown): Promise<void> {
@@ -321,10 +317,11 @@ export class TowerStore {
   }
 
   private async assertNotForeign(result: JsonFileRead): Promise<void> {
-    if (await hasKimiOnlyDirectory(this.canonical)) {
-      throw this.foreignStateError("directory looks like Kimi Code Tower");
+    const directoryEvidence = await kimiDirectoryEvidence(this.canonical);
+    if (directoryEvidence.length > 0) {
+      throw this.foreignStateError(`directory looks like Kimi Code Tower (${directoryEvidence.join(", ")})`);
     }
-    if (result.kind === "ok" && !isValidStateShape(result.value) && looksLikeKimiTowerState(result.value)) {
+    if (result.kind === "ok" && looksLikeKimiTowerState(result.value)) {
       throw this.foreignStateError(`state.json looks like Kimi Code Tower (${kimiStateEvidence(result.value).join(", ")})`);
     }
   }
@@ -391,7 +388,7 @@ export class TowerStore {
 
   private foreignStateError(evidence: string): ForeignTowerStateError {
     return new ForeignTowerStateError(
-      `Foreign Tower state at .tower/comms: ${evidence}; this plugin refuses to read, back up, or overwrite it. Move .tower/comms away or continue in Kimi Code Tower.`,
+      `Foreign Tower state at .tower/comms: ${evidence}; this plugin refuses to read, back up, or overwrite it. Move .tower/comms (and .tower/worktrees if present) away or continue in Kimi Code Tower.`,
     );
   }
 
@@ -503,7 +500,6 @@ export class TowerStore {
   }
 
   async readReview(id: string): Promise<ReviewFile | undefined> {
-    await this.assertNotForeignState();
     if (!MISSION_ID_PATTERN.test(id)) throw new Error(`invalid mission id: ${id}`);
     return this.readValidatedFile(join(this.paths.reviews, `${id}.json`), isValidReviewShape);
   }
@@ -666,7 +662,6 @@ export class TowerStore {
   }
 
   async readMission(id: string): Promise<MissionFile | undefined> {
-    await this.assertNotForeignState();
     if (!MISSION_ID_PATTERN.test(id)) throw new Error(`invalid mission id: ${id}`);
     return this.readValidatedFile(join(this.paths.missions, `${id}.json`), isValidMissionShape);
   }

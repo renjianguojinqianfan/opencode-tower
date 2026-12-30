@@ -35,6 +35,7 @@ import {
 } from "../src/mission";
 import { createTowerMode } from "../src/mode";
 import { TowerStore, type ReviewFile } from "../src/store";
+import { ForeignTowerStateError } from "../src/foreign-state";
 
 const dirs: string[] = [];
 
@@ -1810,6 +1811,19 @@ describe("mission service", () => {
     expect(updated.completionTip).toBe("tip:t1");
     expect(updated.completionReport).toBe("alpha works");
     expect(notifications.at(-1)).toContain("Mission t1 completed");
+  });
+
+  test("requestReview maps foreign history failures to foreign-state", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    store.listReviewHistory = async () => { throw new ForeignTowerStateError("Kimi Code Tower state"); };
+
+    expect(await service.requestReview({ missionID: "t1" })).toMatchObject({
+      ok: false,
+      reason: "foreign-state",
+      message: "Kimi Code Tower state",
+    });
   });
 
   test("requests a detached review worktree at the completion tip and binds the reviewer session", async () => {

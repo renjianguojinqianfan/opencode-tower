@@ -186,7 +186,7 @@ describe("TowerStore", () => {
         const error = await run().catch((cause: unknown) => cause);
         expect(isForeignTowerStateError(error)).toBe(true);
         expect(await readFile(store.paths.state, "utf8")).toBe(content);
-        expect(await readdir(store.paths.comms)).toEqual(["MISSIONS.md", "state.json"]);
+        expect((await readdir(store.paths.comms)).sort()).toEqual(["MISSIONS.md", "state.json"]);
       }
     });
   }
@@ -201,7 +201,10 @@ describe("TowerStore", () => {
       () => store.updateState(() => undefined),
       () => store.transaction(() => undefined),
     ]) {
-      expect(isForeignTowerStateError(await run().catch((error: unknown) => error))).toBe(true);
+      const error = await run().catch((cause: unknown) => cause);
+      expect(isForeignTowerStateError(error)).toBe(true);
+      expect(error instanceof Error ? error.message : "").toContain(".tower/worktrees");
+      expect(error instanceof Error ? error.message : "").toContain("Move .tower/comms (and .tower/worktrees");
     }
     await expect(stat(store.paths.comms)).rejects.toThrow();
   });
@@ -227,7 +230,7 @@ describe("TowerStore", () => {
         join(store.paths.findings, "f.json"),
       ];
       if (withState) for (const file of files) await writeFile(file, "{broken", "utf8");
-      const before = await readdir(store.paths.comms);
+      const before = (await readdir(store.paths.comms)).sort();
 
       for (const run of [
         () => store.listMissions(),
@@ -241,9 +244,9 @@ describe("TowerStore", () => {
       }
       if (withState) {
         for (const file of files) expect(await readFile(file, "utf8")).toBe("{broken");
-        expect(await readdir(store.paths.reviewHistory)).toEqual(["M1-r1.json"]);
+        expect((await readdir(store.paths.reviewHistory)).sort()).toEqual(["M1-r1.json"]);
       }
-      expect(await readdir(store.paths.comms)).toEqual(before);
+      expect((await readdir(store.paths.comms)).sort()).toEqual(before);
     });
   }
 
@@ -269,6 +272,24 @@ describe("TowerStore", () => {
     expect((await store.readState())?.base).toBe("main");
   });
 
+  test("valid-shape state with Kimi evidence is refused without writes", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir);
+    await mkdir(store.paths.comms, { recursive: true });
+    const content = JSON.stringify({
+      version: 1, mode: "off", createdAt: "2026-01-01", roster: { agents: [] }, missions: [], reviews: {},
+    });
+    await writeFile(store.paths.state, content, "utf8");
+
+    for (const run of [() => store.readState(), () => store.updateState(() => undefined)]) {
+      const error = await run().catch((cause: unknown) => cause);
+      expect(isForeignTowerStateError(error)).toBe(true);
+      expect(error instanceof Error ? error.message : "").toContain("createdAt");
+    }
+    expect(await readFile(store.paths.state, "utf8")).toBe(content);
+    expect((await readdir(store.paths.comms)).sort()).toEqual(["state.json"]);
+  });
+
   test("Kimi-shaped state is refused even when our evidence exists", async () => {
     const dir = await tempDir();
     const store = new TowerStore(dir);
@@ -277,7 +298,7 @@ describe("TowerStore", () => {
     await writeFile(store.paths.state, JSON.stringify({ mode: "branch" }), "utf8");
 
     expect(isForeignTowerStateError(await store.readState().catch((error: unknown) => error))).toBe(true);
-    expect(await readdir(store.paths.comms)).toEqual(["log.jsonl", "state.json"]);
+    expect((await readdir(store.paths.comms)).sort()).toEqual(["log.jsonl", "state.json"]);
   });
 
   test("writes state atomically and preserves unknown fields", async () => {

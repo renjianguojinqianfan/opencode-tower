@@ -38,7 +38,7 @@ export function foreignRefusalMessage(error: ForeignTowerStateError): string {
   return `Tower refused (foreign-state): ${error.message}`;
 }
 
-function isErrno(error: unknown, code: string): boolean {
+export function isErrno(error: unknown, code: string): boolean {
   return typeof error === "object" && error !== null && (error as NodeJS.ErrnoException).code === code;
 }
 
@@ -66,23 +66,31 @@ async function directoryHasFile(directory: string, matches: (name: string) => bo
   return false;
 }
 
-export async function hasKimiOnlyDirectory(canonical: string): Promise<boolean> {
-  const comms = join(canonical, ".tower", "comms");
-  if (
-    await pathKindExists(join(comms, "log.jsonl"), "file") ||
+async function hasOurDirectoryEvidence(comms: string): Promise<boolean> {
+  return await pathKindExists(join(comms, "log.jsonl"), "file") ||
     await pathKindExists(join(comms, "lock"), "file") ||
     await directoryHasFile(join(comms, "missions"), (name) => name.endsWith(".json")) ||
     await directoryHasFile(join(comms, "reviews"), (name) => name.endsWith(".json")) ||
     await directoryHasFile(join(comms, "reviews", "history"), (name) => name.endsWith(".json")) ||
     await directoryHasFile(join(comms, "inbox"), (name) => name.endsWith(".json")) ||
-    await directoryHasFile(join(comms, "findings"), (name) => name.endsWith(".json"))
-  ) return false;
-  return await pathKindExists(join(comms, "MISSIONS.md"), "file") ||
-    await pathKindExists(join(comms, "log", "activity.log"), "file") ||
-    await pathKindExists(join(comms, "state.json.lock"), "file") ||
-    await pathKindExists(join(canonical, ".tower", "worktrees"), "dir") ||
-    await directoryHasFile(join(comms, "missions"), (name) => name.endsWith(".md")) ||
-    await directoryHasFile(join(comms, "reviews"), (name) => name.startsWith("review-") && name.endsWith(".md")) ||
-    await directoryHasFile(join(comms, "inbox"), (name) => name.endsWith(".md")) ||
-    await directoryHasFile(join(comms, "findings"), (name) => name.endsWith(".md"));
+    await directoryHasFile(join(comms, "findings"), (name) => name.endsWith(".json"));
+}
+
+export async function kimiDirectoryEvidence(canonical: string): Promise<string[]> {
+  const comms = join(canonical, ".tower", "comms");
+  if (await hasOurDirectoryEvidence(comms)) return [];
+  const evidence: string[] = [];
+  if (await pathKindExists(join(comms, "MISSIONS.md"), "file")) evidence.push(".tower/comms/MISSIONS.md");
+  if (await pathKindExists(join(comms, "log", "activity.log"), "file")) evidence.push(".tower/comms/log/activity.log");
+  if (await pathKindExists(join(comms, "state.json.lock"), "file")) evidence.push(".tower/comms/state.json.lock");
+  if (await pathKindExists(join(canonical, ".tower", "worktrees"), "dir")) evidence.push(".tower/worktrees");
+  if (await directoryHasFile(join(comms, "missions"), (name) => name.endsWith(".md"))) evidence.push(".tower/comms/missions/*.md");
+  if (await directoryHasFile(join(comms, "reviews"), (name) => name.startsWith("review-") && name.endsWith(".md"))) evidence.push(".tower/comms/reviews/review-*.md");
+  if (await directoryHasFile(join(comms, "inbox"), (name) => name.endsWith(".md"))) evidence.push(".tower/comms/inbox/*.md");
+  if (await directoryHasFile(join(comms, "findings"), (name) => name.endsWith(".md"))) evidence.push(".tower/comms/findings/*.md");
+  return evidence;
+}
+
+export async function hasKimiOnlyDirectory(canonical: string): Promise<boolean> {
+  return (await kimiDirectoryEvidence(canonical)).length > 0;
 }

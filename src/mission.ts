@@ -1799,6 +1799,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           text: reviewerBrief(updated, review, mission.base, history),
         });
       } catch (error) {
+        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
         return fail(
           "reviewer-prompt-failed",
           `Reviewer session ${reviewerSessionID} was created but the briefing failed: ${errorMessage(error)}`,
@@ -1879,6 +1880,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         await store.archiveReview(completedReview);
       } catch (error) {
+        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
         await store
           .appendLog({
             type: "review-archive-failed",
