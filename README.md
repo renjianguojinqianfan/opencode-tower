@@ -20,6 +20,7 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 { "$schema": "https://opencode.ai/config.json", "plugins": ["opencode-tower"] }
 ```
 需要固定版本时写成 `"opencode-tower@0.4.0"`。OpenCode 对未 pin 的 npm 插件缓存不自动刷新，升级后建议 pin 版本或清理 `~/.cache/opencode/npm/` 下对应缓存目录再重启。一个 `plugins` 条目会同时加载 server part（`/tower` 与 `Tower*` 工具）、TUI part（`./tui`）和桌面 GUI part。
+
 配置可放在**全局** `opencode.json(c)`，或将项目级配置提交到仓库。worker 的 worktree 是独立 location，只在主 checkout 声明插件可能导致 worker 看不到 `Tower*` 工具；桌面端加载 server 与 GUI，不加载 TUI 面板。
 
 ### 本地开发
@@ -42,6 +43,7 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 每个 mission 完成后请求独立 review；review clean 才 merge；遇到 stale-base 先 rebase。
 ```
 主控调用 `TowerPlan` + `TowerSpawn`；worker 在 scope 内实现、测试、提交并调用 `TowerComplete`。build mission 的 reviewer 只读，通过 `TowerReview` 返回 `clean` / `hold` / `fix-then-merge`，只有 clean、merge 已批准且 tip 匹配才可合并。survey 是零改动只读分支，merge 为 noop 且不需要 review；artifact 在 `TowerComplete` 带 `keyArtifacts`，主控用 `TowerMission action:"accept"` 将 `acceptanceTip` 绑定到 `completionTip`，review 仅 advisory。
+
 `TowerMission` 还支持 `resume`（恢复卡住或重启后的 worker）、`transcript`（截断的 worker transcript）、`inbox` / `inbox-ack`（读取与确认消息）；active roster 可用 `TowerSend` 发 inbox、用 `TowerFinding` 记录 finding。完整状态机、拒绝原因、merge/rebase 门禁与恢复语义见 [docs/protocol-invariants.md](docs/protocol-invariants.md)。
 
 ### 可选 ticket-graph 模式
@@ -61,8 +63,10 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
   "items": [{ "id": "alpha", "title": "Alpha feature", "deps": [], "acceptance": ["alpha works"], "scope": ["src/alpha.ts"], "context": "optional context" }]
 }
 ```
+
 先用 `TowerPlanItems { items }` 全量校验与预览，再用 `{ items, apply: true }` 原子落成 mission，随后调用 `TowerSpawnFrontier`。`scope` 必须显式提供，Tower 不推断。本地 JSON/markdown importer、`to-tickets` 与 `scopeMap` 见 [docs/work-item-importer.md](docs/work-item-importer.md)。
 `spawnRequiresDeps` 仅在 ticket-graph 下默认开启；`autoSpawn` 也仅在 ticket-graph 下生效。`TowerSpawnFrontier` 在任意模式都检查 deps 与 active scope。常用 options：`maxRunning`、`reconcile` / `reconcileIntervalMs`、`reviewerTimeoutMs`、`workItemPattern`、`autoSpawn`、`spawnRequiresDeps`，默认值与白名单见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §7。
+
 插件 options 也可按角色指定模型（`variant` 可选）：
 ```jsonc
 {
@@ -72,8 +76,10 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
   } }]
 }
 ```
-新建 worker 的模型优先级为 `本次显式 model` > `mission.model` > `workerModel` > owner 模型；reviewer 默认继承 Tower 模型，可用 `reviewerModel` 覆盖。显式模型形状非法返回 `invalid-input`，provider/model 不存在、停用或 variant 缺失返回 `model-unavailable`。模型只影响新建 session，resume/steer/返工复用原会话；细节见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §8。
-所有 mission 进入 `merged` / `abandoned` 后，可调用 `TowerFinalize { target }`，由只读 reviewer 通过 `TowerFinalReview` 提交 `clean` / `hold`。clean 只关闭 ticket-backed mission；本地 ticket 系统可注入 `TicketCloseAdapter`。完整语义见 [docs/ticket-graph.md](docs/ticket-graph.md)。
+
+新建 worker 的模型优先级为 `本次显式 model` > `mission.model` > `workerModel` > owner（Tower 主控）当前模型；reviewer 默认继承 owner（Tower 主控）当前模型，可用 `reviewerModel` 覆盖。显式模型形状非法返回 `invalid-input`，provider/model 不存在、停用或 variant 缺失返回 `model-unavailable`。模型只影响新建 session，resume/steer/返工复用原会话；细节见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §8。
+
+所有 mission 进入 `merged` / `abandoned` 后，可调用 `TowerFinalize { target }`，由只读 reviewer 通过 `TowerFinalReview` 提交 `clean` / `hold`。clean 只关闭已 merge 的 ticket-backed mission（abandoned 保留 retained）；本地 ticket 系统可注入 `TicketCloseAdapter`。完整语义见 [docs/ticket-graph.md](docs/ticket-graph.md)。
 
 ## TUI 面板
 - 打开方式：`Ctrl+P` → **Toggle Tower status**。`Ctrl+Shift+T` 可能被 Windows Terminal 占用，优先用 `Ctrl+P`。
@@ -86,11 +92,16 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
 - 数据来自 canonical `.tower/comms` roster（仅 worker/reviewer）与 `ctx.session.get`。released 不等于完成：idle 未交付、pause、abandon、中断显示「已停止」并在 tooltip 说明；死亡/执行失败显示「失败」；会话删除或查询失败时保守显示为未运行。
 - 纯只读：server 仅注册 `snapshot` RPC，错误为 `snapshot_failed`，没有写操作或停止按钮。点卡片通过 `Tabs.Open` 打开子 Agent 会话。
 - 「刷新」按钮、session 事件防抖刷新、15 秒兜底轮询与断线重连共同更新快照；首次等 `props.directory` 非空，随后固定 canonical 目录。把插件写进 `opencode.json(c)` 的 `plugins`（全局或项目配置），**不要写进 `cli.json`**。
-`gui/plugin.toml` 使用 contract `1.22`，能力仅为 `server-rpc`；桌面按文件 SHA-256 记忆信任，修改文件或切换开关后会重新询问。`Settings > Extensions > Plugins` 的开关只关闭桌面 UI，server/mission 继续运行；在 `plugins` 中写 `"-tower"` 才关闭整个插件。本地修改后点 `Reload`；`--plugin-dir` / `--plugin-hot` 是 `opencode-desktop` 参数，桌面已运行时第二个带 `--plugin-dir` 的启动受单实例转发限制。GUI 来自 app 自己 server 的全局或 active 本地项目配置，远程 server 可能不列出它。
+
+- 信任与重载：`gui/plugin.toml` 使用 contract `1.22`，能力仅为 `server-rpc`；桌面按文件 SHA-256 记忆信任，修改文件或切换开关后会重新询问。本地修改后点 `Reload`。
+- 开关与彻底关闭：`Settings > Extensions > Plugins` 的开关只关闭桌面 UI，server/mission 继续运行；在 `plugins` 中写 `"-tower"` 才关闭整个插件。
+- 开发参数与远程 server：`--plugin-dir` / `--plugin-hot` 是 `opencode-desktop` 参数，桌面已运行时第二个带 `--plugin-dir` 的启动受单实例转发限制。GUI 来自 app 自己 server 的全局或 active 本地项目配置，远程 server 可能不列出它。
 
 ## 状态与安全边界
 协议状态位于项目根目录 `.tower/comms/`：`state.json`、`missions/*.json`、`reviews/*.json`、`reviews/history/…`、`inbox/*.json`、`findings/*.json`。
+
 把 `.tower/` 加入 `.gitignore`；不要手改协议文件。写入有锁和原子 rename，merge 门禁绑定 mission、review tip 与 branch tip。
+
 - 一个 workspace 只有一个 owner；只有用户 `/tower on` 能开启模式，agent 不能自行进入。
 - 角色隔离使用 session permission deny + service 校验；`TowerSend` / `TowerFinding` 供 active roster 共享，reviewer 的 `edit` 被禁用。shell guards 尽力拦截 merge/rebase、删除 `.tower`、主 checkout 的 `git reset --hard` / `git clean -f -x`；worktree 只隔离写入，不是安全沙箱。
 - `spawnBase` 会把主 checkout 的 dirty 改动快照进 mission 分支；敏感命名（`.env` / 非 example 的 `.env.*`、keys、证书、常见私钥）或 `>10 MiB` 文件拒绝 spawn（`base-snapshot-sensitive`），其他临时文件仍可能进入快照。细节见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §4。
@@ -111,13 +122,14 @@ bun run test:mock-e2e            # 零模型额度：本地 mock 模型 + 隔离
 2. 创建并推送 `v<version>` tag。
 3. 在 GitHub 用该 tag 创建并发布 Release。
 4. `.github/workflows/publish.yml` 安装依赖并跑 typecheck、`bun test`、两个 smoke，校验 tag 与版本一致后执行 `npm publish --provenance`。
+
 npm 使用 Trusted Publishing OIDC，无需保存 `NPM_TOKEN`。发布后 registry/CDN 可能延迟 1–2 分钟，用 `npm view opencode-tower version --prefer-online` 等待目标版本，不要因暂未查到而重跑发布。`compat.yml` 的依赖巡检策略见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §7。
 
 ## 已知边界
 - artifact：`keyArtifacts` 校验、整 tip `accept`；rebase 清除 acceptance 后需重新 accept，review 仅 advisory。
 - `spawnBase` snapshot commit 会留在分支历史并随 merge 进入 base；其他未命中敏感规则的临时文件也可能被快照（见 §4）。
 - survey 要求零改动，merge 为 noop；build 仅 Tower 发起的无冲突 rebase 可豁免重审。
-- worker/reviewer 默认继承 Tower 模型，可用 `workerModel` / `reviewerModel` 覆盖，没有 model pool；inbox / findings 是精简本地 scope，没有跨 workspace、广播、消息线程或自动建 mission。
+- worker/reviewer 默认继承 owner（Tower 主控）当前模型，可用 `workerModel` / `reviewerModel` 覆盖，没有 model pool；inbox / findings 是精简本地 scope，没有跨 workspace、广播、消息线程或自动建 mission。
 - TUI 与桌面看板均只读；`maxRunning` 默认 4，按 active mission 数计算。重启后不会自动恢复 worker，需要显式 `resume`；reconcile 只唤醒 owner。
 - `TowerMerge dryRun` 只跑 merge 前门禁，不预测冲突；legacy `TowerPlan` title 要求 ASCII，WorkItem 支持非 ASCII。
 
