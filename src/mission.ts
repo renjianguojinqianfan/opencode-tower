@@ -269,6 +269,12 @@ function clearRosterLifecycle(entry: RosterEntry): void {
   delete entry.expectedInterrupt;
 }
 
+function clearRosterLifecycleKeepingInterrupt(entry: RosterEntry): void {
+  const expectedInterrupt = entry.expectedInterrupt;
+  clearRosterLifecycle(entry);
+  if (expectedInterrupt !== undefined) entry.expectedInterrupt = expectedInterrupt;
+}
+
 function normalizeArtifactPaths(paths: string[]): { ok: true; paths: string[] } | { ok: false; message: string } {
   const normalized: string[] = [];
   for (const raw of paths) {
@@ -1316,7 +1322,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           return { ok: true, message: "No lifecycle update is needed for the final reviewer." };
         }
         if (!mission) return fail("not-found", `Mission not found: ${entry.mission}`);
-        const expectsCompletion = entry.role === "worker" ? mission.status === "active" : mission.status === "completed";
+        const review = entry.role === "reviewer" ? await store.readReview(mission.id) : undefined;
+        const expectsCompletion = entry.role === "worker"
+          ? mission.status === "active"
+          : mission.status === "completed" && review?.status === "pending" && review.reviewerSessionID === input.sessionID;
         if (!expectsCompletion) return { ok: true, message: "No lifecycle update is needed." };
       }
       const missionID = mission?.id ?? rosterMissionID;
@@ -1847,7 +1856,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         async (tx) => {
           await tx.writeReview(completedReview);
           await tx.writeMission(updated);
-          tx.state.roster[input.sessionID] = { ...roster, status: "released" };
+          const current = tx.state.roster[input.sessionID];
+          if (current) {
+            current.status = "released";
+            clearRosterLifecycleKeepingInterrupt(current);
+          }
           if (input.status !== "clean") {
             reactivateWorker(tx, mission);
           }
@@ -2758,10 +2771,8 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           await tx.writeMission(updated);
           const roster = tx.state.roster[mission.owner!];
           if (roster) {
-            const expectedInterrupt = roster.expectedInterrupt;
             roster.status = "active";
-            clearRosterLifecycle(roster);
-            if (expectedInterrupt !== undefined) roster.expectedInterrupt = expectedInterrupt;
+            clearRosterLifecycleKeepingInterrupt(roster);
           }
         },
         { type: "mission-resumed", missionID: mission.id, sessionID: mission.owner, previousStatus: mission.status },

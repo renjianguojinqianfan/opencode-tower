@@ -1868,6 +1868,97 @@ describe("mission service", () => {
     expect((await store.readState())?.roster[sessionID]).toMatchObject({ status: "released" });
   });
 
+  test("lifecycle keeps a reviewer released without idle-without-review after its clean review", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerSessionID = request.data.sessionID;
+
+    expect(await service.review({ sessionID: reviewerSessionID, missionID: "t1", status: "clean" })).toMatchObject({ ok: true });
+    expect(await store.readReview("t1")).toMatchObject({ status: "clean", reviewerSessionID });
+    expect(await service.lifecycle({ sessionID: reviewerSessionID, state: "idle" })).toMatchObject({ ok: true });
+
+    const roster = (await store.readState())?.roster[reviewerSessionID];
+    expect(roster).toMatchObject({ status: "released" });
+    expect(roster?.lifecycle).toBeUndefined();
+  });
+
+  test("lifecycle records idle-without-review while the reviewer's review is pending", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerSessionID = request.data.sessionID;
+
+    expect(await store.readReview("t1")).toMatchObject({ status: "pending", reviewerSessionID });
+    expect(await service.lifecycle({ sessionID: reviewerSessionID, state: "idle" })).toMatchObject({ ok: true });
+    expect((await store.readState())?.roster[reviewerSessionID]).toMatchObject({
+      status: "released",
+      lifecycle: "idle-without-review",
+    });
+  });
+
+  test("clean review clears a previously recorded idle-without-review", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerSessionID = request.data.sessionID;
+
+    expect(await service.lifecycle({ sessionID: reviewerSessionID, state: "idle" })).toMatchObject({ ok: true });
+    expect((await store.readState())?.roster[reviewerSessionID]).toMatchObject({
+      status: "released",
+      lifecycle: "idle-without-review",
+    });
+
+    expect(await service.review({ sessionID: reviewerSessionID, missionID: "t1", status: "clean" })).toMatchObject({ ok: true });
+    const roster = (await store.readState())?.roster[reviewerSessionID];
+    expect(roster).toMatchObject({ status: "released" });
+    expect(roster?.lifecycle).toBeUndefined();
+    expect(roster?.lifecycleAt).toBeUndefined();
+  });
+
+  test("lifecycle ignores a previous round's reviewer while a newer review is pending", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    const { spawned } = await completeMission(service, store, git, "t1");
+    const first = await service.requestReview({ missionID: "t1" });
+    if (!first.ok || !first.data) throw new Error(first.message);
+    const firstReviewerID = first.data.sessionID;
+    expect(await service.review({ sessionID: firstReviewerID, missionID: "t1", status: "hold", findings: ["missing test"] })).toMatchObject({
+      ok: true,
+    });
+
+    const worktree = spawned.worktree;
+    git.commits.add(worktree);
+    git.heads.set(worktree, "tip:t1-rework");
+    git.branchTips.set("feat/alpha-feature", "tip:t1-rework");
+    const mission = (await store.readMission("t1")) as Mission;
+    expect(
+      await service.complete({
+        sessionID: spawned.sessionID,
+        missionID: "t1",
+        summary: "added test",
+        tasksDone: mission.tasks.map((task) => task.id),
+      }),
+    ).toMatchObject({ ok: true });
+
+    const second = await service.requestReview({ missionID: "t1" });
+    if (!second.ok || !second.data) throw new Error(second.message);
+    const secondReviewerID = second.data.sessionID;
+    expect(secondReviewerID).not.toBe(firstReviewerID);
+    expect(await store.readReview("t1")).toMatchObject({ status: "pending", round: 2, reviewerSessionID: secondReviewerID });
+
+    expect(await service.lifecycle({ sessionID: firstReviewerID, state: "idle" })).toMatchObject({ ok: true });
+    const roster = (await store.readState())?.roster[firstReviewerID];
+    expect(roster).toMatchObject({ status: "released" });
+    expect(roster?.lifecycle).toBeUndefined();
+  });
+
   test("a hold verdict sends the mission back to the worker without losing the review", async () => {
     const { service, store, git, sessions } = await harness();
     await plan(service);
@@ -4483,6 +4574,41 @@ describe("mission service", () => {
     expect(entry).toMatchObject({ role: "reviewer", mission: "t1", status: "active" });
     expect(entry?.diedAt).toBeUndefined();
     expect(entry?.expectedInterrupt).toBeUndefined();
+  });
+
+  test("review completion preserves an in-flight expectedInterrupt so a late interrupted event is ignored", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerID = request.data.sessionID;
+    const review = await store.readReview("t1");
+    if (!review) throw new Error("missing review");
+    await store.transaction(async (tx) => {
+      await tx.writeReview({ ...review, requestedAt: "2025-01-01T00:00:00.000Z" });
+    });
+
+    expect(await service.mission({ missionID: "t1", action: "retry-review" })).toMatchObject({ ok: true });
+    expect(sessions.interrupted).toContain(reviewerID);
+    expect((await store.readState())?.roster[reviewerID]).toMatchObject({
+      status: "active",
+      expectedInterrupt: "retry-review",
+    });
+
+    expect(await service.review({ sessionID: reviewerID, missionID: "t1", status: "clean" })).toMatchObject({ ok: true });
+    let entry = (await store.readState())?.roster[reviewerID];
+    expect(entry).toMatchObject({ status: "released", expectedInterrupt: "retry-review" });
+
+    expect(
+      await service.lifecycle({ sessionID: reviewerID, state: "interrupted", detail: "timeout" }),
+    ).toMatchObject({ ok: true });
+    entry = (await store.readState())?.roster[reviewerID];
+    expect(entry).toMatchObject({ status: "released" });
+    expect(entry?.expectedInterrupt).toBeUndefined();
+    expect(entry?.diedAt).toBeUndefined();
+    expect(entry?.deathStatus).toBeUndefined();
+    expect(entry?.lifecycle).toBeUndefined();
   });
 
   test("resume ignores its expected interrupted event after reactivating the worker", async () => {
