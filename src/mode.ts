@@ -111,14 +111,94 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
 
   return {
     async enable(input) {
-      return foreignSafe(() => enableImpl(input));
+      return foreignSafe(async () => {
+        const current = await store.readState();
+        const explicitBase = input.base?.trim() || null;
+        if (explicitBase && current?.mode === "on") {
+          return fail("mode-on", "Tower is already on; /tower <base> only enables while Tower is off.");
+        }
+
+        const requestedBase =
+          explicitBase ?? (current?.mode === "on" && current.base ? current.base : await git.currentBranch());
+        if (!requestedBase) {
+          return fail("base-not-local", "The main checkout is detached; switch to a local branch first.");
+        }
+        if (!(await git.branchExists(requestedBase))) {
+          return fail("base-not-local", `"${requestedBase}" is not a local branch.`);
+        }
+
+        if (
+          current?.mode === "on" &&
+          current.ownerSessionID &&
+          current.ownerSessionID !== input.sessionID &&
+          (await activeSafely(current.ownerSessionID))
+        ) {
+          return fail("owner-busy", `Tower is already owned by active session ${current.ownerSessionID}.`);
+        }
+
+        const previousOwner = current?.ownerSessionID ?? null;
+        await store.updateState(
+          (state) => {
+            if (state.ownerSessionID && state.ownerSessionID !== input.sessionID) {
+              const old = state.roster[state.ownerSessionID];
+              if (old) old.status = "released";
+            }
+            state.mode = "on";
+            state.base = requestedBase;
+            state.ownerSessionID = input.sessionID;
+            state.roster[input.sessionID] = { role: "tower", mission: null, status: "active" };
+          },
+          {
+            type: "mode-on",
+            sessionID: input.sessionID,
+            base: requestedBase,
+            previousOwnerID: previousOwner,
+          },
+        );
+
+        if (previousOwner && previousOwner !== input.sessionID) {
+          return { ok: true, message: `took over from ${previousOwner} on base ${requestedBase}.` };
+        }
+        return { ok: true, message: `on; base ${requestedBase}.` };
+      });
     },
 
     async disable(input) {
       return foreignSafe(async () => {
         const missingOwner = await requireOwner(input.sessionID);
         if (missingOwner) return missingOwner;
-        return disableImpl(input.sessionID);
+
+        const state = (await store.readState())!;
+        const liveWorkers: string[] = [];
+        for (const [sessionID, entry] of Object.entries(state.roster)) {
+          if (entry.role !== "worker" || entry.status !== "active") continue;
+          if (await activeSafely(sessionID)) liveWorkers.push(sessionID);
+        }
+        if (liveWorkers.length > 0) {
+          return fail("worker-live", `Workers are still active: ${liveWorkers.join(", ")}.`);
+        }
+
+        const missions = await store.listMissions();
+        const open = missions.filter((mission) => !store.isTerminalMission(mission.status));
+        if (open.length > 0) {
+          return fail(
+            "mission-open",
+            `Non-terminal missions remain: ${open.map((mission) => `${mission.id} (${mission.status})`).join(", ")}.`,
+          );
+        }
+
+        const missionIDs = missions.map((mission) => mission.id);
+        await store.updateState(
+          (next) => {
+            next.mode = "off";
+            next.ownerSessionID = null;
+            next.missions = Array.from(new Set([...next.missions, ...missionIDs])).sort();
+            const owner = next.roster[input.sessionID];
+            if (owner) owner.status = "released";
+          },
+          { type: "mode-off", sessionID: input.sessionID },
+        );
+        return { ok: true, message: "off; branches and .tower/comms were retained." };
       });
     },
 
@@ -126,7 +206,22 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
       return foreignSafe(async () => {
         const missingOwner = await requireOwner(input.sessionID);
         if (missingOwner) return missingOwner;
-        return teardownImpl(input);
+        if (!options.teardown) {
+          return fail("teardown-unavailable", "Worktree teardown is not wired to the mission service.");
+        }
+
+        const result = await options.teardown().catch((error) => {
+          if (isForeignTowerStateError(error)) throw error;
+          return {
+            ok: false as const,
+            reason: "teardown-failed",
+            message: error instanceof Error ? error.message : String(error),
+          };
+        });
+        if (result.ok) {
+          await store.appendLog({ type: "teardown", sessionID: input.sessionID });
+        }
+        return result;
       });
     },
 
@@ -192,109 +287,4 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
       };
     },
   };
-
-  async function enableImpl(input: { sessionID: string; base?: string }): Promise<ModeResult> {
-    const current = await store.readState();
-    const explicitBase = input.base?.trim() || null;
-    if (explicitBase && current?.mode === "on") {
-      return fail("mode-on", "Tower is already on; /tower <base> only enables while Tower is off.");
-    }
-
-    const requestedBase =
-      explicitBase ?? (current?.mode === "on" && current.base ? current.base : await git.currentBranch());
-    if (!requestedBase) {
-      return fail("base-not-local", "The main checkout is detached; switch to a local branch first.");
-    }
-    if (!(await git.branchExists(requestedBase))) {
-      return fail("base-not-local", `"${requestedBase}" is not a local branch.`);
-    }
-
-    if (
-      current?.mode === "on" &&
-      current.ownerSessionID &&
-      current.ownerSessionID !== input.sessionID &&
-      (await activeSafely(current.ownerSessionID))
-    ) {
-      return fail("owner-busy", `Tower is already owned by active session ${current.ownerSessionID}.`);
-    }
-
-    const previousOwner = current?.ownerSessionID ?? null;
-    await store.updateState(
-      (state) => {
-        if (state.ownerSessionID && state.ownerSessionID !== input.sessionID) {
-          const old = state.roster[state.ownerSessionID];
-          if (old) old.status = "released";
-        }
-        state.mode = "on";
-        state.base = requestedBase;
-        state.ownerSessionID = input.sessionID;
-        state.roster[input.sessionID] = { role: "tower", mission: null, status: "active" };
-      },
-      {
-        type: "mode-on",
-        sessionID: input.sessionID,
-        base: requestedBase,
-        previousOwnerID: previousOwner,
-      },
-    );
-
-    if (previousOwner && previousOwner !== input.sessionID) {
-      return { ok: true, message: `took over from ${previousOwner} on base ${requestedBase}.` };
-    }
-    return { ok: true, message: `on; base ${requestedBase}.` };
-  }
-
-  async function disableImpl(ownerSessionID: string): Promise<ModeResult> {
-    const state = (await store.readState())!;
-    const liveWorkers: string[] = [];
-    for (const [workerSessionID, entry] of Object.entries(state.roster)) {
-      if (entry.role !== "worker" || entry.status !== "active") continue;
-      if (await activeSafely(workerSessionID)) liveWorkers.push(workerSessionID);
-    }
-    if (liveWorkers.length > 0) {
-      return fail("worker-live", `Workers are still active: ${liveWorkers.join(", ")}.`);
-    }
-
-    const missions = await store.listMissions();
-    const open = missions.filter((mission) => !store.isTerminalMission(mission.status));
-    if (open.length > 0) {
-      return fail(
-        "mission-open",
-        `Non-terminal missions remain: ${open.map((mission) => `${mission.id} (${mission.status})`).join(", ")}.`,
-      );
-    }
-
-    const missionIDs = missions.map((mission) => mission.id);
-    await store.updateState(
-      (next) => {
-        next.mode = "off";
-        next.ownerSessionID = null;
-        next.missions = Array.from(new Set([...next.missions, ...missionIDs])).sort();
-        const owner = next.roster[ownerSessionID];
-        if (owner) owner.status = "released";
-      },
-      { type: "mode-off", sessionID: ownerSessionID },
-    );
-    return { ok: true, message: "off; branches and .tower/comms were retained." };
-  }
-
-  async function teardownImpl(input: { sessionID: string }): Promise<ModeResult> {
-    if (!options.teardown) {
-      return fail("teardown-unavailable", "Worktree teardown is not wired to the mission service.");
-    }
-
-    const result = await options.teardown().catch((error) => {
-      if (isForeignTowerStateError(error)) throw error;
-      return {
-        ok: false as const,
-        reason: "teardown-failed",
-        message: error instanceof Error ? error.message : String(error),
-      };
-    });
-    if (result.ok) {
-      await store.appendLog({ type: "teardown", sessionID: input.sessionID });
-    }
-    return result;
-  }
-
 }

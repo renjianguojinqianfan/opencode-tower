@@ -90,7 +90,3 @@ export async function kimiDirectoryEvidence(canonical: string): Promise<string[]
   if (await directoryHasFile(join(comms, "findings"), (name) => name.endsWith(".md"))) evidence.push(".tower/comms/findings/*.md");
   return evidence;
 }
-
-export async function hasKimiOnlyDirectory(canonical: string): Promise<boolean> {
-  return (await kimiDirectoryEvidence(canonical)).length > 0;
-}

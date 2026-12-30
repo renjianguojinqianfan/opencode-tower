@@ -382,10 +382,6 @@ export class TowerStore {
     };
   }
 
-  private async precheckForeignState(): Promise<void> {
-    await this.assertNotForeignState();
-  }
-
   private foreignStateError(evidence: string): ForeignTowerStateError {
     return new ForeignTowerStateError(
       `Foreign Tower state at .tower/comms: ${evidence}; this plugin refuses to read, back up, or overwrite it. Move .tower/comms (and .tower/worktrees if present) away or continue in Kimi Code Tower.`,
@@ -396,7 +392,7 @@ export class TowerStore {
     mutate: (state: TowerState) => void | Promise<void>,
     event?: Record<string, unknown>,
   ): Promise<TowerState> {
-    await this.precheckForeignState();
+    await this.assertNotForeignState();
     const hadCommsDir = await this.commsDirExists();
     await mkdir(this.paths.comms, { recursive: true });
     const release = await this.acquireLock();
@@ -413,7 +409,7 @@ export class TowerStore {
   }
 
   async appendLog(event: Record<string, unknown>): Promise<void> {
-    await this.precheckForeignState();
+    await this.assertNotForeignState();
     await mkdir(this.paths.comms, { recursive: true });
     const release = await this.acquireLock();
     try {
@@ -427,7 +423,7 @@ export class TowerStore {
     run: (tx: TowerTransaction) => Promise<T> | T,
     event?: Record<string, unknown>,
   ): Promise<T> {
-    await this.precheckForeignState();
+    await this.assertNotForeignState();
     const hadCommsDir = await this.commsDirExists();
     await mkdir(this.paths.comms, { recursive: true });
     const release = await this.acquireLock();
@@ -506,7 +502,7 @@ export class TowerStore {
 
   async archiveReview(review: ReviewFile): Promise<void> {
     if (!MISSION_ID_PATTERN.test(review.missionID)) throw new Error(`invalid mission id: ${review.missionID}`);
-    await this.precheckForeignState();
+    await this.assertNotForeignState();
     if (!Number.isInteger(review.round) || review.round < 1) {
       throw new Error(`invalid review round: ${String(review.round)}`);
     }
@@ -568,7 +564,7 @@ export class TowerStore {
 
   async writeInbox(message: InboxMessage): Promise<void> {
     if (!SAFE_ID_PATTERN.test(message.id)) throw new Error(`invalid inbox id: ${message.id}`);
-    await this.precheckForeignState();
+    await this.assertNotForeignState();
     await mkdir(this.paths.comms, { recursive: true });
     const release = await this.acquireLock();
     try {
@@ -597,7 +593,7 @@ export class TowerStore {
 
   async markInboxRead(id: string): Promise<boolean> {
     if (!SAFE_ID_PATTERN.test(id)) return false;
-    await this.precheckForeignState();
+    await this.assertNotForeignState();
     const target = join(this.paths.inbox, `${id}.json`);
     try {
       await mkdir(this.paths.comms, { recursive: true });
@@ -617,7 +613,7 @@ export class TowerStore {
 
   async writeFinding(record: StoredFinding): Promise<void> {
     if (!SAFE_ID_PATTERN.test(record.id)) throw new Error(`invalid finding id: ${record.id}`);
-    await this.precheckForeignState();
+    await this.assertNotForeignState();
     await mkdir(this.paths.comms, { recursive: true });
     const release = await this.acquireLock();
     try {

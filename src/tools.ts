@@ -5,7 +5,7 @@ import type { WorkItem } from "./work-item";
 import type { WorkItemScopeMap } from "./importer";
 import { withGitLease } from "./lease";
 import type { TowerStore } from "./store";
-import { foreignRefusalMessage, isForeignTowerStateError, type ForeignTowerStateError } from "./foreign-state";
+import { foreignRefusalMessage, isForeignTowerStateError } from "./foreign-state";
 
 type Context = Plugin.Context;
 
@@ -20,10 +20,6 @@ function toResult(result: ServiceResult): { content: string } {
   return { content: `${result.message}${data}` };
 }
 
-function foreignRefusal(error: ForeignTowerStateError): Error {
-  return new Error(foreignRefusalMessage(error));
-}
-
 export async function requireTowerOwner(store: TowerStore, sessionID: string): Promise<void> {
   try {
     const state = await store.readState();
@@ -36,7 +32,7 @@ export async function requireTowerOwner(store: TowerStore, sessionID: string): P
       );
     }
   } catch (error) {
-    if (isForeignTowerStateError(error)) throw foreignRefusal(error);
+    if (isForeignTowerStateError(error)) throw new Error(foreignRefusalMessage(error));
     throw error;
   }
 }
@@ -175,7 +171,7 @@ export async function registerTowerTools(
         try {
           return await spec.execute(input, context);
         } catch (error) {
-          if (isForeignTowerStateError(error)) throw foreignRefusal(error);
+          if (isForeignTowerStateError(error)) throw new Error(foreignRefusalMessage(error));
           throw error;
         }
       },

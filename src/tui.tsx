@@ -5,7 +5,7 @@ import { For, Show, createSignal } from "solid-js";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { missionFrontier, missionGraphState, nextFrontierWave, towerGraphCounts, type GraphMission } from "./graph";
-import { hasKimiOnlyDirectory, looksLikeKimiTowerState } from "./foreign-state";
+import { kimiDirectoryEvidence, looksLikeKimiTowerState } from "./foreign-state";
 
 type RosterEntry = {
   role?: string;
@@ -134,7 +134,7 @@ function sortSnapshotData(missions: Mission[], reviews: Review[]): void {
 async function snapshotFrom(directory: string): Promise<Snapshot | null> {
   const comms = join(directory, ".tower", "comms");
   const stateResult = await readJSON<ModeState>(join(comms, "state.json"), isModeState);
-  if (await hasKimiOnlyDirectory(directory) || (stateResult.status !== "missing" && looksLikeKimiTowerState(stateResult.value))) {
+  if ((await kimiDirectoryEvidence(directory)).length > 0 || (stateResult.status !== "missing" && looksLikeKimiTowerState(stateResult.value))) {
     return {
       directory,
       state: { mode: "off", base: null, ownerSessionID: null, roster: {} },
