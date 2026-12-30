@@ -1316,7 +1316,10 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           return { ok: true, message: "No lifecycle update is needed for the final reviewer." };
         }
         if (!mission) return fail("not-found", `Mission not found: ${entry.mission}`);
-        const expectsCompletion = entry.role === "worker" ? mission.status === "active" : mission.status === "completed";
+        const review = entry.role === "reviewer" ? await store.readReview(mission.id) : undefined;
+        const expectsCompletion = entry.role === "worker"
+          ? mission.status === "active"
+          : mission.status === "completed" && review?.status === "pending" && review.reviewerSessionID === input.sessionID;
         if (!expectsCompletion) return { ok: true, message: "No lifecycle update is needed." };
       }
       const missionID = mission?.id ?? rosterMissionID;

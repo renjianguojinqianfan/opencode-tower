@@ -1868,6 +1868,39 @@ describe("mission service", () => {
     expect((await store.readState())?.roster[sessionID]).toMatchObject({ status: "released" });
   });
 
+  test("lifecycle keeps a reviewer released without idle-without-review after its clean review", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerSessionID = request.data.sessionID;
+
+    expect(await service.review({ sessionID: reviewerSessionID, missionID: "t1", status: "clean" })).toMatchObject({ ok: true });
+    expect(await store.readReview("t1")).toMatchObject({ status: "clean", reviewerSessionID });
+    expect(await service.lifecycle({ sessionID: reviewerSessionID, state: "idle" })).toMatchObject({ ok: true });
+
+    const roster = (await store.readState())?.roster[reviewerSessionID];
+    expect(roster).toMatchObject({ status: "released" });
+    expect(roster?.lifecycle).toBeUndefined();
+  });
+
+  test("lifecycle records idle-without-review while the reviewer's review is pending", async () => {
+    const { service, store, git } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerSessionID = request.data.sessionID;
+
+    expect(await store.readReview("t1")).toMatchObject({ status: "pending", reviewerSessionID });
+    expect(await service.lifecycle({ sessionID: reviewerSessionID, state: "idle" })).toMatchObject({ ok: true });
+    expect((await store.readState())?.roster[reviewerSessionID]).toMatchObject({
+      status: "released",
+      lifecycle: "idle-without-review",
+    });
+  });
+
   test("a hold verdict sends the mission back to the worker without losing the review", async () => {
     const { service, store, git, sessions } = await harness();
     await plan(service);
