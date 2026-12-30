@@ -89,7 +89,7 @@ _避免_：launch
 _避免_：全局切模型、provider/id 字符串简写
 
 **Spawn base（spawnBase）**：
-spawn 时主 checkout 有未提交改动（排除 `.tower` 与 gitignored 文件）而生成的 WIP snapshot commit；mission 分支以它为第一个 commit，它只是基础提交，不算 mission 自身提交，主 checkout/index/HEAD 保持不变。若 dirty 路径含敏感命名文件（`.env`/非 example `.env.*`、私钥/证书扩展名等）或超过 10 MiB 的单文件，spawn 在快照前以 `base-snapshot-sensitive` 拒绝，绝不静默漏掉文件。
+spawn 时主 checkout 有未提交改动（排除 `.tower` 与 gitignored 文件）而生成的 WIP snapshot commit；mission 分支从该 commit 开始，它只是基础提交，不算 mission 自身提交，主 checkout/index/HEAD 保持不变。若 dirty 路径含敏感命名文件（`.env`/非 example `.env.*`、私钥/证书扩展名等）或超过 10 MiB 的单文件，spawn 在快照前以 `base-snapshot-sensitive` 拒绝，绝不静默漏掉文件。
 _避免_：base snapshot、WIP branch
 
 **Worktree**：

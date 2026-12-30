@@ -1,6 +1,6 @@
 {
   "name": "opencode-tower",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "OpenCode V2 multi-agent Tower mode: isolated worktrees, independent review, merge gates, and an optional ticket-graph runtime.",
   "keywords": [
     "opencode",
@@ -30,8 +30,10 @@
     "src",
     "gui",
     "docs/ticket-graph.md",
+    "docs/protocol-invariants.md",
     "docs/work-item-importer.md",
     "docs/examples",
+    "GLOSSARY.md",
     "NOTICE"
   ],
   "scripts": {

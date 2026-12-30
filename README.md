@@ -19,12 +19,12 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 ```jsonc
 { "$schema": "https://opencode.ai/config.json", "plugins": ["opencode-tower"] }
 ```
-需要固定版本时写成 `"opencode-tower@0.4.0"`。OpenCode 对未 pin 的 npm 插件缓存不自动刷新，升级后建议 pin 版本或清理 `~/.cache/opencode/npm/` 下对应缓存目录再重启。一个 `plugins` 条目会同时加载 server part（`/tower` 与 `Tower*` 工具）、TUI part（`./tui`）和桌面 GUI part。
+需要固定版本时写成 `"opencode-tower@0.4.1"`。OpenCode 对未 pin 的 npm 插件缓存不自动刷新，升级后建议 pin 版本或清理 `~/.cache/opencode/npm/` 下对应缓存目录再重启。一个 `plugins` 条目会同时加载 server part（`/tower` 与 `Tower*` 工具）、TUI part（`./tui`）和桌面 GUI part。
 
 配置可放在**全局** `opencode.json(c)`，或将项目级配置提交到仓库。worker 的 worktree 是独立 location，只在主 checkout 声明插件可能导致 worker 看不到 `Tower*` 工具；桌面端加载 server 与 GUI，不加载 TUI 面板。
 
 ### 本地开发
-从源码开发时可以直接指向本地目录，适合修改源码后立即 `/reload`：
+从源码开发时可以直接指向本地目录；运行中的 OpenCode 会监听该目录源码并在保存时热重载。建议在独立 worktree 里改完、跑过门禁再合并到被加载的目录，避免半成品直接生效：
 ```jsonc
 { "$schema": "https://opencode.ai/config.json", "plugins": ["E:/path/to/opencode-tower"] }
 ```
@@ -119,10 +119,10 @@ bun run test:mock-e2e            # 零模型额度：本地 mock 模型 + 隔离
 `bun run typecheck` 依次运行根 `tsc --noEmit`、`tsc -p gui/tsconfig.json` 和 `scripts/check-agents.mjs`；测试数量以实际 `bun test` 输出为准。模型驱动脚本与使用说明见 [scripts/e2e/README.md](scripts/e2e/README.md)，发布/compat 细节见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §7/§8。
 
 ## 发布（维护者）
-1. 更新 `package.json` 的 `version`，提交并推送 `main`。
+1. 更新 `package.json` 与 `gui/plugin.toml` 的 `version`，同步 README 的固定版本示例，并把 `CHANGELOG.md` 的 `Unreleased` 改为目标版本与 UTC 日期；提交并推送 `main`。
 2. 创建并推送 `v<version>` tag。
 3. 在 GitHub 用该 tag 创建并发布 Release。
-4. `.github/workflows/publish.yml` 安装依赖并跑 typecheck、`bun test`、两个 smoke，校验 tag 与版本一致后执行 `npm publish --provenance`。
+4. `.github/workflows/publish.yml` 安装依赖并跑 typecheck、`bun test`、两个 smoke；Release 触发时校验 tag 与版本一致，手动触发要求 `main`，随后执行 `npm publish --provenance`。
 
 npm 使用 Trusted Publishing OIDC，无需保存 `NPM_TOKEN`。发布后 registry/CDN 可能延迟 1–2 分钟，用 `npm view opencode-tower version --prefer-online` 等待目标版本，不要因暂未查到而重跑发布。`compat.yml` 的依赖巡检策略见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §7。
 
