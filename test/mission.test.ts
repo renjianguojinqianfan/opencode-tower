@@ -4576,6 +4576,41 @@ describe("mission service", () => {
     expect(entry?.expectedInterrupt).toBeUndefined();
   });
 
+  test("review completion preserves an in-flight expectedInterrupt so a late interrupted event is ignored", async () => {
+    const { service, store, git, sessions } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerID = request.data.sessionID;
+    const review = await store.readReview("t1");
+    if (!review) throw new Error("missing review");
+    await store.transaction(async (tx) => {
+      await tx.writeReview({ ...review, requestedAt: "2025-01-01T00:00:00.000Z" });
+    });
+
+    expect(await service.mission({ missionID: "t1", action: "retry-review" })).toMatchObject({ ok: true });
+    expect(sessions.interrupted).toContain(reviewerID);
+    expect((await store.readState())?.roster[reviewerID]).toMatchObject({
+      status: "active",
+      expectedInterrupt: "retry-review",
+    });
+
+    expect(await service.review({ sessionID: reviewerID, missionID: "t1", status: "clean" })).toMatchObject({ ok: true });
+    let entry = (await store.readState())?.roster[reviewerID];
+    expect(entry).toMatchObject({ status: "released", expectedInterrupt: "retry-review" });
+
+    expect(
+      await service.lifecycle({ sessionID: reviewerID, state: "interrupted", detail: "timeout" }),
+    ).toMatchObject({ ok: true });
+    entry = (await store.readState())?.roster[reviewerID];
+    expect(entry).toMatchObject({ status: "released" });
+    expect(entry?.expectedInterrupt).toBeUndefined();
+    expect(entry?.diedAt).toBeUndefined();
+    expect(entry?.deathStatus).toBeUndefined();
+    expect(entry?.lifecycle).toBeUndefined();
+  });
+
   test("resume ignores its expected interrupted event after reactivating the worker", async () => {
     const { service, store, sessions } = await harness();
     await plan(service);

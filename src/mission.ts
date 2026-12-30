@@ -1853,7 +1853,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           const current = tx.state.roster[input.sessionID];
           if (current) {
             const released: RosterEntry = { ...current, status: "released" };
+            const expectedInterrupt = released.expectedInterrupt;
             clearRosterLifecycle(released);
+            if (expectedInterrupt !== undefined) released.expectedInterrupt = expectedInterrupt;
             tx.state.roster[input.sessionID] = released;
           }
           if (input.status !== "clean") {
