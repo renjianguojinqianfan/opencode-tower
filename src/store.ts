@@ -3,9 +3,7 @@ import { appendFile, mkdir, open, readFile, readdir, rename, stat, truncate, unl
 import { basename, join } from "node:path";
 import { validateFinding, validateFindings, type Finding, type ReviewFinding } from "./findings";
 import type { TowerRole } from "./roles";
-import { ForeignTowerStateError, kimiStateEvidence, looksLikeKimiTowerState } from "./foreign-state";
-
-export { ForeignTowerStateError, isForeignTowerStateError } from "./foreign-state";
+import { ForeignTowerStateError, hasKimiOnlyDirectory, kimiStateEvidence, looksLikeKimiTowerState } from "./foreign-state";
 
 export type TowerModeState = "on" | "off";
 
@@ -322,8 +320,22 @@ export class TowerStore {
     return this.readStateInternal(false);
   }
 
+  private async assertNotForeign(result: JsonFileRead): Promise<void> {
+    if (await hasKimiOnlyDirectory(this.canonical)) {
+      throw this.foreignStateError("directory looks like Kimi Code Tower");
+    }
+    if (result.kind === "ok" && !isValidStateShape(result.value) && looksLikeKimiTowerState(result.value)) {
+      throw this.foreignStateError(`state.json looks like Kimi Code Tower (${kimiStateEvidence(result.value).join(", ")})`);
+    }
+  }
+
+  private async assertNotForeignState(): Promise<void> {
+    await this.assertNotForeign(await readJsonFile(this.paths.state));
+  }
+
   private async readStateInternal(heldLock: boolean): Promise<TowerState | undefined> {
     const result = await readJsonFile(this.paths.state);
+    await this.assertNotForeign(result);
     if (result.kind === "ok" && isValidStateShape(result.value)) {
       const state = result.value;
       state.missions ??= [];
@@ -332,23 +344,14 @@ export class TowerStore {
       return state;
     }
 
-    if (result.kind === "ok" && !isValidStateShape(result.value) && looksLikeKimiTowerState(result.value)) {
-      throw this.foreignStateError(`state.json looks like Kimi Code Tower (${kimiStateEvidence(result.value).join(", ")})`);
-    }
-
     if (result.kind === "missing") {
       if (!(await this.commsDirExists())) return undefined;
-      if (await this.isForeignDirectory()) throw this.foreignStateError("directory looks like Kimi Code Tower");
       const missions = await this.listMissions();
       return {
         ...emptyState(),
         missions: missions.map((mission) => mission.id),
         recoveredAt: new Date(this.now()).toISOString(),
       };
-    }
-
-    if (await this.isForeignDirectory()) {
-      throw this.foreignStateError("directory looks like Kimi Code Tower");
     }
 
     const backupResult = await this.backupCorruptFile(this.paths.state);
@@ -383,16 +386,7 @@ export class TowerStore {
   }
 
   private async precheckForeignState(): Promise<void> {
-    const result = await readJsonFile(this.paths.state);
-    if (result.kind === "ok") {
-      if (!isValidStateShape(result.value) && looksLikeKimiTowerState(result.value)) {
-        throw this.foreignStateError(`state.json looks like Kimi Code Tower (${kimiStateEvidence(result.value).join(", ")})`);
-      }
-      return;
-    }
-    if (await this.commsDirExists() && await this.isForeignDirectory()) {
-      throw this.foreignStateError("directory looks like Kimi Code Tower");
-    }
+    await this.assertNotForeignState();
   }
 
   private foreignStateError(evidence: string): ForeignTowerStateError {
@@ -509,6 +503,7 @@ export class TowerStore {
   }
 
   async readReview(id: string): Promise<ReviewFile | undefined> {
+    await this.assertNotForeignState();
     if (!MISSION_ID_PATTERN.test(id)) throw new Error(`invalid mission id: ${id}`);
     return this.readValidatedFile(join(this.paths.reviews, `${id}.json`), isValidReviewShape);
   }
@@ -542,6 +537,7 @@ export class TowerStore {
   }
 
   async listReviewHistory(missionID: string): Promise<ReviewFile[]> {
+    await this.assertNotForeignState();
     if (!MISSION_ID_PATTERN.test(missionID)) return [];
     const names = await this.listJsonFiles(this.paths.reviewHistory);
     const prefix = `${missionID}-r`;
@@ -588,6 +584,7 @@ export class TowerStore {
   }
 
   async listInbox(): Promise<InboxMessage[]> {
+    await this.assertNotForeignState();
     const messages: InboxMessage[] = [];
     for (const name of await this.listJsonFiles(this.paths.inbox)) {
       try {
@@ -636,6 +633,7 @@ export class TowerStore {
   }
 
   async listFindings(): Promise<StoredFinding[]> {
+    await this.assertNotForeignState();
     const findings: StoredFinding[] = [];
     for (const name of await this.listJsonFiles(this.paths.findings)) {
       try {
@@ -651,6 +649,7 @@ export class TowerStore {
   }
 
   async listMissions(): Promise<MissionFile[]> {
+    await this.assertNotForeignState();
     const names = await this.listJsonFiles(this.paths.missions);
     const missions: MissionFile[] = [];
     for (const name of names) {
@@ -667,11 +666,13 @@ export class TowerStore {
   }
 
   async readMission(id: string): Promise<MissionFile | undefined> {
+    await this.assertNotForeignState();
     if (!MISSION_ID_PATTERN.test(id)) throw new Error(`invalid mission id: ${id}`);
     return this.readValidatedFile(join(this.paths.missions, `${id}.json`), isValidMissionShape);
   }
 
   private async readValidatedFile<T>(target: string, isValid: (value: unknown) => value is T): Promise<T | undefined> {
+    await this.assertNotForeignState();
     const result = await readJsonFile(target);
     if (result.kind === "missing") return undefined;
     if (result.kind === "ok" && isValid(result.value)) return result.value;
@@ -719,59 +720,6 @@ export class TowerStore {
       if (isErrno(error, "ENOENT")) return false;
       throw error;
     }
-  }
-
-  private async markerFileExists(path: string): Promise<boolean> {
-    try {
-      return (await stat(path)).isFile();
-    } catch (error) {
-      if (isErrno(error, "ENOENT")) return false;
-      return false;
-    }
-  }
-
-  private async markerDirectoryExists(path: string): Promise<boolean> {
-    try {
-      return (await stat(path)).isDirectory();
-    } catch (error) {
-      if (isErrno(error, "ENOENT")) return false;
-      return false;
-    }
-  }
-
-  private async directoryHasMarker(directory: string, matches: (name: string) => boolean): Promise<boolean> {
-    try {
-      const names = await readdir(directory);
-      for (const name of names) {
-        if (matches(name) && await this.markerFileExists(join(directory, name))) return true;
-      }
-      return false;
-    } catch (error) {
-      if (isErrno(error, "ENOENT")) return false;
-      return false;
-    }
-  }
-
-  private async hasOurEvidence(): Promise<boolean> {
-    if (await this.markerFileExists(this.paths.log) || await this.markerFileExists(this.paths.lock)) return true;
-    for (const directory of [this.paths.missions, this.paths.reviews, this.paths.inbox, this.paths.findings]) {
-      if (await this.directoryHasMarker(directory, (name) => name.endsWith(".json"))) return true;
-    }
-    return false;
-  }
-
-  private async isForeignDirectory(): Promise<boolean> {
-    if (await this.hasOurEvidence()) return false;
-    if (
-      await this.markerFileExists(join(this.paths.comms, "MISSIONS.md")) ||
-      await this.markerFileExists(join(this.paths.comms, "log", "activity.log")) ||
-      await this.markerFileExists(`${this.paths.state}.lock`) ||
-      await this.markerDirectoryExists(join(this.canonical, ".tower", "worktrees"))
-    ) return true;
-    if (await this.directoryHasMarker(this.paths.missions, (name) => name.endsWith(".md"))) return true;
-    if (await this.directoryHasMarker(this.paths.reviews, (name) => name.startsWith("review-") && name.endsWith(".md"))) return true;
-    if (await this.directoryHasMarker(this.paths.inbox, (name) => name.endsWith(".md"))) return true;
-    return this.directoryHasMarker(this.paths.findings, (name) => name.endsWith(".md"));
   }
 
   private async appendLogUnlocked(event: Record<string, unknown>): Promise<void> {

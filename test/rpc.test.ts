@@ -89,6 +89,7 @@ describe("TowerRpc contract", () => {
     const errorSchema = method.errors?.snapshot_failed;
     expect(errorSchema).toBeDefined();
     expect(validateSchema(errorSchema, { reason: "store unavailable" })).toEqual([]);
+    expect(validateSchema(errorSchema, { reason: "foreign-state" })).toEqual([]);
     expect(validateSchema(errorSchema, { reason: 42 }).length).toBeGreaterThan(0);
     expect(validateSchema(errorSchema, {}).length).toBeGreaterThan(0);
   });

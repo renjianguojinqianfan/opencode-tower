@@ -160,6 +160,10 @@ export default Plugin.define({
     const projectID = ctx.location.project.id;
     const loadedAt = Date.now();
     const store = new TowerStore(canonical);
+    const readStateSafely = () => store.readState().catch((error: unknown) => {
+      if (isForeignTowerStateError(error)) return undefined;
+      throw error;
+    });
 
     const versionWarning = opencodeVersionWarning(ctx.app.version);
     console.log(`[tower] loaded for ${ctx.location.directory} (OpenCode ${ctx.app.version})`);
@@ -340,10 +344,7 @@ export default Plugin.define({
     })();
 
     await ctx.session.hook("context", async (event) => {
-      const state = await store.readState().catch((error: unknown) => {
-        if (isForeignTowerStateError(error)) return undefined;
-        throw error;
-      });
+      const state = await readStateSafely();
       const entry = state && state.mode === "on" ? state.roster[event.sessionID] : undefined;
       const role = entry?.role ?? null;
       const finalReview = state?.finalReview;
@@ -398,10 +399,7 @@ export default Plugin.define({
 
     await ctx.tool.hook("execute.before", async (event) => {
       if (event.tool !== "shell") return;
-      const state = await store.readState().catch((error: unknown) => {
-        if (isForeignTowerStateError(error)) return undefined;
-        throw error;
-      });
+      const state = await readStateSafely();
       if (!state || state.mode !== "on") return;
       const entry = state.roster[event.sessionID];
       const role = entry?.role;

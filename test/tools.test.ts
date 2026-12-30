@@ -39,6 +39,10 @@ describe("Tower tool ownership", () => {
             await tower.readState();
             throw new Error("unreachable");
           },
+          complete: async () => {
+            await tower.readState();
+            throw new Error("unreachable");
+          },
         } as never,
         store: tower,
       },
@@ -46,7 +50,9 @@ describe("Tower tool ownership", () => {
 
     await expect(requireTowerOwner(tower, "ses_owner")).rejects.toThrow("Tower refused (foreign-state)");
     await expect(tools.get("TowerStatus")!.execute({}, { sessionID: "ses_owner" })).rejects.toThrow("Tower refused (foreign-state)");
+    await expect(tools.get("TowerPlan")!.execute({ missions: [] }, { sessionID: "ses_owner" })).rejects.toThrow("Tower refused (foreign-state)");
     await expect(tools.get("TowerSend")!.execute({ subject: "x", body: "x" }, { sessionID: "ses_worker" })).rejects.toThrow("Tower refused (foreign-state)");
+    await expect(tools.get("TowerComplete")!.execute({ missionID: "M1", summary: "x", tasksDone: [] }, { sessionID: "ses_worker" })).rejects.toThrow("Tower refused (foreign-state)");
     expect(await readFile(tower.paths.state, "utf8")).toBe(content);
     expect(await readdir(tower.paths.comms)).toEqual(["state.json"]);
   });

@@ -1,5 +1,5 @@
 import type { ModeResult, TowerMode, TowerStatus } from "./mode";
-import { isForeignTowerStateError } from "./foreign-state";
+import { foreignRefusalMessage, isForeignTowerStateError } from "./foreign-state";
 
 const USAGE = [
   "Usage:",
@@ -60,7 +60,7 @@ export async function runTowerCommand(mode: TowerMode, sessionID: string, raw: s
     }
     return USAGE;
   } catch (error) {
-    if (isForeignTowerStateError(error)) return `Tower refused (foreign-state): ${error.message}`;
+    if (isForeignTowerStateError(error)) return foreignRefusalMessage(error);
     throw error;
   }
 }

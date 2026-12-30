@@ -253,6 +253,11 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function storeFailure(error: unknown): { ok: false; reason: string; message: string } {
+  if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
+  return fail("store-error", errorMessage(error));
+}
+
 function snapshotSensitiveFailure(paths: string[], base: string) {
   return fail(
     "base-snapshot-sensitive",
@@ -1187,8 +1192,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (message.startsWith("max-running:")) {
         return fail("max-running", message.slice("max-running:".length).trim());
       }
-      if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
-      return fail("store-error", message);
+      return storeFailure(error);
     }
 
     try {
@@ -1275,8 +1279,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("mission-exists:")) {
           return fail("mission-exists", error.message.slice("mission-exists:".length).trim());
         }
-        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
-        return fail("store-error", errorMessage(error));
+        return storeFailure(error);
       }
       await noteProgress();
       return {
@@ -2728,8 +2731,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("terminal-mission:")) {
           return fail("terminal-mission", error.message.slice("terminal-mission:".length).trim());
         }
-        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
-        return fail("store-error", errorMessage(error));
+        return storeFailure(error);
       }
 
       for (const sessionID of sessionsToStop) {
@@ -3037,8 +3039,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           { type: "final-review-requested", target: input.target, targetTip, integrationTip, reviewerSessionID },
         );
       } catch (error) {
-        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
-        return fail("store-error", errorMessage(error));
+        return storeFailure(error);
       }
       try {
         await sessions.prompt({
@@ -3098,8 +3099,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("no-pending-final-review:")) {
           return fail("no-pending-final-review", error.message.slice("no-pending-final-review:".length).trim());
         }
-        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
-        return fail("store-error", errorMessage(error));
+        return storeFailure(error);
       }
       if (completed.status === "clean") {
         const closed = await closeFinalTickets(completed);

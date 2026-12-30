@@ -6,7 +6,7 @@
 
 ### Fixed
 
-- 检测到 Kimi Code Tower 的 `.tower/comms` 外来状态时，以稳定 reason `foreign-state` 拒绝所有命令、工具、TUI 与 reconcile 读写，不备份、不覆盖、不创建状态或锁文件；混有本插件证据的目录保持原有恢复行为。
+- 检测到 Kimi Code Tower 的 `.tower/comms` 外来状态时，命令、工具与 RPC 以 `Tower refused (foreign-state)` 拒绝，TUI 显示 `state recovered (foreign)` 只读占位，reconcile 跳过；不备份、不覆盖、不创建状态或锁文件。Kimi 形状的 `state.json` 始终拒绝；目录启发式仅在没有本插件证据（`log.jsonl`、`lock`、协议子目录含 `reviews/history` 的 `.json`）时生效，混有证据时保持原有恢复行为。
 
 ## 0.4.0 (2026-12-30)
 

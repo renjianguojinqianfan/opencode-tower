@@ -91,55 +91,105 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
     }
   }
 
-  async function requireOwner(sessionID: string): Promise<ModeResult | undefined> {
+  async function foreignSafe<T>(run: () => Promise<T>): Promise<T | ModeResult> {
     try {
-      const state = await store.readState();
-      if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
-      if (ownerOf(state) !== sessionID) {
-        return fail("not-owner", `Tower is owned by ${ownerOf(state) ?? "another session"}.`);
-      }
-      return undefined;
+      return await run();
     } catch (error) {
       if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
       throw error;
     }
   }
 
+  async function requireOwner(sessionID: string): Promise<ModeResult | undefined> {
+    const state = await store.readState();
+    if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
+    if (ownerOf(state) !== sessionID) {
+      return fail("not-owner", `Tower is owned by ${ownerOf(state) ?? "another session"}.`);
+    }
+    return undefined;
+  }
+
   return {
     async enable(input) {
-      try {
-        return await enable(input);
-      } catch (error) {
-        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
-        throw error;
-      }
+      return foreignSafe(() => enable(input));
     },
 
     async disable(input) {
-      try {
+      return foreignSafe(async () => {
         const missingOwner = await requireOwner(input.sessionID);
         if (missingOwner) return missingOwner;
-        return await disable(input.sessionID);
-      } catch (error) {
-        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
-        throw error;
-      }
+        return disable(input.sessionID);
+      });
     },
 
     async teardown(input) {
-      try {
+      return foreignSafe(async () => {
         const missingOwner = await requireOwner(input.sessionID);
         if (missingOwner) return missingOwner;
-        return await teardown(input);
-      } catch (error) {
-        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
-        throw error;
-      }
+        return teardown(input);
+      });
     },
 
     async status() {
-      // Foreign state is a typed refusal, not a fake off status; command formats it.
-      return status();
+      const state = await store.readState();
+      const missions: MissionFile[] = await store.listMissions();
+      const reviews = await Promise.all(missions.map((mission) => store.readReview(mission.id)));
+      const inboxUnread = (await store.listInbox()).filter((message) => !message.read).length;
+      const graphMissions: GraphMission[] = missions.map((mission, index) => ({
+        id: mission.id,
+        status: mission.status,
+        deps: Array.isArray(mission.deps) ? mission.deps as string[] : [],
+        scope: Array.isArray(mission.scope) ? mission.scope as string[] : [],
+        review: reviews[index]?.status ?? "none",
+      }));
+      const graphByID = new Map(graphMissions.map((mission) => [mission.id, mission]));
+      const ownerSessionID = state?.ownerSessionID ?? null;
+      const missionStatusByID = new Map(missions.map((mission) => [mission.id, mission.status]));
+      const deathWarnings = Object.entries(state?.roster ?? {})
+        .filter(([, entry]) =>
+          isRosterDeathWarning(
+            entry,
+            (missionID) => missionStatusByID.get(missionID),
+            (status) => store.isTerminalMission(status),
+          ),
+        )
+        .slice(0, 10)
+        .map(
+          ([sessionID, entry]) =>
+            `${entry.role} ${sessionID} (mission ${entry.mission ?? "none"}) died at ${entry.diedAt} [${entry.deathStatus ?? "unknown"}]: ${entry.deathReason ?? "(no detail)"}`,
+        );
+      return {
+        mode: state?.mode ?? "off",
+        base: state?.base ?? null,
+        ownerSessionID,
+        ownerActive: ownerSessionID ? await activeSafely(ownerSessionID) : false,
+        currentBranch: await git.currentBranch(),
+        frontier: missionFrontier(graphMissions),
+        nextWave: nextFrontierWave(graphMissions),
+        counts: towerGraphCounts(graphMissions),
+        finalReview: state?.finalReview ?? null,
+        missions: missions.map((mission, index) => {
+          const graph = missionGraphState(graphByID.get(mission.id)!, graphMissions);
+          return {
+            id: mission.id,
+            ticketID: typeof mission.ticketID === "string" ? mission.ticketID : mission.id,
+            title: mission.title,
+            status: mission.status,
+            deps: Array.isArray(mission.deps) ? mission.deps as string[] : [],
+            ready: graph.ready,
+            blocked: graph.blocked,
+            reason: graph.reason,
+            wave: graph.wave,
+            review: reviews[index]?.status ?? "none",
+          };
+        }),
+        roster: state?.roster ?? {},
+        recoveredAt: state?.recoveredAt,
+        ...(inboxUnread > 0 ? { inboxUnread } : {}),
+        ...(deathWarnings.length > 0 ? { deathWarnings } : {}),
+        ...(options.versionWarning ? { runtimeWarning: options.versionWarning } : {}),
+        commsDir: store.paths.comms,
+      };
     },
   };
 
@@ -194,12 +244,12 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
     return { ok: true, message: `on; base ${requestedBase}.` };
   }
 
-  async function disable(sessionID: string): Promise<ModeResult> {
+  async function disable(ownerSessionID: string): Promise<ModeResult> {
     const state = (await store.readState())!;
     const liveWorkers: string[] = [];
-    for (const [sessionID, entry] of Object.entries(state.roster)) {
+    for (const [workerSessionID, entry] of Object.entries(state.roster)) {
       if (entry.role !== "worker" || entry.status !== "active") continue;
-      if (await activeSafely(sessionID)) liveWorkers.push(sessionID);
+      if (await activeSafely(workerSessionID)) liveWorkers.push(workerSessionID);
     }
     if (liveWorkers.length > 0) {
       return fail("worker-live", `Workers are still active: ${liveWorkers.join(", ")}.`);
@@ -220,10 +270,10 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
         next.mode = "off";
         next.ownerSessionID = null;
         next.missions = Array.from(new Set([...next.missions, ...missionIDs])).sort();
-        const owner = next.roster[sessionID];
+        const owner = next.roster[ownerSessionID];
         if (owner) owner.status = "released";
       },
-      { type: "mode-off", sessionID },
+      { type: "mode-off", sessionID: ownerSessionID },
     );
     return { ok: true, message: "off; branches and .tower/comms were retained." };
   }
@@ -234,7 +284,7 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
     }
 
     const result = await options.teardown().catch((error) => {
-      if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
+      if (isForeignTowerStateError(error)) throw error;
       return {
         ok: false as const,
         reason: "teardown-failed",
@@ -247,65 +297,4 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
     return result;
   }
 
-  async function status(): Promise<TowerStatus> {
-    const state = await store.readState();
-    const missions: MissionFile[] = await store.listMissions();
-    const reviews = await Promise.all(missions.map((mission) => store.readReview(mission.id)));
-    const inboxUnread = (await store.listInbox()).filter((message) => !message.read).length;
-    const graphMissions: GraphMission[] = missions.map((mission, index) => ({
-      id: mission.id,
-      status: mission.status,
-      deps: Array.isArray(mission.deps) ? mission.deps as string[] : [],
-      scope: Array.isArray(mission.scope) ? mission.scope as string[] : [],
-      review: reviews[index]?.status ?? "none",
-    }));
-    const graphByID = new Map(graphMissions.map((mission) => [mission.id, mission]));
-    const ownerSessionID = state?.ownerSessionID ?? null;
-    const missionStatusByID = new Map(missions.map((mission) => [mission.id, mission.status]));
-    const deathWarnings = Object.entries(state?.roster ?? {})
-      .filter(([, entry]) =>
-        isRosterDeathWarning(
-          entry,
-          (missionID) => missionStatusByID.get(missionID),
-          (status) => store.isTerminalMission(status),
-        ),
-      )
-      .slice(0, 10)
-      .map(
-        ([sessionID, entry]) =>
-          `${entry.role} ${sessionID} (mission ${entry.mission ?? "none"}) died at ${entry.diedAt} [${entry.deathStatus ?? "unknown"}]: ${entry.deathReason ?? "(no detail)"}`,
-      );
-    return {
-      mode: state?.mode ?? "off",
-      base: state?.base ?? null,
-      ownerSessionID,
-      ownerActive: ownerSessionID ? await activeSafely(ownerSessionID) : false,
-      currentBranch: await git.currentBranch(),
-      frontier: missionFrontier(graphMissions),
-      nextWave: nextFrontierWave(graphMissions),
-      counts: towerGraphCounts(graphMissions),
-      finalReview: state?.finalReview ?? null,
-      missions: missions.map((mission, index) => {
-        const graph = missionGraphState(graphByID.get(mission.id)!, graphMissions);
-        return {
-          id: mission.id,
-          ticketID: typeof mission.ticketID === "string" ? mission.ticketID : mission.id,
-          title: mission.title,
-          status: mission.status,
-          deps: Array.isArray(mission.deps) ? mission.deps as string[] : [],
-          ready: graph.ready,
-          blocked: graph.blocked,
-          reason: graph.reason,
-          wave: graph.wave,
-          review: reviews[index]?.status ?? "none",
-        };
-      }),
-      roster: state?.roster ?? {},
-      recoveredAt: state?.recoveredAt,
-      ...(inboxUnread > 0 ? { inboxUnread } : {}),
-      ...(deathWarnings.length > 0 ? { deathWarnings } : {}),
-      ...(options.versionWarning ? { runtimeWarning: options.versionWarning } : {}),
-      commsDir: store.paths.comms,
-    };
-  }
 }

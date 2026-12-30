@@ -84,7 +84,7 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
 ## TUI 面板
 - 打开方式：`Ctrl+P` → **Toggle Tower status**。`Ctrl+Shift+T` 可能被 Windows Terminal 占用，优先用 `Ctrl+P`。
 - 显示 mode/base/owner、roster、mission、frontier、deps、ready/blocked reason、wave、review 与 blockers；footer 为 `merged / ready / active / blocked / next wave`。只读，读取 canonical `.tower/comms`，每 1.5 秒刷新，不会停止或接管 agent。
-- `state.json` 缺失或损坏但 `missions/` 有文件时，显示 `state recovered (missing|corrupt)` 只读快照。
+- `state.json` 缺失或损坏但 `missions/` 有文件时，显示 `state recovered (missing|corrupt)` 只读快照；`foreign` 表示 `.tower/comms` 属于 Kimi Code Tower，仅显示只读占位，不显示其内容。
 
 ## Desktop 后台子 Agent 看板（只读）
 - 侧边栏「后台 Agent」标题栏显示 `N 运行中 · M 已完成`，网格按宽度自适应为 1/2/3 列。
@@ -106,7 +106,7 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
 - 角色隔离使用 session permission deny + service 校验；`TowerSend` / `TowerFinding` 供 active roster 共享，reviewer 的 `edit` 被禁用。shell guards 尽力拦截 merge/rebase、删除 `.tower`、主 checkout 的 `git reset --hard` / `git clean -f -x`；worktree 只隔离写入，不是安全沙箱。
 - `spawnBase` 会把主 checkout 的 dirty 改动快照进 mission 分支；敏感命名（`.env` / 非 example 的 `.env.*`、keys、证书、常见私钥）或 `>10 MiB` 文件拒绝 spawn（`base-snapshot-sensitive`），其他临时文件仍可能进入快照。细节见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §4。
 - `TowerMerge` 要求主 checkout 在记录的 base 上，并拒绝覆盖未提交的 base 文件；只做本地 merge，不 push、不提供远端 PR 流程。
-- `.tower/comms` 与 Kimi Code Tower 不兼容；检测到 Kimi state 时以 `Tower refused (foreign-state)` 拒绝读写/覆盖，不备份、不写文件。请移走 `.tower/comms`，或在 Kimi Code 中继续使用。
+- `.tower/comms` 与 Kimi Code Tower 不兼容；检测到外来状态时，命令、工具与 RPC 以 `Tower refused (foreign-state)` 拒绝读写/覆盖，不备份、不写文件；TUI 显示 `state recovered (foreign)` 只读占位。请移走 `.tower/comms`，或在 Kimi Code 中继续使用。
 
 ## 开发与验证（源码仓库）
 ```bash
@@ -127,6 +127,7 @@ bun run test:mock-e2e            # 零模型额度：本地 mock 模型 + 隔离
 npm 使用 Trusted Publishing OIDC，无需保存 `NPM_TOKEN`。发布后 registry/CDN 可能延迟 1–2 分钟，用 `npm view opencode-tower version --prefer-online` 等待目标版本，不要因暂未查到而重跑发布。`compat.yml` 的依赖巡检策略见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §7。
 
 ## 已知边界
+- `.tower/comms` 与 Kimi Code Tower 不兼容；Kimi Code 也不理解本插件写入的 `state.json`，不要共用同一目录。
 - artifact：`keyArtifacts` 校验、整 tip `accept`；rebase 清除 acceptance 后需重新 accept，review 仅 advisory。
 - `spawnBase` snapshot commit 会留在分支历史并随 merge 进入 base；其他未命中敏感规则的临时文件也可能被快照（见 §4）。
 - survey 要求零改动，merge 为 noop；build 仅 Tower 发起的无冲突 rebase 可豁免重审。

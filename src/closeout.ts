@@ -1,6 +1,7 @@
 import { relative } from "node:path";
 import type { FinalizeResult, FinalReport, Mission, TicketCloseAdapter } from "./mission";
 import { normalizeRepoPath } from "./scope";
+import { isForeignTowerStateError } from "./foreign-state";
 import {
   sameReviewBinding,
   type FinalReviewRecord,
@@ -122,6 +123,7 @@ export function createCloseout(options: CloseoutOptions) {
           { type: "ticket-closed", missionID: mission.id, ticketID, target: review.target, integrationTip: review.integrationTip },
         );
       } catch (error) {
+        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
         return fail("ticket-close-failed", error instanceof Error ? error.message : String(error));
       }
     }

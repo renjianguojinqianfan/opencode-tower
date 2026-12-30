@@ -5,7 +5,7 @@ import type { WorkItem } from "./work-item";
 import type { WorkItemScopeMap } from "./importer";
 import { withGitLease } from "./lease";
 import type { TowerStore } from "./store";
-import { isForeignTowerStateError, type ForeignTowerStateError } from "./foreign-state";
+import { foreignRefusalMessage, isForeignTowerStateError, type ForeignTowerStateError } from "./foreign-state";
 
 type Context = Plugin.Context;
 
@@ -21,7 +21,7 @@ function toResult(result: ServiceResult): { content: string } {
 }
 
 function foreignRefusal(error: ForeignTowerStateError): Error {
-  return new Error(`Tower refused (foreign-state): ${error.message}`);
+  return new Error(foreignRefusalMessage(error));
 }
 
 export async function requireTowerOwner(store: TowerStore, sessionID: string): Promise<void> {
