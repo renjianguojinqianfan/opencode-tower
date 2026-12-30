@@ -47,6 +47,15 @@ export function classifyVersionGap(baseline, latest) {
   return next.patch > base.patch ? "patch" : "none";
 }
 
+export function isMajorAhead(baseline, latest) {
+  const base = parseSemver(stripRange(baseline));
+  const next = parseSemver(stripRange(latest));
+  if (!base || !next) {
+    throw new Error(`Cannot compare versions: baseline="${baseline}" latest="${latest}"`);
+  }
+  return next.major > base.major;
+}
+
 async function fetchLatest(url) {
   const response = await fetch(url, {
     headers: { accept: "application/json" },
@@ -81,6 +90,7 @@ async function main() {
   const themeGap = classifyVersionGap(baselineTheme, latestTheme);
   const outdated = pluginGap !== "none" || themeGap !== "none";
   const crossMinor = pluginGap === "cross-minor" || themeGap === "cross-minor";
+  const crossMajor = isMajorAhead(baselinePlugin, latestPlugin) || isMajorAhead(baselineTheme, latestTheme);
 
   const lines = [
     `baseline_plugin=${baselinePluginRange}`,
@@ -89,6 +99,7 @@ async function main() {
     `latest_theme=${latestTheme}`,
     `outdated=${outdated}`,
     `cross_minor=${crossMinor}`,
+    `cross_major=${crossMajor}`,
   ];
   for (const line of lines) console.log(line);
   if (process.env.GITHUB_OUTPUT) {

@@ -2,6 +2,12 @@
 
 本文件记录 `opencode-tower` 的版本变化。日期使用 UTC。
 
+## Unreleased
+
+### Changed
+
+- `compat.yml` 不再为已通过测试的 2.x 新 minor 自动创建 `[compat] OpenCode dependency baseline is outdated` issue；仅在版本查询失败、测试失败、最新 host 检查失败或出现新 major（3.x）时开票，检查通过且无跨 major 落后时自动关闭旧 issue。
+
 ## 0.4.1 (2026-12-31)
 
 ### Fixed
