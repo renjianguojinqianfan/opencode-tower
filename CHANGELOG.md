@@ -7,6 +7,7 @@
 ### Fixed
 
 - 检测到 Kimi Code Tower 的 `.tower/comms` 标记或 `.tower/worktrees` 时，命令与工具返回 `Tower refused (foreign-state)`，桌面 RPC 返回 `snapshot_failed` 且 `reason: "foreign-state"`，TUI 显示 `state recovered (foreign)` 只读占位，reconcile 跳过；拒绝消息列出检测证据并提示一并移走 `.tower/worktrees`，不备份、不覆盖、不创建状态或锁文件。Kimi 形状的 `state.json` 始终拒绝；目录启发式仅在没有本插件证据（`log.jsonl`、`lock`、协议子目录含 `reviews/history` 的 `.json`）时生效，混有证据时保持原有恢复行为。
+- Tower 的 `context` / `execute.before` / `experimental.idle` hook 与事件订阅在意外内部错误时 fail-open（`console.warn` 后跳过 Tower 逻辑，不拦截命令、不改事件），只有显式 `TowerRefusal` 拒绝继续抛出；避免插件异常拖垮 OpenCode 的 prompt/shell。
 
 ## 0.4.0 (2026-12-30)
 

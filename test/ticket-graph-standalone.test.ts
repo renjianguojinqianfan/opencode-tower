@@ -269,6 +269,36 @@ test("execute.before blocks destructive shell commands while Tower is on", async
   }
 }, 30000);
 
+test("execute.before preserves worker and reviewer merge refusals", async () => {
+  const loaded = await load();
+  try {
+    const store = new TowerStore(loaded.dir);
+    await store.updateState((state) => {
+      state.roster["ses_worker"] = { role: "worker", mission: "m1", status: "active" };
+      state.roster["ses_reviewer"] = { role: "reviewer", mission: "m1", status: "active" };
+    });
+    await expect(loaded.executeShell("ses_worker", "git merge main")).rejects.toThrow(
+      "Tower refused (worker-merge)",
+    );
+    await expect(loaded.executeShell("ses_reviewer", "git merge main")).rejects.toThrow(
+      "Tower refused (worker-merge)",
+    );
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("execute.before preserves tower manual-git refusals", async () => {
+  const loaded = await load();
+  try {
+    await expect(loaded.executeShell("ses_tower", "git rebase main")).rejects.toThrow(
+      "Tower refused (manual-git)",
+    );
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
 test("execute.before fails open when reading Tower state throws", async () => {
   const loaded = await load();
   const readState = spyOn(TowerStore.prototype, "readState").mockImplementation(async () => {
