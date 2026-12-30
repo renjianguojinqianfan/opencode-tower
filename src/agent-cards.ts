@@ -1,5 +1,6 @@
 import type { TowerAgentCard, TowerAgentsSnapshot } from "../gui/types";
 import type { MissionFile, ReviewFile, RosterEntry, TowerState } from "./store";
+import { isForeignTowerStateError } from "./foreign-state";
 
 export interface AgentStorePort {
   readonly canonical: string;
@@ -320,8 +321,9 @@ export async function runSnapshotHandler<ErrorResult>(
   try {
     return await collectAgentsSnapshot(store, getSession, Date.now());
   } catch (cause) {
-    const reason = cause instanceof Error ? cause.message : String(cause);
-    return context.error("snapshot_failed", `读取 Tower 子 Agent 失败: ${reason.slice(0, 240)}`, { reason });
+    const message = cause instanceof Error ? cause.message : String(cause);
+    const reason = isForeignTowerStateError(cause) ? cause.reason : message;
+    return context.error("snapshot_failed", `读取 Tower 子 Agent 失败: ${message.slice(0, 240)}`, { reason });
   }
 }
 

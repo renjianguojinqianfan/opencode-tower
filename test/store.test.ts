@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, open, readFile, readdir, rm, stat, unlink, utimes, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { shouldRetryLockOpen, TowerStore, type InboxMessage, type StoredFinding } from "../src/store";
+import { ForeignTowerStateError, isForeignTowerStateError } from "../src/foreign-state";
 
 const dirs: string[] = [];
 
@@ -23,6 +24,146 @@ afterEach(async () => {
 });
 
 describe("TowerStore", () => {
+  test("refuses Kimi state without changing the directory", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir);
+    await mkdir(store.paths.comms, { recursive: true });
+    const content = JSON.stringify({ version: 1, base: "main", mode: "branch", createdAt: "2026-01-01", roster: { agents: [] }, missions: [{ id: "M1", title: "x" }] });
+    await writeFile(store.paths.state, content, "utf8");
+    const before = (await readdir(store.paths.comms)).sort();
+
+    for (const run of [
+      () => store.readState(),
+      () => store.updateState(() => undefined),
+      () => store.transaction(() => undefined),
+      () => store.appendLog({ type: "foreign-test" }),
+    ]) {
+      const error = await run().catch((cause: unknown) => cause);
+      expect(isForeignTowerStateError(error)).toBe(true);
+      expect(error).toBeInstanceOf(ForeignTowerStateError);
+      expect(error instanceof Error ? error.message : "").toContain('mode="branch"');
+    }
+    expect(await readFile(store.paths.state, "utf8")).toBe(content);
+    expect((await readdir(store.paths.comms)).sort()).toEqual(before);
+  });
+
+  for (const [label, fields] of [
+    ["mode branch", { mode: "branch" }],
+    ["mode pr", { mode: "pr" }],
+    ["roster agents", { roster: { agents: [] } }],
+    ["mission objects", { missions: [{ id: "M1", title: "x" }] }],
+    ["sessionId", { sessionId: "ses_kimi" }],
+    ["createdAt", { createdAt: "2026-01-01" }],
+    ["inboxAckIds", { inboxAckIds: [] }],
+  ] as const) {
+    test(`refuses Kimi state identified by ${label} on every store entry point`, async () => {
+      const dir = await tempDir();
+      const store = new TowerStore(dir);
+      await mkdir(store.paths.comms, { recursive: true });
+      const content = JSON.stringify({ version: 1, ...fields });
+      await writeFile(store.paths.state, content, "utf8");
+      const before = (await readdir(store.paths.comms)).sort();
+
+      for (const run of [
+        () => store.readState(),
+        () => store.updateState(() => undefined),
+        () => store.transaction(() => undefined),
+      ]) {
+        const error = await run().catch((cause: unknown) => cause);
+        expect(isForeignTowerStateError(error)).toBe(true);
+        expect(error instanceof Error ? error.message : "").toContain("Kimi Code Tower");
+      }
+      expect(await readFile(store.paths.state, "utf8")).toBe(content);
+      expect((await readdir(store.paths.comms)).sort()).toEqual(before);
+    });
+  }
+
+  for (const [label, markers] of [
+    ["legacy top-level files", ["MISSIONS.md", "log/activity.log", "state.json.lock"]],
+    ["mission markdown", ["missions/M1-x.md"]],
+    ["review markdown", ["reviews/review-feat-x-r1.md"]],
+    ["inbox markdown", ["inbox/a.md"]],
+    ["finding markdown", ["findings/f.md"]],
+  ] as const) {
+    test(`refuses missing state with only Kimi ${label}`, async () => {
+      const dir = await tempDir();
+      const store = new TowerStore(dir);
+      for (const marker of markers) {
+        const path = join(store.paths.comms, marker);
+        await mkdir(join(path, ".."), { recursive: true });
+        await writeFile(path, "kimi", "utf8");
+      }
+      const before = (await readdir(store.paths.comms)).sort();
+
+      for (const run of [
+        () => store.readState(),
+        () => store.updateState(() => undefined),
+        () => store.transaction(() => undefined),
+      ]) {
+        const error = await run().catch((cause: unknown) => cause);
+        expect(isForeignTowerStateError(error)).toBe(true);
+      }
+      expect((await readdir(store.paths.comms)).sort()).toEqual(before);
+      await expect(stat(store.paths.state)).rejects.toThrow();
+      await expect(stat(store.paths.log)).rejects.toThrow();
+      await expect(stat(store.paths.lock)).rejects.toThrow();
+    });
+  }
+
+  test("refuses corrupt state in a Kimi-only directory without backing it up", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir);
+    await mkdir(store.paths.comms, { recursive: true });
+    await writeFile(join(store.paths.comms, "MISSIONS.md"), "kimi", "utf8");
+    await writeFile(store.paths.state, "{broken", "utf8");
+
+    for (const run of [
+      () => store.readState(),
+      () => store.updateState(() => undefined),
+      () => store.transaction(() => undefined),
+    ]) {
+      expect(isForeignTowerStateError(await run().catch((error: unknown) => error))).toBe(true);
+    }
+    expect(await readFile(store.paths.state, "utf8")).toBe("{broken");
+    expect((await readdir(store.paths.comms)).sort()).toEqual(["MISSIONS.md", "state.json"]);
+  });
+
+  test("refuses a Kimi worktrees marker when state is missing", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir);
+    await mkdir(store.paths.comms, { recursive: true });
+    await mkdir(join(dir, ".tower", "worktrees", "wt-1"), { recursive: true });
+
+    expect(isForeignTowerStateError(await store.readState().catch((error: unknown) => error))).toBe(true);
+    expect(await readdir(store.paths.comms)).toEqual([]);
+  });
+
+  for (const evidence of ["log.jsonl", "missions/M1.json"]) {
+    test(`keeps existing missing recovery with our ${evidence} and a Kimi marker`, async () => {
+      const dir = await tempDir();
+      const store = new TowerStore(dir);
+      for (const path of [evidence, "MISSIONS.md"]) {
+        const target = join(store.paths.comms, path);
+        await mkdir(join(target, ".."), { recursive: true });
+        await writeFile(target, path.endsWith(".json") ? JSON.stringify({ id: "M1", status: "active" }) : "", "utf8");
+      }
+
+      expect(await store.readState()).toMatchObject({ mode: "off", recoveredAt: expect.any(String) });
+    });
+  }
+
+  test("keeps existing corrupt backup with our evidence and a Kimi marker", async () => {
+    const dir = await tempDir();
+    const store = new TowerStore(dir);
+    await mkdir(store.paths.comms, { recursive: true });
+    await writeFile(store.paths.log, "", "utf8");
+    await writeFile(join(store.paths.comms, "MISSIONS.md"), "kimi", "utf8");
+    await writeFile(store.paths.state, "{broken", "utf8");
+
+    expect(await store.readState()).toMatchObject({ mode: "off", recoveredFrom: "corrupt" });
+    expect((await readdir(store.paths.comms)).some((name) => name.startsWith("state.json.corrupt-"))).toBe(true);
+  });
+
   test("writes state atomically and preserves unknown fields", async () => {
     const dir = await tempDir();
     const store = new TowerStore(dir);

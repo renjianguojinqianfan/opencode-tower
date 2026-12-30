@@ -106,6 +106,7 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
 - 角色隔离使用 session permission deny + service 校验；`TowerSend` / `TowerFinding` 供 active roster 共享，reviewer 的 `edit` 被禁用。shell guards 尽力拦截 merge/rebase、删除 `.tower`、主 checkout 的 `git reset --hard` / `git clean -f -x`；worktree 只隔离写入，不是安全沙箱。
 - `spawnBase` 会把主 checkout 的 dirty 改动快照进 mission 分支；敏感命名（`.env` / 非 example 的 `.env.*`、keys、证书、常见私钥）或 `>10 MiB` 文件拒绝 spawn（`base-snapshot-sensitive`），其他临时文件仍可能进入快照。细节见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §4。
 - `TowerMerge` 要求主 checkout 在记录的 base 上，并拒绝覆盖未提交的 base 文件；只做本地 merge，不 push、不提供远端 PR 流程。
+- `.tower/comms` 与 Kimi Code Tower 不兼容；检测到 Kimi state 时以 `Tower refused (foreign-state)` 拒绝读写/覆盖，不备份、不写文件。请移走 `.tower/comms`，或在 Kimi Code 中继续使用。
 
 ## 开发与验证（源码仓库）
 ```bash

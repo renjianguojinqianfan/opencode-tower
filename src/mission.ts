@@ -20,6 +20,7 @@ import {
   sameReviewBinding,
 } from "./store";
 import { TowerStore } from "./store";
+import { isForeignTowerStateError } from "./foreign-state";
 import { slugify, TicketGraphPlanner, type MissionKind, type WorkItem, type WorkItemMissionPlan } from "./work-item";
 
 export type { MissionKind } from "./work-item";
@@ -1186,6 +1187,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (message.startsWith("max-running:")) {
         return fail("max-running", message.slice("max-running:".length).trim());
       }
+      if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
       return fail("store-error", message);
     }
 
@@ -1273,6 +1275,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("mission-exists:")) {
           return fail("mission-exists", error.message.slice("mission-exists:".length).trim());
         }
+        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
         return fail("store-error", errorMessage(error));
       }
       await noteProgress();
@@ -2725,6 +2728,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("terminal-mission:")) {
           return fail("terminal-mission", error.message.slice("terminal-mission:".length).trim());
         }
+        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
         return fail("store-error", errorMessage(error));
       }
 
@@ -3033,6 +3037,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           { type: "final-review-requested", target: input.target, targetTip, integrationTip, reviewerSessionID },
         );
       } catch (error) {
+        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
         return fail("store-error", errorMessage(error));
       }
       try {
@@ -3093,6 +3098,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (error instanceof Error && error.message.startsWith("no-pending-final-review:")) {
           return fail("no-pending-final-review", error.message.slice("no-pending-final-review:".length).trim());
         }
+        if (isForeignTowerStateError(error)) return fail("foreign-state", error.message);
         return fail("store-error", errorMessage(error));
       }
       if (completed.status === "clean") {
@@ -3116,7 +3122,19 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     },
 
     async reconcile() {
-      const state = await readState();
+      let state: TowerState | undefined;
+      try {
+        state = await readState();
+      } catch (error) {
+        if (!isForeignTowerStateError(error)) throw error;
+        pendingGaps.clear();
+        alertedGaps.clear();
+        return {
+          ok: true,
+          message: "Foreign Tower state; reconcile skipped.",
+          data: { gaps: [], woke: false, skipped: "foreign-state" },
+        };
+      }
       if (!state || state.mode !== "on") {
         pendingGaps.clear();
         alertedGaps.clear();

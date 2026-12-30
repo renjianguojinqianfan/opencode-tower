@@ -5,6 +5,7 @@ import { For, Show, createSignal } from "solid-js";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { missionFrontier, missionGraphState, nextFrontierWave, towerGraphCounts, type GraphMission } from "./graph";
+import { looksLikeKimiTowerState } from "./foreign-state";
 
 type RosterEntry = {
   role?: string;
@@ -42,7 +43,7 @@ type Snapshot = {
   state: ModeState;
   missions: Mission[];
   reviews: Review[];
-  recovered?: "missing" | "corrupt";
+  recovered?: "missing" | "corrupt" | "foreign";
 };
 
 const REFRESH_INTERVAL_MS = 1500;
@@ -95,7 +96,7 @@ function isReview(value: unknown): value is Review {
 type JsonRead<T> =
   | { status: "ok"; value: T }
   | { status: "missing" }
-  | { status: "corrupt" };
+  | { status: "corrupt"; value?: unknown };
 
 async function readJSON<T>(path: string, validate: (value: unknown) => value is T): Promise<JsonRead<T>> {
   let text: string;
@@ -109,7 +110,7 @@ async function readJSON<T>(path: string, validate: (value: unknown) => value is 
   }
   try {
     const value = JSON.parse(text) as unknown;
-    return validate(value) ? { status: "ok", value } : { status: "corrupt" };
+    return validate(value) ? { status: "ok", value } : { status: "corrupt", value };
   } catch {
     return { status: "corrupt" };
   }
@@ -133,6 +134,15 @@ function sortSnapshotData(missions: Mission[], reviews: Review[]): void {
 async function snapshotFrom(directory: string): Promise<Snapshot | null> {
   const comms = join(directory, ".tower", "comms");
   const stateResult = await readJSON<ModeState>(join(comms, "state.json"), isModeState);
+  if (stateResult.status === "corrupt" && looksLikeKimiTowerState(stateResult.value)) {
+    return {
+      directory,
+      state: { mode: "off", base: null, ownerSessionID: null, roster: {} },
+      missions: [],
+      reviews: [],
+      recovered: "foreign",
+    };
+  }
   const [missions, reviews] = await Promise.all([
     readJSONDirectory<Mission>(join(comms, "missions"), isMission),
     readJSONDirectory<Review>(join(comms, "reviews"), isReview),
@@ -239,7 +249,7 @@ function TowerPanel(props: { snapshot: () => Snapshot | null }) {
             <box flexDirection="column" gap={1}>
               <text fg={context.theme.text.base}>{stateLine(current().state)}</text>
               <Show when={current().recovered}>
-                {(recovered: () => "missing" | "corrupt") => (
+                {(recovered: () => "missing" | "corrupt" | "foreign") => (
                   <text fg={context.theme.text.feedback.warning.base}>
                     {"state recovered (" + recovered() + ")"}
                   </text>

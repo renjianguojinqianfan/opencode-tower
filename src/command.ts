@@ -1,4 +1,5 @@
 import type { ModeResult, TowerMode, TowerStatus } from "./mode";
+import { isForeignTowerStateError } from "./foreign-state";
 
 const USAGE = [
   "Usage:",
@@ -34,27 +35,32 @@ function formatStatus(status: TowerStatus): string {
 }
 
 export async function runTowerCommand(mode: TowerMode, sessionID: string, raw: string): Promise<string> {
-  const args = raw.trim().split(/\s+/).filter(Boolean);
-  const command = args[0] ?? "status";
+  try {
+    const args = raw.trim().split(/\s+/).filter(Boolean);
+    const command = args[0] ?? "status";
 
-  if (command === "help") return USAGE;
-  if (command === "status" && args.length === 1) return formatStatus(await mode.status());
+    if (command === "help") return USAGE;
+    if (command === "status" && args.length === 1) return formatStatus(await mode.status());
 
-  if (command === "on") {
-    if (args.length > 2) return USAGE;
-    return formatResult(await mode.enable({ sessionID, ...(args[1] ? { base: args[1] } : {}) }));
-  }
-  if (command === "off") {
-    if (args.length > 1) return USAGE;
-    return formatResult(await mode.disable({ sessionID }));
-  }
-  if (command === "teardown") {
-    if (args.length > 1) return USAGE;
-    return formatResult(await mode.teardown({ sessionID }));
-  }
+    if (command === "on") {
+      if (args.length > 2) return USAGE;
+      return formatResult(await mode.enable({ sessionID, ...(args[1] ? { base: args[1] } : {}) }));
+    }
+    if (command === "off") {
+      if (args.length > 1) return USAGE;
+      return formatResult(await mode.disable({ sessionID }));
+    }
+    if (command === "teardown") {
+      if (args.length > 1) return USAGE;
+      return formatResult(await mode.teardown({ sessionID }));
+    }
 
-  if (args.length === 1) {
-    return formatResult(await mode.enable({ sessionID, base: command }));
+    if (args.length === 1) {
+      return formatResult(await mode.enable({ sessionID, base: command }));
+    }
+    return USAGE;
+  } catch (error) {
+    if (isForeignTowerStateError(error)) return `Tower refused (foreign-state): ${error.message}`;
+    throw error;
   }
-  return USAGE;
 }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readdir, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runTowerCommand } from "../src/command";
@@ -2238,6 +2238,21 @@ describe("mission service", () => {
     ).toMatchObject({ ok: true });
     expect((await store.readState())?.roster[worker2]).toMatchObject({ role: "worker", mission: "t2", status: "active" });
     expect((await store.readState())?.roster[worker2]?.diedAt).toBeUndefined();
+  });
+
+  test("reconcile skips foreign state without writing", async () => {
+    const { service, store, notifications } = await harness();
+    const content = JSON.stringify({ version: 1, mode: "branch", createdAt: "2026-01-01", roster: { agents: [] }, missions: [] });
+    await writeFile(store.paths.state, content, "utf8");
+
+    expect(await service.reconcile()).toEqual({
+      ok: true,
+      message: "Foreign Tower state; reconcile skipped.",
+      data: { gaps: [], woke: false, skipped: "foreign-state" },
+    });
+    expect(await readFile(store.paths.state, "utf8")).toBe(content);
+    expect(notifications).toEqual([]);
+    expect(await readdir(store.paths.comms)).toEqual(["state.json"]);
   });
 
   test("reconcile confirms a worker gap on the second tick and records autoWake", async () => {

@@ -10,6 +10,7 @@ import {
 } from "../src/agent-cards";
 import type { MissionFile, ReviewFile, RosterEntry, TowerState } from "../src/store";
 import { isTowerAgentsSnapshot } from "../gui/logic";
+import { ForeignTowerStateError } from "../src/foreign-state";
 
 const NOW = 1_800_000_000_000;
 
@@ -324,6 +325,21 @@ describe("collectAgentsSnapshot", () => {
       },
     };
     await expect(collectAgentsSnapshot(failingStore, async () => session(), NOW)).rejects.toThrow("store unavailable");
+  });
+
+  test("maps foreign state to the stable snapshot failure reason", async () => {
+    const store = fakeStore(undefined);
+    const failingStore: AgentStorePort = {
+      ...store,
+      async readState() {
+        throw new ForeignTowerStateError("Kimi Code Tower state");
+      },
+    };
+    const failed = await runSnapshotHandler(failingStore, async () => session(), {
+      error: (type, message, data) => ({ type, message, data }),
+    });
+    expect(failed).toMatchObject({ type: "snapshot_failed", data: { reason: "foreign-state" } });
+    if (!("canonical" in failed)) expect(failed.message).toContain("Kimi Code Tower state");
   });
 
   test("returns empty mode-off snapshot when state.json is absent", async () => {

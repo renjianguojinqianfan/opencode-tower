@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ALL_TOWER_TOOLS } from "../src/roles";
@@ -19,6 +19,38 @@ async function store(): Promise<TowerStore> {
 }
 
 describe("Tower tool ownership", () => {
+  test("owner and worker tools return the uniform foreign-state refusal without writes", async () => {
+    const tower = await store();
+    await mkdir(tower.paths.comms, { recursive: true });
+    const content = JSON.stringify({ version: 1, mode: "branch", createdAt: "2026-01-01", roster: { agents: [] }, missions: [] });
+    await writeFile(tower.paths.state, content, "utf8");
+    const tools = new Map<string, { execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }> }>();
+    await registerTowerTools(
+      {
+        session: { get: async () => ({ model: undefined }) },
+        tool: {
+          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
+            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+        },
+      } as never,
+      {
+        mission: {
+          sendMessage: async () => {
+            await tower.readState();
+            throw new Error("unreachable");
+          },
+        } as never,
+        store: tower,
+      },
+    );
+
+    await expect(requireTowerOwner(tower, "ses_owner")).rejects.toThrow("Tower refused (foreign-state)");
+    await expect(tools.get("TowerStatus")!.execute({}, { sessionID: "ses_owner" })).rejects.toThrow("Tower refused (foreign-state)");
+    await expect(tools.get("TowerSend")!.execute({ subject: "x", body: "x" }, { sessionID: "ses_worker" })).rejects.toThrow("Tower refused (foreign-state)");
+    expect(await readFile(tower.paths.state, "utf8")).toBe(content);
+    expect(await readdir(tower.paths.comms)).toEqual(["state.json"]);
+  });
+
   test("refuses when Tower is off", async () => {
     const tower = await store();
     await expect(requireTowerOwner(tower, "ses_a")).rejects.toThrow("mode-off");

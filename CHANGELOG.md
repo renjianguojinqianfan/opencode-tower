@@ -2,6 +2,12 @@
 
 本文件记录 `opencode-tower` 的版本变化。日期使用 UTC。
 
+## Unreleased
+
+### Fixed
+
+- 检测到 Kimi Code Tower 的 `.tower/comms` 外来状态时，以稳定 reason `foreign-state` 拒绝所有命令、工具、TUI 与 reconcile 读写，不备份、不覆盖、不创建状态或锁文件；混有本插件证据的目录保持原有恢复行为。
+
 ## 0.4.0 (2026-12-30)
 
 相对 `0.3.0`。运行时最低基线放宽为 `>=2.6.7` 的 OpenCode 2.x。

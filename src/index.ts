@@ -28,6 +28,7 @@ import {
   type WorktreePort,
 } from "./mission";
 import { createTowerMode } from "./mode";
+import { isForeignTowerStateError } from "./foreign-state";
 import { TowerRpc } from "./rpc";
 import { ALL_TOWER_TOOLS, allowedTools } from "./roles";
 import { TowerStore, type TowerState } from "./store";
@@ -339,7 +340,10 @@ export default Plugin.define({
     })();
 
     await ctx.session.hook("context", async (event) => {
-      const state = await store.readState();
+      const state = await store.readState().catch((error: unknown) => {
+        if (isForeignTowerStateError(error)) return undefined;
+        throw error;
+      });
       const entry = state && state.mode === "on" ? state.roster[event.sessionID] : undefined;
       const role = entry?.role ?? null;
       const finalReview = state?.finalReview;
@@ -394,7 +398,10 @@ export default Plugin.define({
 
     await ctx.tool.hook("execute.before", async (event) => {
       if (event.tool !== "shell") return;
-      const state = await store.readState();
+      const state = await store.readState().catch((error: unknown) => {
+        if (isForeignTowerStateError(error)) return undefined;
+        throw error;
+      });
       if (!state || state.mode !== "on") return;
       const entry = state.roster[event.sessionID];
       const role = entry?.role;

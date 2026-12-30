@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { runTowerCommand } from "../src/command";
 import type { ModeResult, TowerMode, TowerStatus } from "../src/mode";
+import { ForeignTowerStateError } from "../src/foreign-state";
 
 function status(): TowerStatus {
   return {
@@ -41,6 +42,27 @@ function fakeMode(
 }
 
 describe("/tower command", () => {
+  for (const command of ["on", "status", "off", "teardown"]) {
+    test(`${command} formats a typed foreign state refusal`, async () => {
+      const refusal = () => {
+        throw new ForeignTowerStateError("Kimi Code Tower state");
+      };
+      const mode: TowerMode = {
+        enable: refusal,
+        disable: async () => ({ ok: false, reason: "foreign-state", message: "Kimi Code Tower state" }),
+        teardown: async () => ({ ok: false, reason: "foreign-state", message: "Kimi Code Tower state" }),
+        status: refusal,
+      };
+      expect(await runTowerCommand(mode, "ses_owner", command)).toBe("Tower refused (foreign-state): Kimi Code Tower state");
+    });
+  }
+
+  test("rethrows unrelated errors", async () => {
+    const mode = fakeMode([]);
+    mode.status = async () => { throw new Error("boom"); };
+    await expect(runTowerCommand(mode, "ses_owner", "status")).rejects.toThrow("boom");
+  });
+
   test("on enables on the current branch", async () => {
     const calls: Array<[string, unknown]> = [];
     const text = await runTowerCommand(fakeMode(calls), "ses_owner", "on");

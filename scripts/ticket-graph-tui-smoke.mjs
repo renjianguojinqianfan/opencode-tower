@@ -164,6 +164,21 @@ assert.match(corruptSnapshotText, /state recovered \(corrupt\)/);
 assert.match(corruptSnapshotText, /Corrupt state mission/);
 cleanupCorruptSnapshot();
 
+const foreign = join(root, "foreign state");
+await mkdir(join(foreign, ".tower", "comms"), { recursive: true });
+await writeJSON(join(foreign, ".tower", "comms", "state.json"), {
+  version: 1, base: "main", mode: "branch", createdAt: "2026-01-01T00:00:00.000Z",
+  roster: { agents: [] },
+  missions: [{ id: "M1", title: "Kimi mission", slug: "x", kind: "build", scope: [], branch: "feat/x", worktree: "wt-1", deps: [], status: "planned", tasks: [], notes: [], blockers: [] }],
+});
+const foreignSnapshot = contextFor(foreign);
+const cleanupForeignSnapshot = await plugin.setup(foreignSnapshot.context);
+const foreignSnapshotPanel = foreignSnapshot.slots.find((slot) => slot.append === "session.panel");
+const foreignSnapshotText = await renderText(foreignSnapshot.context, () => foreignSnapshotPanel.render({ name: "tower" }), 120, 24);
+assert.match(foreignSnapshotText, /state recovered \(foreign\)/);
+assert.doesNotMatch(foreignSnapshotText, /corrupt|Kimi mission|M1/);
+cleanupForeignSnapshot();
+
 const badShapes = join(root, "bad shapes");
 await mkdir(join(badShapes, ".tower", "comms", "missions"), { recursive: true });
 await mkdir(join(badShapes, ".tower", "comms", "reviews"), { recursive: true });
