@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { GitPort } from "../src/git";
+import { parseWorkItemsMarkdown } from "../src/importer";
 import {
   createMissionService,
   type FrontierSpawnData,
@@ -287,6 +288,34 @@ describe("ticket graph Wave 3 frontier", () => {
     expect(result.data.spawned.map((entry) => entry.missionID)).toEqual(["alpha"]);
     expect(frontier.sessions.created).toHaveLength(1);
   });
+
+  test("imported Status does not make a closed item ready while dependency blockers still apply", async () => {
+    const { service, store, sessions } = await harness();
+    const parsed = parseWorkItemsMarkdown([
+      "## alpha: Alpha",
+      "- Deps: none",
+      "- Status: closed",
+      "- Scope: src/alpha.ts",
+      "- Acceptance:",
+      "  - implement alpha",
+      "",
+      "## beta: Beta",
+      "- Deps: alpha",
+      "- Status: ready",
+      "- Scope: src/beta.ts",
+      "- Acceptance:",
+      "  - implement beta",
+    ].join("\n"), "status-items.md");
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    await apply(service, parsed.data.items);
+
+    const result = await frontier(service);
+    expect(result.spawned.map((entry) => entry.missionID)).toEqual(["alpha"]);
+    expect(result.blocked).toEqual([{ missionID: "beta", reason: "deps-unmerged", deps: ["alpha"] }]);
+    expect(sessions.created).toHaveLength(1);
+    expect(await store.readMission("alpha")).toMatchObject({ status: "active", owner: "ses_1" });
+  }, 30000);
 
   test("service and mode status expose frontier, blocked reasons, waves, and review state without sessions", async () => {
     const { store, service, mode, sessions } = await harness();

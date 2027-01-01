@@ -204,7 +204,6 @@ export function createGitPort(cwd: string): GitPort {
           await stat(resolve(worktree, path));
           return true;
         } catch {
-          // The rebase state directory is absent for this name.
         }
       }
       return false;

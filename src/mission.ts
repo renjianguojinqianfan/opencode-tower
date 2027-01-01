@@ -100,7 +100,6 @@ export interface Mission extends MissionFile {
   ticketSource?: string;
   /** Producer kind, for example "work-item"; not a file path. */
   source?: string;
-  /** Work-item acceptance criteria (string[]) or an artifact acceptance record. */
   acceptance?: string[] | ArtifactAcceptance;
 }
 
@@ -2215,7 +2214,6 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             `Merge for ${mission.id} finished but ${missionTip} is not in ${mergedTip}; inspect ${store.canonical} before continuing.`,
           );
         } catch {
-          // Best-effort notification; the caller still receives recovery-required.
         }
         return fail(
           "recovery-required",
@@ -2983,7 +2981,6 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         );
         if (!inspected.ok) {
           if (inspected.reason !== "tip-moved") return inspected;
-          // The recorded tips moved; start a fresh review below.
         } else {
           const closed = await closeFinalTickets(existing);
           if (!closed.ok) return closed;

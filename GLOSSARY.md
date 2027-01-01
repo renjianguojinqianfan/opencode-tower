@@ -49,7 +49,7 @@ _避免_：task、job
 _避免_：type
 
 **Artifact mission**：
-`kind: "artifact"` 的 mission：worker 提交交付物并在 `TowerComplete` 带非空 `keyArtifacts`（仓库内相对路径、在 scope 内、在 branch diff 中、tip 上是 blob）；controller 用 `TowerMission action:"accept"` 把 `acceptance.acceptanceTip` 绑定到 `completionTip` 验收整个 tip。新提交移动 branch tip 或 `TowerRebase` 更新 `completionTip` 后旧验收失效（rebase 清除 `acceptance`，需重新 accept）；merge 门禁不要求 review，独立 review 仅 advisory。
+`kind: "artifact"` 的 mission：worker 提交交付物并带非空 `keyArtifacts`，controller 用 `accept` 把验收绑定到 `completionTip`；merge 门禁不要求 review，独立 review 仅 advisory。校验、失效与门禁顺序见 `docs/protocol-invariants.md` §3。
 _避免_：asset mission、artifact approval
 
 **Base**：
@@ -85,11 +85,11 @@ _避免_：deps
 _避免_：launch
 
 **单次模型覆盖（overrideModel）**：
-`TowerSpawn` 单次传入的显式 `model`（`{ providerID, id, variant? }`），只作用于本次新建的 worker 会话，并在 spawn 成功后持久化为 `mission.model` 供后续 spawn 复用；不影响 `resume`、review 返工或冲突交还复用的原会话。优先级为「单次模型覆盖 > `mission.model` > `workerModel` > owner 当前模型 > 默认模型」。形状非法或目录预检明确不可用时分别以 `invalid-input` / `model-unavailable` 拒绝且不产生 spawn 资源。
+`TowerSpawn` 单次传入的显式 `model`（`{ providerID, id, variant? }`），只作用于本次新建的 worker 会话，并在 spawn 成功后持久化为 `mission.model` 供后续 spawn 复用。优先级为「单次模型覆盖 > `mission.model` > `workerModel` > owner 当前模型 > 默认模型」。预检拒绝与复用边界见 `docs/protocol-invariants.md` §8。
 _避免_：全局切模型、provider/id 字符串简写
 
 **Spawn base（spawnBase）**：
-spawn 时主 checkout 有未提交改动（排除 `.tower` 与 gitignored 文件）而生成的 WIP snapshot commit；mission 分支从该 commit 开始，它只是基础提交，不算 mission 自身提交，主 checkout/index/HEAD 保持不变。若 dirty 路径含敏感命名文件（`.env`/非 example `.env.*`、私钥/证书扩展名等）或超过 10 MiB 的单文件，spawn 在快照前以 `base-snapshot-sensitive` 拒绝，绝不静默漏掉文件。
+spawn 时主 checkout 有未提交改动（排除 `.tower` 与 gitignored 文件）而生成的 WIP snapshot commit；mission 分支从它开始，它是基础提交而非 mission 自身提交，主 checkout/index/HEAD 不变。敏感或大文件命中时拒绝 spawn，规则见 `docs/protocol-invariants.md` §4。
 _避免_：base snapshot、WIP branch
 
 **Worktree**：

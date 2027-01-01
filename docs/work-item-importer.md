@@ -17,7 +17,7 @@ Ticket-graph importer 是一个可选、可替换的 adapter：核心 planning�
 }
 ```
 
-相对 source 路径从 canonical 项目 checkout 解析。Importer 可以通过不带 `items` 的 `TowerPlanItems` 调用，也可以显式传 `source` 和可选的 `format`（`json` 或 `markdown`）。目录 source 需要 `pattern`；`format` 只能是 `markdown`（省略时默认 markdown）。插件选项 `workItemPattern` 可以作为目录导入的默认 pattern。匹配文件会递归读取，并作为一张合并后的图校验，因此依赖可以跨文件。`apply` 默认 false，且只在 ticket-graph 模式下允许。
+相对 source 路径从 canonical 项目 checkout 解析。Importer 可以通过不带 `items` 的 `TowerPlanItems` 调用，也可以显式传 `source` 和可选的 `format`（`json` 或 `markdown`）。目录 source 需要 `pattern`，且其 `format` 只能是 `markdown`；单文件 source 支持 `json` 或 `markdown`（省略时按 `.json`/`.md` 扩展名推断）。插件选项 `workItemPattern` 可以作为目录导入的默认 pattern。匹配文件会递归读取，并作为一张合并后的图校验，因此依赖可以跨文件。`apply` 默认 false，且只在 ticket-graph 模式下允许。
 
 ```jsonc
 {
@@ -78,4 +78,4 @@ Producer 票不含文件路径，因此要显式传 `scopeMap`，把票 ID 映�
 
 两种格式都经过与直接 planning 相同的完整 WorkItem 校验。文件缺失、内容格式错误、重复 ID、未知依赖、环，以及缺失或空 scope，都会以结构化 reason 失败，且不产生部分 plan。
 
-注意：`docs/examples/` 下的两个文件是解析 fixture，测试会断言其中的英文原文，因此示例内容保持英文；字段名和格式才是契约。
+注意：`docs/examples/` 下的两个文件是解析 fixture，解析结果由测试断言固定；字段名和格式才是契约。

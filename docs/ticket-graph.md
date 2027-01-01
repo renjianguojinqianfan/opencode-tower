@@ -56,7 +56,7 @@ Tower 注册 `session.hook("experimental.idle")` 接收 idle 通知，也监听 
 
 ## Standalone 回归守卫
 
-`test/ticket-graph-standalone.test.ts` 用没有 `skill` API 的 context 加载真实 server 插件，执行 `/tower on`，并同时跑手动 `TowerPlan` 和 `TowerPlanItems`。它还拒绝 skill import、skill 目录读取、`ctx.skill` 查询、必需的 tracker 文档，以及 `src` 中硬编码的 scratch 路径；另一个 guard 把 `Blocked by`、`What to build` 等票模板词汇限制在可选 importer adapter 内。
+`test/ticket-graph-standalone.test.ts` 用没有 `skill` API 的 context 加载真实 server 插件，执行 `/tower on`，并同时跑手动 `TowerPlan` 和 `TowerPlanItems`。它还扫描 `src/` 源码字符串，断言不含 skill 导入、`ctx.skill` 等 skill 属性引用、`docs/agents/issue-tracker.md` 路径或 `.scratch` 路径；另一个 guard 把 `Blocked by`、`What to build` 等票模板词汇限制在可选 importer adapter（`src/importer.ts`）内。
 
 运行机械检查：
 

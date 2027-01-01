@@ -232,10 +232,26 @@ describe("optional local work item importer", () => {
     expect(fixture).toContain("- [ ] implement alpha");
   });
 
-  test("documented markdown example is a valid optional fixture", async () => {
+  test("documented markdown example parses to the exact WorkItem contract", async () => {
     const fixture = await readFile(new URL("../docs/examples/work-items.md", import.meta.url), "utf8");
     const result = parseWorkItemsMarkdown(fixture, "docs/examples/work-items.md");
     expect(result.ok).toBe(true);
-    if (result.ok) expect(result.data.items.length).toBe(2);
+    if (result.ok) expect(result.data.items).toEqual([
+      {
+        id: "alpha",
+        title: "Alpha feature",
+        deps: [],
+        acceptance: ["implement alpha", "test alpha"],
+        scope: ["src/alpha.ts", "test/alpha.test.ts"],
+        context: "return alpha",
+      },
+      {
+        id: "beta",
+        title: "Beta feature",
+        deps: ["alpha"],
+        acceptance: ["implement beta"],
+        scope: ["src/beta.ts"],
+      },
+    ]);
   });
 });

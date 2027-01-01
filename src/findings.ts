@@ -76,7 +76,6 @@ function fallbackFindingText(value: unknown): string {
     const serialized = JSON.stringify(value);
     if (serialized !== undefined) return serialized;
   } catch {
-    // Fall through to String() for circular or otherwise unserializable input.
   }
   return String(value);
 }

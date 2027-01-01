@@ -167,7 +167,6 @@ async function lastTool(sessionID, names) {
       }
     }
   } catch {
-    // fall through
   }
   return null;
 }
@@ -210,7 +209,6 @@ async function totalCost() {
       const result = await api("GET", `/api/session/${sessionID}`);
       sum += result.data?.cost ?? 0;
     } catch {
-      // cost is best-effort
     }
   }
   return sum;
@@ -616,9 +614,6 @@ Do not edit files. After the tool returns, reply with the mission ids.`,
   console.log("worktrees\n" + evidence.worktrees);
   if (Object.values(statuses).some((status) => status !== "merged")) {
     throw new Error(`not all missions merged: ${JSON.stringify(statuses)}`);
-  }
-  if (!/^\S+ b567760/m.test(evidence.gitLog) && !evidence.gitLog.includes("b567760")) {
-    // base commit is recorded separately; no assertion beyond final SHA existing
   }
 } catch (error) {
   evidence.errors.push(error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error));

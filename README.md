@@ -106,7 +106,7 @@ ticket-graph 默认关闭，开启后仍使用 `/tower on` 和同一套 worker/r
 - 角色隔离使用 session permission deny + service 校验；`TowerSend` / `TowerFinding` 供 active roster 共享，reviewer 的 `edit` 被禁用。shell guards 尽力拦截 merge/rebase、删除 `.tower`、主 checkout 的 `git reset --hard` / `git clean -f -x`；worktree 只隔离写入，不是安全沙箱。
 - `spawnBase` 会把主 checkout 的 dirty 改动快照进 mission 分支；敏感命名（`.env` / 非 example 的 `.env.*`、keys、证书、常见私钥）或 `>10 MiB` 文件拒绝 spawn（`base-snapshot-sensitive`），其他临时文件仍可能进入快照。细节见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §4。
 - `TowerMerge` 要求主 checkout 在记录的 base 上，并拒绝覆盖未提交的 base 文件；只做本地 merge，不 push、不提供远端 PR 流程。
-- `.tower/comms` 与 Kimi Code Tower 不兼容；`state.json` 为 Kimi 形状，或目录含 Kimi 标记且没有本插件证据（`log.jsonl`、`lock`、协议子目录含 `reviews/history` 的 `.json`）时，命令与工具以 `Tower refused (foreign-state)` 拒绝，桌面 RPC 返回 `snapshot_failed`（`reason: "foreign-state"`），TUI 显示 `state recovered (foreign)`；不备份、不写文件。拒绝消息列出证据；请移走 `.tower/comms`（如有 `.tower/worktrees` 一并移走），或在 Kimi Code 中继续使用。
+- `.tower/comms` 与 Kimi Code Tower 不兼容：检测到 Kimi 状态形状或目录标记（且无本插件证据）时，命令与工具返回 `Tower refused (foreign-state)`，桌面 RPC 返回 `snapshot_failed`（`reason: "foreign-state"`），TUI 显示 `state recovered (foreign)`，reconcile 跳过；不备份、不写文件。拒绝消息会列出证据；处理方式是移走 `.tower/comms`（如有 `.tower/worktrees` 一并移走），或在 Kimi Code 中继续使用。判定规则见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §2。
 
 ## 开发与验证（源码仓库）
 ```bash
@@ -116,10 +116,10 @@ bun run test:tui-smoke && bun run test:ticket-graph-smoke
 bun run test:mock-e2e            # 零模型额度：本地 mock 模型 + 隔离真 opencode serve E2E
 # bun run test:model-smoke       # 真模型最小 smoke（消耗模型额度，发布闸门用，默认需 DEEPSEEK_API_KEY）
 ```
-`bun run typecheck` 依次运行根 `tsc --noEmit`、`tsc -p gui/tsconfig.json` 和 `scripts/check-agents.mjs`；测试数量以实际 `bun test` 输出为准。模型驱动脚本与使用说明见 [scripts/e2e/README.md](scripts/e2e/README.md)，发布/compat 细节见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §7/§8。
+`bun run typecheck` 依次运行根 `tsc --noEmit`、`tsc -p gui/tsconfig.json` 和 `scripts/check-agents.mjs`；测试数量以实际 `bun test` 输出为准。模型驱动脚本与使用说明见 [scripts/e2e/README.md](https://github.com/renjianguojinqianfan/opencode-tower/blob/main/scripts/e2e/README.md)（仅仓库内提供，不打入 npm 包），发布/compat 细节见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §7/§8。
 
 ## 发布（维护者）
-1. 更新 `package.json` 与 `gui/plugin.toml` 的 `version`，同步 README 的固定版本示例，并把 `CHANGELOG.md` 的 `Unreleased` 改为目标版本与 UTC 日期；提交并推送 `main`。
+1. 更新 `package.json` 与 `gui/plugin.toml` 的 `version`，并把 `CHANGELOG.md` 的 `Unreleased` 改为目标版本与 UTC 日期；提交并推送 `main`。
 2. 创建并推送 `v<version>` tag。
 3. 在 GitHub 用该 tag 创建并发布 Release。
 4. `.github/workflows/publish.yml` 安装依赖并跑 typecheck、`bun test`、两个 smoke；Release 触发时校验 tag 与版本一致，手动触发要求 `main`，随后执行 `npm publish --provenance`。
@@ -127,12 +127,11 @@ bun run test:mock-e2e            # 零模型额度：本地 mock 模型 + 隔离
 npm 使用 Trusted Publishing OIDC，无需保存 `NPM_TOKEN`。发布后 registry/CDN 可能延迟 1–2 分钟，用 `npm view opencode-tower version --prefer-online` 等待目标版本，不要因暂未查到而重跑发布。`compat.yml` 的依赖巡检策略见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §7。
 
 ## 已知边界
-- `.tower/comms` 与 Kimi Code Tower 不兼容；Kimi Code 也不理解本插件写入的 `state.json`，不要共用同一目录。
-- artifact：`keyArtifacts` 校验、整 tip `accept`；rebase 清除 acceptance 后需重新 accept，review 仅 advisory。
-- `spawnBase` snapshot commit 会留在分支历史并随 merge 进入 base；其他未命中敏感规则的临时文件也可能被快照（见 §4）。
-- survey 要求零改动，merge 为 noop；build 仅 Tower 发起的无冲突 rebase 可豁免重审。
-- worker/reviewer 默认继承 owner（Tower 主控）当前模型，可用 `workerModel` / `reviewerModel` 覆盖，没有 model pool；inbox / findings 是精简本地 scope，没有跨 workspace、广播、消息线程或自动建 mission。
-- TUI 与桌面看板均只读；`maxRunning` 默认 4，按 active mission 数计算。重启后不会自动恢复 worker，需要显式 `resume`；reconcile 只唤醒 owner。
+- 不要与 Kimi Code 共用同一目录的 `.tower`（双向状态格式互不理解，判定与拒绝行为见上节）。
+- `spawnBase` snapshot commit 会留在分支历史并随 merge 进入 base；其他非 gitignored 临时文件也可能被快照（见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §4）。
+- build 的 review 重审豁免只覆盖 Tower 发起的无冲突 rebase（冲突解决或手工改 tip 不豁免）。
+- 没有 model pool；inbox / findings 仅限本 workspace，没有跨 workspace、广播、消息线程或自动建 mission。
+- `maxRunning` 默认 4，按 active mission 数计算。重启后不会自动恢复 worker，需要显式 `resume`；reconcile 只唤醒 owner。
 - `TowerMerge dryRun` 只跑 merge 前门禁，不预测冲突；legacy `TowerPlan` title 要求 ASCII，WorkItem 支持非 ASCII。
 
 ## License

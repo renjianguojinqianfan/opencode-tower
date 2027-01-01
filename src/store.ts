@@ -556,7 +556,6 @@ export class TowerStore {
         }
         history.push(result.value);
       } catch {
-        // History is reviewer context; unreadable entries are skipped, never fatal.
       }
     }
     return history.sort((a, b) => a.round - b.round);
@@ -583,7 +582,6 @@ export class TowerStore {
         const result = await readJsonFile(join(this.paths.inbox, name));
         if (result.kind === "ok" && isValidInboxShape(result.value)) messages.push(result.value);
       } catch {
-        // Inbox is best-effort; skip unreadable or corrupt entries.
       }
     }
     return messages.sort(
@@ -632,7 +630,6 @@ export class TowerStore {
         const result = await readJsonFile(join(this.paths.findings, name));
         if (result.kind === "ok" && isValidStoredFindingShape(result.value)) findings.push(result.value);
       } catch {
-        // Recorded findings are best-effort; skip unreadable or corrupt entries.
       }
     }
     return findings.sort(
@@ -696,7 +693,6 @@ export class TowerStore {
       if (heldLock) await this.appendLogUnlocked(event);
       else await this.appendLog(event);
     } catch {
-      // Best-effort diagnostics; recovery still succeeds.
     }
   }
 
