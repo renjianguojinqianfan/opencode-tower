@@ -13,7 +13,6 @@ import {
   type WorktreePort,
 } from "../src/mission";
 import { createTowerMode } from "../src/mode";
-import { registerTowerTools } from "../src/tools";
 import { TowerStore, type ReviewFile } from "../src/store";
 import type { WorkItem } from "../src/work-item";
 
@@ -311,21 +310,7 @@ describe("ticket graph Wave 3 frontier", () => {
     if (!parsed.ok) return;
     await apply(service, parsed.data.items);
 
-    const tools = new Map<string, { execute(input: unknown, context: { sessionID: string }): Promise<{ content: string }> }>();
-    await registerTowerTools(
-      {
-        session: { get: async () => ({ model: undefined }) },
-        tool: {
-          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
-            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
-        },
-      } as never,
-      { mission: service, store },
-    );
-    const response = await tools.get("TowerSpawnFrontier")!.execute({}, { sessionID: "ses_tower" });
-    const json = /```json\n([\s\S]*?)\n```/.exec(response.content);
-    expect(json).not.toBeNull();
-    const result = JSON.parse(json![1]!) as FrontierSpawnData;
+    const result = await frontier(service);
     expect(result.spawned.map((entry) => entry.missionID)).toEqual(["alpha"]);
     expect(result.blocked).toEqual([{ missionID: "beta", reason: "deps-unmerged", deps: ["alpha"] }]);
     expect(sessions.created).toHaveLength(1);
