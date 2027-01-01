@@ -253,7 +253,6 @@ export async function collectAgentsSnapshot(
     .filter(([, entry]) => entry.role === "worker" || entry.role === "reviewer");
   const selectedEntries = rosterEntries
     .filter(([, entry]) => entry.status === "active")
-    // Active 超过上限时按 roster 顺序保留前 N 个；默认 maxRunning = 4，实际不会触达该上限。
     .slice(0, MAX_TRACKED_AGENT_CARDS);
   const selectedSessionIDs = new Set(selectedEntries.map(([sessionID]) => sessionID));
   for (let i = rosterEntries.length - 1; i >= 0 && selectedEntries.length < MAX_TRACKED_AGENT_CARDS; i--) {

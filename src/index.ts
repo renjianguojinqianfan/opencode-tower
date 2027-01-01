@@ -358,7 +358,6 @@ export default Plugin.define({
             `[tower] event stream unavailable; using lifecycle fallback: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
-        // Liveness inspection remains the fallback when event streaming is unavailable.
       }
     })();
 
