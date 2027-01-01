@@ -28,6 +28,6 @@
 
 - `bun run typecheck`（含本文件预算检查）与 `bun test` 必须全绿；其余命令查 `package.json`。改 TUI 或 frontier 另跑 `bun run test:tui-smoke && bun run test:ticket-graph-smoke`。
 - 改 spawn、merge、frontier、模型或跨 location 行为跑 `bun run test:mock-e2e`（零模型额度）。花模型额度的测试先确认模型与额度并说明成本；未跑或未过在汇报中写明。
-- 运行中的 OpenCode 直接热加载本仓库源码；改动放独立 worktree，门禁通过后 ff 合并，live 目录保持干净。隔离 CUA 验收用 skill `tower-cua-verify`。
+- 运行中的 OpenCode 直接热加载本仓库源码；改动放独立 worktree，门禁通过后 ff 合并到本地 `main` 验证热加载，live 目录保持干净；本地合并只供验证，交付走 PR。隔离 CUA 验收用 skill `tower-cua-verify`。
 - 删 `.tower` 或 worktree、`force` 清理、推 tag、发 npm、合并 PR 前须有用户明确授权。改契约或 reason 同步 `README.md`、`CHANGELOG.md` 和 `docs/protocol-invariants.md`。
 - 需要操作 issue、打 triage 标签或查领域文档规则时读 `docs/agents/` 下对应文件。
