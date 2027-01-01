@@ -4,7 +4,7 @@
 
 ## 改动前按主题读对应文档
 
-- 术语查 `GLOSSARY.md`，命名用表中词条、不用其 `_避免_` 别名；插件 API 只认 `package.json` 依赖与 `node_modules/@opencode/plugin` 公开类型。
+- 术语查 `GLOSSARY.md`；插件 API 只认 `package.json` 依赖与 `node_modules/@opencode/plugin` 公开类型。
 - 按改动主题读 `docs/protocol-invariants.md` 对应小节，读相关小节即可，不必通读全文。
   - 工具隔离、session 权限、`general` agent、worktree session 创建：§1
   - `.tower/comms` 写入与锁、owner 与接管、通用拒绝契约：§2
@@ -30,4 +30,4 @@
 - 改 spawn、merge、frontier、模型或跨 location 行为跑 `bun run test:mock-e2e`（零模型额度）。花模型额度的测试先确认模型与额度并说明成本；未跑或未过在汇报中写明。
 - 运行中的 OpenCode 直接热加载本仓库源码；改动放独立 worktree，门禁通过后 ff 合并，live 目录保持干净。隔离 CUA 验收用 skill `tower-cua-verify`。
 - 删 `.tower` 或 worktree、`force` 清理、推 tag、发 npm、合并 PR 前须有用户明确授权。改契约或 reason 同步 `README.md`、`CHANGELOG.md` 和 `docs/protocol-invariants.md`。
-- 需要操作 issue 或打 triage 标签时读 `docs/agents/issue-tracker.md` 和 `docs/agents/triage-labels.md`。
+- 需要操作 issue、打 triage 标签或查领域文档规则时读 `docs/agents/` 下对应文件。
