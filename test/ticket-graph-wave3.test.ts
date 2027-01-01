@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { GitPort } from "../src/git";
+import { parseWorkItemsMarkdown } from "../src/importer";
 import {
   createMissionService,
   type FrontierSpawnData,
@@ -12,6 +13,7 @@ import {
   type WorktreePort,
 } from "../src/mission";
 import { createTowerMode } from "../src/mode";
+import { registerTowerTools } from "../src/tools";
 import { TowerStore, type ReviewFile } from "../src/store";
 import type { WorkItem } from "../src/work-item";
 
@@ -287,6 +289,48 @@ describe("ticket graph Wave 3 frontier", () => {
     expect(result.data.spawned.map((entry) => entry.missionID)).toEqual(["alpha"]);
     expect(frontier.sessions.created).toHaveLength(1);
   });
+
+  test("imported Status does not make a closed item ready while dependency blockers still apply", async () => {
+    const { service, store, sessions } = await harness();
+    const parsed = parseWorkItemsMarkdown([
+      "## alpha: Alpha",
+      "- Deps: none",
+      "- Status: closed",
+      "- Scope: src/alpha.ts",
+      "- Acceptance:",
+      "  - implement alpha",
+      "",
+      "## beta: Beta",
+      "- Deps: alpha",
+      "- Status: ready",
+      "- Scope: src/beta.ts",
+      "- Acceptance:",
+      "  - implement beta",
+    ].join("\n"), "status-items.md");
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    await apply(service, parsed.data.items);
+
+    const tools = new Map<string, { execute(input: unknown, context: { sessionID: string }): Promise<{ content: string }> }>();
+    await registerTowerTools(
+      {
+        session: { get: async () => ({ model: undefined }) },
+        tool: {
+          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
+            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+        },
+      } as never,
+      { mission: service, store },
+    );
+    const response = await tools.get("TowerSpawnFrontier")!.execute({}, { sessionID: "ses_tower" });
+    const json = /```json\n([\s\S]*?)\n```/.exec(response.content);
+    expect(json).not.toBeNull();
+    const result = JSON.parse(json![1]!) as FrontierSpawnData;
+    expect(result.spawned.map((entry) => entry.missionID)).toEqual(["alpha"]);
+    expect(result.blocked).toEqual([{ missionID: "beta", reason: "deps-unmerged", deps: ["alpha"] }]);
+    expect(sessions.created).toHaveLength(1);
+    expect(await store.readMission("alpha")).toMatchObject({ status: "active", owner: "ses_1" });
+  }, 30000);
 
   test("service and mode status expose frontier, blocked reasons, waves, and review state without sessions", async () => {
     const { store, service, mode, sessions } = await harness();

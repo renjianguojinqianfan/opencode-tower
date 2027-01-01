@@ -78,4 +78,4 @@ Producer 票不含文件路径，因此要显式传 `scopeMap`，把票 ID 映�
 
 两种格式都经过与直接 planning 相同的完整 WorkItem 校验。文件缺失、内容格式错误、重复 ID、未知依赖、环，以及缺失或空 scope，都会以结构化 reason 失败，且不产生部分 plan。
 
-注意：`docs/examples/` 下的两个文件是解析 fixture，测试会断言其中的英文原文，因此示例内容保持英文；字段名和格式才是契约。
+注意：`docs/examples/` 下的两个文件是解析 fixture，解析结果由测试断言固定；字段名和格式才是契约。

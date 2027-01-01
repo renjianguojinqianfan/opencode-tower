@@ -119,7 +119,7 @@ bun run test:mock-e2e            # 零模型额度：本地 mock 模型 + 隔离
 `bun run typecheck` 依次运行根 `tsc --noEmit`、`tsc -p gui/tsconfig.json` 和 `scripts/check-agents.mjs`；测试数量以实际 `bun test` 输出为准。模型驱动脚本与使用说明见 [scripts/e2e/README.md](https://github.com/renjianguojinqianfan/opencode-tower/blob/main/scripts/e2e/README.md)（仅仓库内提供，不打入 npm 包），发布/compat 细节见 [docs/protocol-invariants.md](docs/protocol-invariants.md) §7/§8。
 
 ## 发布（维护者）
-1. 更新 `package.json` 与 `gui/plugin.toml` 的 `version`，同步 README 的固定版本示例，并把 `CHANGELOG.md` 的 `Unreleased` 改为目标版本与 UTC 日期；提交并推送 `main`。
+1. 更新 `package.json` 与 `gui/plugin.toml` 的 `version`，并把 `CHANGELOG.md` 的 `Unreleased` 改为目标版本与 UTC 日期；提交并推送 `main`。
 2. 创建并推送 `v<version>` tag。
 3. 在 GitHub 用该 tag 创建并发布 Release。
 4. `.github/workflows/publish.yml` 安装依赖并跑 typecheck、`bun test`、两个 smoke；Release 触发时校验 tag 与版本一致，手动触发要求 `main`，随后执行 `npm publish --provenance`。

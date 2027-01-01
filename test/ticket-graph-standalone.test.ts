@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -67,6 +67,8 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.7", en
   };
   const sessionDirectories = new Map<string, string>();
   const syntheticTexts: string[] = [];
+  const promptedSessions: Array<{ sessionID: string; text: string; delivery?: string }> = [];
+  const modelSwitches: unknown[] = [];
   let contextMessages: unknown[] = [];
   const createdSessions: Array<{
     agent: string;
@@ -116,6 +118,7 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.7", en
       create: async (input: {
         agent: string;
         model?: unknown;
+        parentID?: unknown;
         location?: { directory?: string };
         title: string;
         permissions?: unknown;
@@ -124,9 +127,11 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.7", en
         sessionCount += 1;
         const id = `ses_created_${sessionCount}`;
         if (input.location?.directory) sessionDirectories.set(id, input.location.directory);
-        return id;
+        return { id };
       },
-      prompt: async () => undefined,
+      prompt: async (input: { sessionID: string; text: string; delivery?: string }) => {
+        promptedSessions.push(input);
+      },
       interrupt: async () => undefined,
       context: async (_input: { sessionID: string }) => contextMessages,
       synthetic: async ({ text }: { text: string }) => {
@@ -135,6 +140,9 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.7", en
       hook: async (name: string, handler: (event: ContextEvent) => Promise<void>) => {
         if (name === "context") contextHooks.push(handler);
       },
+    },
+    model: {
+      set: async (input: unknown) => { modelSwitches.push(input); },
     },
     event: { subscribe: () => eventStream },
     worktree: {
@@ -176,6 +184,8 @@ async function load(options: Record<string, unknown> = {}, version = "2.6.7", en
     commands,
     syntheticTexts,
     createdSessions,
+    promptedSessions,
+    modelSwitches,
     context: runContext,
     executeShell,
     setSessionDirectory: (sessionID: string, directory: string) => {
@@ -661,7 +671,7 @@ test("parseSessionModelOption validates shapes and trims accepted values", () =>
   }
 });
 
-test("server plugin passes the workerModel option to the spawned worker session", async () => {
+test("server plugin creates a top-level general worker with the configured workerModel", async () => {
   const workerModel = { providerID: "provider", id: "worker-model", variant: "high" };
   const loaded = await load({ workerModel });
   try {
@@ -682,8 +692,113 @@ test("server plugin passes the workerModel option to the spawned worker session"
       title: "Tower m1: Worker model",
       location: { directory: join(loaded.dir, ".tower", "worktrees", "worker-model") },
     });
+    expect(loaded.createdSessions[0]).not.toHaveProperty("parentID");
   } finally {
     await loaded.cleanup();
+  }
+}, 30000);
+
+test("server plugin reads workerModel but ignores global model, agent, and unknown options", async () => {
+  const workerModel = { providerID: "p", id: "allowed-model" };
+  const loaded = await load({
+    workerModel,
+    model: { providerID: "p", id: "forbidden-global" },
+    agent: "reviewer",
+    unknownOption: true,
+  });
+  try {
+    await loaded.tools.get("TowerPlan")!.execute(
+      { missions: [{ id: "m1", title: "Option whitelist", scope: ["src/m1.ts"], tasks: ["implement"] }] },
+      { sessionID: "ses_tower" },
+    );
+    const spawned = await loaded.tools.get("TowerSpawn")!.execute({ missionID: "m1" }, { sessionID: "ses_tower" });
+    expect(spawned.content).toContain("Spawned m1");
+    expect(loaded.createdSessions).toHaveLength(1);
+    expect(loaded.createdSessions[0]).toMatchObject({
+      agent: "general",
+      model: workerModel,
+      location: { directory: join(loaded.dir, ".tower", "worktrees", "option-whitelist") },
+    });
+  } finally {
+    await loaded.cleanup();
+  }
+
+  const forbiddenOnly = await load({ model: { providerID: "p", id: "forbidden-global" }, agent: "reviewer" });
+  try {
+    await forbiddenOnly.tools.get("TowerPlan")!.execute(
+      { missions: [{ id: "m2", title: "Forbidden globals", scope: ["src/m2.ts"], tasks: ["implement"] }] },
+      { sessionID: "ses_tower" },
+    );
+    expect((await forbiddenOnly.tools.get("TowerSpawn")!.execute(
+      { missionID: "m2" }, { sessionID: "ses_tower" },
+    )).content).toContain("Spawned m2");
+    expect(forbiddenOnly.createdSessions[0]?.agent).toBe("general");
+    expect(forbiddenOnly.createdSessions[0]?.model).toBeUndefined();
+  } finally {
+    await forbiddenOnly.cleanup();
+  }
+}, 30000);
+
+test("single spawn model overrides stay on session creation during resume and steer", async () => {
+  const loaded = await load();
+  try {
+    await loaded.tools.get("TowerPlan")!.execute(
+      { missions: [
+        { id: "m1", title: "First", scope: ["src/m1.ts"], tasks: ["implement"] },
+        { id: "m2", title: "Second", scope: ["src/m2.ts"], tasks: ["implement"] },
+      ] },
+      { sessionID: "ses_tower" },
+    );
+    const firstModel = { providerID: "p", id: "m1", variant: "high" };
+    const secondModel = { providerID: "p", id: "m2" };
+    expect((await loaded.tools.get("TowerSpawn")!.execute(
+      { missionID: "m1", model: firstModel }, { sessionID: "ses_tower" },
+    )).content).toContain("Spawned m1");
+    expect((await loaded.tools.get("TowerSpawn")!.execute(
+      { missionID: "m2", model: secondModel }, { sessionID: "ses_tower" },
+    )).content).toContain("Spawned m2");
+    expect(loaded.createdSessions.map((session) => session.model)).toEqual([firstModel, secondModel]);
+
+    expect((await loaded.tools.get("TowerMission")!.execute(
+      { missionID: "m1", action: "resume" }, { sessionID: "ses_tower" },
+    )).content).toContain("Resumed worker ses_created_1 for m1");
+    expect((await loaded.tools.get("TowerMission")!.execute(
+      { missionID: "m1", action: "steer", text: "continue" }, { sessionID: "ses_tower" },
+    )).content).toContain("Sent steering message to the worker for m1");
+    expect(loaded.createdSessions).toHaveLength(2);
+    expect(loaded.promptedSessions.filter((prompt) => prompt.sessionID === "ses_created_1").map((prompt) => prompt.delivery)).toEqual([
+      undefined,
+      "steer",
+      "steer",
+    ]);
+    for (const prompt of loaded.promptedSessions) expect(prompt).not.toHaveProperty("model");
+    expect(loaded.modelSwitches).toEqual([]);
+  } finally {
+    await loaded.cleanup();
+  }
+}, 30000);
+
+test("plugin ticket-graph mode refuses importer-free planning until the importer is enabled", async () => {
+  const loaded = await load({ ticketGraph: true });
+  try {
+    await expect(loaded.tools.get("TowerPlanItems")!.execute({}, { sessionID: "ses_tower" })).rejects.toThrow(
+      "Tower refused (importer-disabled)",
+    );
+  } finally {
+    await loaded.cleanup();
+  }
+
+  const enabled = await load({ ticketGraph: true, workItemImporter: true });
+  try {
+    const preview = await enabled.tools.get("TowerPlanItems")!.execute(
+      {
+        items: [{ id: "alpha", title: "Alpha", deps: [], acceptance: ["implement alpha"], scope: ["src/alpha.ts"] }],
+      },
+      { sessionID: "ses_tower" },
+    );
+    expect(preview.content).toContain('"missions"');
+  } finally {
+    await enabled.cleanup();
   }
 }, 30000);
 
@@ -742,6 +857,43 @@ test("server plugin ignores invalid maxRunning options with a warning", async ()
   } finally {
     console.warn = originalWarn;
     console.log = originalLog;
+  }
+}, 30000);
+
+test("plugin default reviewer timeout allows retryReview only after 300000ms", async () => {
+  const baseMs = 1_800_000_000_000;
+  setSystemTime(new Date(baseMs));
+  try {
+    const loaded = await load();
+    try {
+      const store = new TowerStore(loaded.dir);
+      await store.transaction(async (tx) => {
+        await tx.writeMission({
+          id: "m1", title: "Review timeout", branch: "tower/m1", base: "main",
+          scope: ["src/m1.ts"], tasks: ["implement"], acceptance: ["works"],
+          status: "completed", deps: [], reviewRound: 1,
+          createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
+        });
+        await tx.writeReview({
+          missionID: "m1", tip: "tip:m1", status: "pending", merge: null,
+          reviewerSessionID: "ses_reviewer", round: 1, findings: [],
+          requestedAt: new Date(baseMs - 299_999).toISOString(),
+        });
+        tx.state.roster.ses_reviewer = { role: "reviewer", mission: "m1", status: "released" };
+      });
+      await expect(loaded.tools.get("TowerMission")!.execute(
+        { missionID: "m1", action: "retry-review" }, { sessionID: "ses_tower" },
+      )).rejects.toThrow("Tower refused (review-not-timed-out)");
+
+      setSystemTime(new Date(baseMs + 1));
+      expect((await loaded.tools.get("TowerMission")!.execute(
+        { missionID: "m1", action: "retry-review" }, { sessionID: "ses_tower" },
+      )).content).toContain("Retried review");
+    } finally {
+      await loaded.cleanup();
+    }
+  } finally {
+    setSystemTime();
   }
 }, 30000);
 
