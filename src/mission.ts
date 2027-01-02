@@ -11,7 +11,19 @@ import {
   type GitPort,
 } from "./git";
 import { basename } from "node:path";
-import { classifyWakeFailure, parseRetryAfterMs, wakeBackoffDelayMs } from "./backoff";
+import { classifyWakeFailure, parseRetryAfterMs } from "./backoff";
+import {
+  applyAutoWakePaused,
+  applyAutoWakeSent,
+  clearWakeBackoffFields,
+  computeNextWakeBackoff,
+  confirmPendingGaps,
+  decideAutoWake,
+  dropPendingGaps,
+  hasWakeBackoffState,
+  markGapsAlerted,
+  pruneGapTracking,
+} from "./auto-wake-policy";
 import { TOWER_TOOLS } from "./roles";
 import {
   MISSION_ID_PATTERN,
@@ -23,7 +35,6 @@ import {
   type ReviewBinding,
   type ReviewFile,
   type StoredFinding,
-  type TowerAutoWakeState,
   type TowerState,
   type TowerTransaction,
   sameReviewBinding,
@@ -589,9 +600,11 @@ export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
 export const FINAL_REVIEW_VERDICTS = ["clean", "hold"] as const;
 export type FinalReviewVerdict = (typeof FINAL_REVIEW_VERDICTS)[number];
 
-export const MAX_AUTO_WAKES = 8;
-export const AUTO_WAKE_COOLDOWN_MS = 300_000;
-export const RECONCILE_ALERT_CAP = 200;
+export {
+  AUTO_WAKE_COOLDOWN_MS,
+  MAX_AUTO_WAKES,
+  RECONCILE_ALERT_CAP,
+} from "./auto-wake-policy";
 export const MAX_SUBJECT_LENGTH = 200;
 export const MAX_BODY_LENGTH = 4000;
 export const MAX_NOTIFY_BODY_LENGTH = 500;
@@ -800,33 +813,15 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     alertedGaps.clear();
     try {
       const state = await readState();
-      const autoWake = state?.autoWake;
-      if (!autoWake) return;
-      if (
-        autoWake.consecutive === undefined &&
-        autoWake.pausedAt === undefined &&
-        autoWake.backoffUntil === undefined &&
-        autoWake.backoffKind === undefined &&
-        autoWake.backoffFailures === undefined
-      ) {
-        return;
-      }
+      if (!hasWakeBackoffState(state?.autoWake)) return;
       await store.updateState((current) => {
         const wake = current.autoWake;
         if (!wake) return;
-        delete wake.consecutive;
-        delete wake.pausedAt;
-        delete wake.backoffUntil;
-        delete wake.backoffKind;
-        delete wake.backoffFailures;
+        clearWakeBackoffFields(wake);
       });
     } catch {
       // Progress bookkeeping must never fail the operation itself.
     }
-  }
-
-  function gapFingerprint(gap: ReconcileGap): string {
-    return `${gap.reason}:${gap.missionID ?? ""}:${gap.sessionID ?? ""}`;
   }
 
   function autoWakeDigest(gaps: ReconcileGap[]): string {
@@ -2976,26 +2971,12 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       }
 
       const currentKeys = new Set(gaps.map((gap) => gap.key));
-      for (const key of Array.from(pendingGaps.keys())) {
-        if (!currentKeys.has(key)) pendingGaps.delete(key);
-      }
-      for (const key of Array.from(alertedGaps)) {
-        if (!currentKeys.has(key)) alertedGaps.delete(key);
-      }
+      pruneGapTracking(pendingGaps, alertedGaps, currentKeys);
 
       // Two-tick confirmation: keep the pending entry until a wake is actually
       // delivered. Skips (backoff/paused) and notify failures must not promote
       // the gap to alerted, otherwise a persistent gap could never wake again.
-      const confirmed: ReconcileGap[] = [];
-      for (const gap of gaps) {
-        if (alertedGaps.has(gap.key)) continue;
-        const fingerprint = gapFingerprint(gap);
-        if (pendingGaps.get(gap.key) === fingerprint) {
-          confirmed.push(gap);
-        } else {
-          pendingGaps.set(gap.key, fingerprint);
-        }
-      }
+      const confirmed = confirmPendingGaps(pendingGaps, alertedGaps, gaps);
 
       if (confirmed.length === 0) {
         return {
@@ -3005,91 +2986,60 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         };
       }
 
-      const backoffUntil = state.autoWake?.backoffUntil;
-      const backoffUntilMs = typeof backoffUntil === "string" ? Date.parse(backoffUntil) : NaN;
-      if (Number.isFinite(backoffUntilMs) && nowMs < backoffUntilMs) {
-        return {
-          ok: true,
-          message: `Auto-wake is in backoff until ${backoffUntil}.`,
-          data: { gaps: confirmed, woke: false, skipped: "backoff" },
-        };
-      }
-
-      const consecutive = state.autoWake?.consecutive ?? 0;
-      let retryAfterCooldown = false;
-      if (consecutive >= MAX_AUTO_WAKES) {
-        const pausedAtMs =
-          typeof state.autoWake?.pausedAt === "string" ? Date.parse(state.autoWake.pausedAt) : NaN;
-        if (!Number.isFinite(pausedAtMs)) {
+      const decision = decideAutoWake({ autoWake: state.autoWake, nowMs, nowTimestamp: timestamp });
+      switch (decision.kind) {
+        case "backoff":
+          return {
+            ok: true,
+            message: decision.message,
+            data: { gaps: confirmed, woke: false, skipped: "backoff" },
+          };
+        case "mark-paused": {
           const pausedEvent: Record<string, unknown> = { type: "auto-wake-paused", gaps: confirmed };
-          await store.updateState(
-            (currentState) => {
-              const prev = currentState.autoWake ?? {};
-              const latestConsecutive = prev.consecutive ?? consecutive;
-              currentState.autoWake = {
-                ...prev,
-                consecutive: latestConsecutive,
-                pausedAt: prev.pausedAt ?? timestamp,
-              };
-              pausedEvent.consecutive = latestConsecutive;
-            },
-            pausedEvent,
-          );
+          await store.updateState((currentState) => {
+            currentState.autoWake = applyAutoWakePaused(
+              currentState.autoWake,
+              timestamp,
+              decision.consecutive,
+              pausedEvent,
+            );
+          }, pausedEvent);
           return {
             ok: true,
-            message: `Auto-wake paused after ${consecutive} wake(s) without progress.`,
+            message: decision.message,
             data: { gaps: confirmed, woke: false, skipped: "paused" },
           };
         }
-        if (nowMs - pausedAtMs < AUTO_WAKE_COOLDOWN_MS) {
+        case "paused":
           return {
             ok: true,
-            message: `Auto-wake paused until ${new Date(pausedAtMs + AUTO_WAKE_COOLDOWN_MS).toISOString()}.`,
+            message: decision.message,
             data: { gaps: confirmed, woke: false, skipped: "paused" },
           };
-        }
-        retryAfterCooldown = true;
+        case "wake":
+          break;
       }
 
       try {
         await notifyTower(autoWakeDigest(confirmed));
       } catch (error) {
-        for (const gap of confirmed) pendingGaps.delete(gap.key);
+        dropPendingGaps(pendingGaps, confirmed);
         return fail(
           "notify-failed",
           `Auto-wake notification failed: ${errorMessage(error)}`,
         );
       }
 
-      for (const gap of confirmed) {
-        pendingGaps.delete(gap.key);
-        alertedGaps.add(gap.key);
-        while (alertedGaps.size > RECONCILE_ALERT_CAP) {
-          const oldest = alertedGaps.values().next().value;
-          if (oldest === undefined) break;
-          alertedGaps.delete(oldest);
-        }
-      }
+      markGapsAlerted(pendingGaps, alertedGaps, confirmed);
       const wakeEvent: Record<string, unknown> = { type: "auto-wake", gaps: confirmed };
-      let nextConsecutive = 0;
-      await store.updateState(
-        (currentState) => {
-          const latest = currentState.autoWake ?? {};
-          nextConsecutive = retryAfterCooldown ? MAX_AUTO_WAKES : (latest.consecutive ?? 0) + 1;
-          const next: TowerAutoWakeState = {
-            ...latest,
-            consecutive: nextConsecutive,
-            lastWakeAt: timestamp,
-          };
-          delete next.pausedAt;
-          delete next.backoffUntil;
-          delete next.backoffKind;
-          delete next.backoffFailures;
-          currentState.autoWake = next;
-          wakeEvent.consecutive = nextConsecutive;
-        },
-        wakeEvent,
-      );
+      await store.updateState((currentState) => {
+        currentState.autoWake = applyAutoWakeSent(
+          currentState.autoWake,
+          timestamp,
+          decision.retryAfterCooldown,
+          wakeEvent,
+        );
+      }, wakeEvent);
       return {
         ok: true,
         message: `Auto-wake notified the owner about ${confirmed.length} gap(s).`,
@@ -3105,23 +3055,15 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       const current = options.now?.() ?? new Date();
       const parsedRetryAfter = retryAfterMs ?? parseRetryAfterMs(message);
       const event: Record<string, unknown> = { type: "auto-wake-backoff", kind };
-      await store.updateState(
-        (currentState) => {
-          const failures = (currentState.autoWake?.backoffFailures ?? 0) + 1;
-          const delayMs = wakeBackoffDelayMs(kind, failures, parsedRetryAfter);
-          const backoffUntil = new Date(current.getTime() + delayMs).toISOString();
-          currentState.autoWake = {
-            ...(currentState.autoWake ?? {}),
-            backoffKind: kind,
-            backoffFailures: failures,
-            backoffUntil,
-          };
-          event.failures = failures;
-          event.delayMs = delayMs;
-          event.backoffUntil = backoffUntil;
-        },
-        event,
-      );
+      await store.updateState((currentState) => {
+        currentState.autoWake = computeNextWakeBackoff(
+          currentState.autoWake,
+          kind,
+          current.getTime(),
+          parsedRetryAfter,
+          event,
+        );
+      }, event);
     },
 
     async ownerSucceeded(sessionID: string) {
