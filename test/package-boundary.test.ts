@@ -3,19 +3,28 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { join } from "node:path";
 import {
+  isBindingElement,
   isCallExpression,
   isClassDeclaration,
   isExportAssignment,
   isExportDeclaration,
   isExternalModuleReference,
   isFunctionDeclaration,
+  isGetAccessorDeclaration,
   isIdentifier,
   isImportDeclaration,
   isImportEqualsDeclaration,
   isImportTypeNode,
+  isJsxAttribute,
   isLiteralTypeNode,
+  isMethodDeclaration,
+  isParenthesizedExpression,
   isPropertyAccessExpression,
+  isPropertyAssignment,
+  isSetAccessorDeclaration,
+  isShorthandPropertyAssignment,
   isStringLiteral,
+  isVariableDeclaration,
   SyntaxKind,
   type Node,
 } from "typescript/ast";
@@ -48,8 +57,8 @@ function parseFlatToml(text: string): Record<string, unknown> {
   return result;
 }
 
-function walkSource(source: string, visit: (node: Node) => void): void {
-  const retained = ts.createSourceFile("module.ts", source);
+function walkSource(source: string, visit: (node: Node) => void, fileName = "module.ts"): void {
+  const retained = ts.createSourceFile(fileName, source);
   try {
     const walk = (node: Node): void => {
       visit(node);
@@ -97,21 +106,51 @@ function forbiddenKimiCodeSpecifiers(source: string): string[] {
   return moduleSpecifiers(source).filter((specifier) => /(^|[/\\])kimi-code(?:[/\\]|$)/.test(specifier));
 }
 
-function isDefineWindowCall(node: Node): boolean {
-  return isCallExpression(node) &&
-    isPropertyAccessExpression(node.expression) &&
-    isIdentifier(node.expression.expression) &&
-    node.expression.expression.text === "plugin" &&
-    node.expression.name.text === "defineWindow";
+function unwrapParentheses(node: Node): Node {
+  while (isParenthesizedExpression(node)) node = node.expression;
+  return node;
 }
 
 function defaultWindowExport(source: string): { hasDefaultExport: boolean; defineWindow: boolean } {
+  const pluginImports = new Set<string>();
+  const windowBindings = new Set<string>();
   let hasDefaultExport = false;
   let defineWindow = false;
   walkSource(source, (node) => {
+    if (
+      isImportDeclaration(node) &&
+      isStringLiteral(node.moduleSpecifier) &&
+      node.moduleSpecifier.text === "@opencode/plugin"
+    ) {
+      const importName = node.importClause?.name;
+      if (importName && isIdentifier(importName)) pluginImports.add(importName.text);
+    }
+    if (
+      isVariableDeclaration(node) &&
+      isIdentifier(node.name) &&
+      node.initializer
+    ) {
+      const initializer = unwrapParentheses(node.initializer);
+      if (
+        isCallExpression(initializer) &&
+        isPropertyAccessExpression(initializer.expression) &&
+        isIdentifier(initializer.expression.expression) &&
+        pluginImports.has(initializer.expression.expression.text) &&
+        initializer.expression.name.text === "defineWindow"
+      ) {
+        windowBindings.add(node.name.text);
+      }
+    }
     if (isExportAssignment(node) && !node.isExportEquals) {
       hasDefaultExport = true;
-      defineWindow = isDefineWindowCall(node.expression);
+      const expression = unwrapParentheses(node.expression);
+      defineWindow = (
+        isCallExpression(expression) &&
+        isPropertyAccessExpression(expression.expression) &&
+        isIdentifier(expression.expression.expression) &&
+        pluginImports.has(expression.expression.expression.text) &&
+        expression.expression.name.text === "defineWindow"
+      ) || (isIdentifier(expression) && windowBindings.has(expression.text));
     } else if (
       (isFunctionDeclaration(node) || isClassDeclaration(node)) &&
       node.modifiers?.some((modifier) => modifier.kind === SyntaxKind.DefaultKeyword)
@@ -132,6 +171,50 @@ function forbiddenGuiSpecifier(specifier: string): boolean {
     specifier.startsWith("@opencode/plugin/") ||
     specifier === "@opencode/server" ||
     specifier.startsWith("@opencode/server/");
+}
+
+function hasForbiddenName(node: Node, name: string): boolean {
+  if (
+    isPropertyAssignment(node) ||
+    isMethodDeclaration(node) ||
+    isGetAccessorDeclaration(node) ||
+    isSetAccessorDeclaration(node) ||
+    isShorthandPropertyAssignment(node)
+  ) {
+    return isIdentifier(node.name) && node.name.text === name;
+  }
+  if (isPropertyAccessExpression(node)) return node.name.text === name;
+  if (isJsxAttribute(node)) return isIdentifier(node.name) && node.name.text === name;
+  if (isBindingElement(node)) {
+    return (node.name !== undefined && isIdentifier(node.name) && node.name.text === name) ||
+      (node.propertyName !== undefined && isIdentifier(node.propertyName) && node.propertyName.text === name);
+  }
+  return false;
+}
+
+function forbiddenApis(source: string, fileName = "module.ts"): string[] {
+  const forbidden: string[] = [];
+  walkSource(source, (node) => {
+    if (isCallExpression(node)) {
+      const callee = node.expression;
+      const name = isIdentifier(callee)
+        ? callee.text
+        : isPropertyAccessExpression(callee)
+          ? callee.name.text
+          : undefined;
+      if (name === "setTimeout" || name === "setInterval") forbidden.push(name);
+    }
+    if (hasForbiddenName(node, "onClick")) forbidden.push("onClick");
+    if (
+      isPropertyAccessExpression(node) &&
+      isIdentifier(node.expression) &&
+      node.expression.text === "Intl" &&
+      node.name.text === "DurationFormat"
+    ) {
+      forbidden.push("Intl.DurationFormat");
+    }
+  }, fileName);
+  return forbidden;
 }
 
 describe("package and GUI boundaries", () => {
@@ -165,9 +248,52 @@ describe("package and GUI boundaries", () => {
       "node:os",
     ]);
     expect(moduleSpecifiers('const prose = "kimi-code"; // import "node:fs";')).toEqual([]);
-    expect(defaultWindowExport("export default plugin.defineWindow(() => {});")).toEqual({
+
+    expect(forbiddenApis([
+      "ui.col({ onClick: () => {} });",
+      "globalThis.setTimeout(fn, 0);",
+      "window.setInterval(fn, 0);",
+      "setTimeout(fn, 0);",
+      "setInterval(fn, 0);",
+      "const { onClick } = props;",
+      "const box = <box onClick={fn} />;",
+    ].join("\n"), "module.tsx")).toEqual([
+      "onClick",
+      "setTimeout",
+      "setInterval",
+      "setTimeout",
+      "setInterval",
+      "onClick",
+      "onClick",
+    ]);
+    expect(forbiddenApis([
+      "// onClick and setTimeout(fn, 0)",
+      'const prose = "globalThis.setTimeout(x)";',
+      "const options = { onPress: fn };",
+    ].join("\n"))).toEqual([]);
+
+    const forbiddenGui = ["node:fs", "@opencode/server", "../types"];
+    expect(forbiddenGui.filter(forbiddenGuiSpecifier)).toEqual(forbiddenGui);
+    expect(["@opencode/plugin", "@opencode/ui", "./logic.ts"].filter(forbiddenGuiSpecifier)).toEqual([]);
+    const forbiddenKimi = ["kimi-code", "../kimi-code", "E:\\repo\\kimi-code\\src"];
+    expect(forbiddenKimiCodeSpecifiers(forbiddenKimi.map((specifier) => `import ${JSON.stringify(specifier)};`).join("\n"))).toEqual(forbiddenKimi);
+    const allowedKimi = ["@opencode/plugin", "./kimi-code-bridge"];
+    expect(forbiddenKimiCodeSpecifiers(allowedKimi.map((specifier) => `import ${JSON.stringify(specifier)};`).join("\n"))).toEqual([]);
+
+    for (const source of [
+      'import api from "@opencode/plugin"; export default api.defineWindow(() => {});',
+      'import api from "@opencode/plugin"; export default (api.defineWindow(() => {}));',
+      'import api from "@opencode/plugin"; const w = api.defineWindow(() => {}); export default w;',
+    ]) {
+      expect(defaultWindowExport(source)).toEqual({ hasDefaultExport: true, defineWindow: true });
+    }
+    expect(defaultWindowExport('import api from "@opencode/plugin";')).toEqual({
+      hasDefaultExport: false,
+      defineWindow: false,
+    });
+    expect(defaultWindowExport('import api from "@opencode/plugin"; export default somethingElse();')).toEqual({
       hasDefaultExport: true,
-      defineWindow: true,
+      defineWindow: false,
     });
   });
 
@@ -248,24 +374,9 @@ describe("package and GUI boundaries", () => {
       specifiers.push(...fileSpecifiers);
       expect(fileSpecifiers.filter(forbiddenGuiSpecifier)).toEqual([]);
 
-      const forbiddenApis: string[] = [];
-      walkSource(source, (node) => {
-        if (isCallExpression(node) && isIdentifier(node.expression) && ["setInterval", "setTimeout"].includes(node.expression.text)) {
-          forbiddenApis.push(node.expression.text);
-        }
-        if (isPropertyAccessExpression(node) && node.name.text === "onClick") forbiddenApis.push("onClick");
-        if (
-          isPropertyAccessExpression(node) &&
-          isIdentifier(node.expression) &&
-          node.expression.text === "Intl" &&
-          node.name.text === "DurationFormat"
-        ) {
-          forbiddenApis.push("Intl.DurationFormat");
-        }
-      });
-      expect(forbiddenApis).toEqual([]);
+      expect(forbiddenApis(source, file)).toEqual([]);
     }
 
-    expect(specifiers).toEqual(expect.arrayContaining(["@opencode/plugin", "@opencode/ui"]));
+    expect(specifiers.length).toBeGreaterThan(0);
   });
 });

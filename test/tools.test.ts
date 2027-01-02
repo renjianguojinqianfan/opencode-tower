@@ -206,15 +206,34 @@ describe("Tower tool schemas", () => {
       details: "detail",
     }).length).toBeGreaterThan(0);
 
-    for (const action of MISSION_ACTIONS) {
+    const missionActions = [
+      "status",
+      "review",
+      "steer",
+      "resume",
+      "abandon",
+      "pause",
+      "retry-review",
+      "transcript",
+      "inbox",
+      "inbox-ack",
+      "accept",
+    ] as const;
+    const reviewVerdicts = ["clean", "hold", "fix-then-merge"] as const;
+    const finalReviewVerdicts = ["clean", "hold"] as const;
+    expect([...MISSION_ACTIONS].sort()).toEqual([...missionActions].sort());
+    expect([...REVIEW_VERDICTS].sort()).toEqual([...reviewVerdicts].sort());
+    expect([...FINAL_REVIEW_VERDICTS].sort()).toEqual([...finalReviewVerdicts].sort());
+
+    for (const action of missionActions) {
       expect(validateSchema(tools.get("TowerMission")!.input, { missionID: "m1", action })).toEqual([]);
     }
     expect(validateSchema(tools.get("TowerMission")!.input, { missionID: "m1", action: "typo" }).length).toBeGreaterThan(0);
 
-    for (const status of REVIEW_VERDICTS) {
+    for (const status of reviewVerdicts) {
       expect(validateSchema(tools.get("TowerReview")!.input, { missionID: "m1", status })).toEqual([]);
     }
-    for (const status of FINAL_REVIEW_VERDICTS) {
+    for (const status of finalReviewVerdicts) {
       expect(validateSchema(tools.get("TowerFinalReview")!.input, { status })).toEqual([]);
     }
     expect(validateSchema(tools.get("TowerReview")!.input, { missionID: "m1", status: "typo" }).length).toBeGreaterThan(0);
