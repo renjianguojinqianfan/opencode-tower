@@ -824,6 +824,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     }
   }
 
+  async function finishWithProgress<T extends { ok: true }>(result: T): Promise<T> {
+    await noteProgress();
+    return result;
+  }
+
   function autoWakeDigest(gaps: ReconcileGap[]): string {
     const shown = gaps.slice(0, 4);
     const more = gaps.length - shown.length;
@@ -1159,12 +1164,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       );
     }
 
-    await noteProgress();
-    return {
+    return await finishWithProgress({
       ok: true,
       message: `Spawned ${mission.id} on ${mission.branch} in ${directory}.`,
       data: { mission: updated, sessionID, worktree: directory },
-    };
+    });
   }
 
   const service: MissionService = {
@@ -1236,12 +1240,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         }
         return storeFailure(error);
       }
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Applied ${missions.length} work item(s) as missions.`,
         data: { ...planned.data, applied: missions },
-      };
+      });
     },
 
     async lifecycle(input) {
@@ -1399,8 +1402,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         { type: "missions-planned", ids: planned.map((mission) => mission.id) },
       );
 
-      await noteProgress();
-      return { ok: true, message: `Planned ${planned.length} mission(s).`, data: { missions: planned } };
+      return await finishWithProgress({ ok: true, message: `Planned ${planned.length} mission(s).`, data: { missions: planned } });
     },
 
     async spawn(input) {
@@ -1565,8 +1567,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       );
 
       await notifyTower(`Mission ${mission.id} completed at ${completionTip}: ${updated.completionReport}`);
-      await noteProgress();
-      return { ok: true, message: `Mission ${mission.id} completed at ${completionTip}.`, data: { mission: updated, tip: completionTip } };
+      return await finishWithProgress({ ok: true, message: `Mission ${mission.id} completed at ${completionTip}.`, data: { mission: updated, tip: completionTip } });
     },
 
     async sendMessage(input) {
@@ -1741,12 +1742,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         );
       }
 
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Review round ${round} requested for ${mission.id} at ${review.tip}.`,
         data: { mission: updated, review, sessionID: reviewerSessionID },
-      };
+      });
     },
 
     async review(input) {
@@ -1840,8 +1840,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         }
       }
 
-      await noteProgress();
-      return { ok: true, message: `Review ${input.status} recorded for ${mission.id}.`, data: { mission: updated, review: completedReview } };
+      return await finishWithProgress({ ok: true, message: `Review ${input.status} recorded for ${mission.id}.`, data: { mission: updated, review: completedReview } });
     },
 
     async merge(input: {
@@ -2010,12 +2009,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           { type: "mission-merged", missionID: mission.id, branch: mission.branch, mergedTip, noop: true },
         );
         const advance = await advanceAfterMerge(mission.id, input.model);
-        await noteProgress();
-        return {
+        return await finishWithProgress({
           ok: true,
           message: `Survey ${mission.id} merged as noop without touching ${state.base}; newly ready=${advance.newlyReady.length}, spawned=${advance.spawned.length}.`,
           data: { mission: updated, mergedTip, ...advance },
-        };
+        });
       }
 
       const missionTip = gate.missionTip!;
@@ -2115,12 +2113,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         },
       );
       const advance = await advanceAfterMerge(mission.id, input.model);
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Merged ${mission.branch} into ${state.base} with --no-ff (${mergedTip}); newly ready=${advance.newlyReady.length}, spawned=${advance.spawned.length}.`,
         data: { mission: updated, mergedTip, ...advance },
-      };
+      });
     },
 
     async rebase(input) {
@@ -2149,8 +2146,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       const baseTip = await git.branchTip(state.base);
       const missionTip = await git.head(mission.worktree);
       if (await git.isAncestor(baseTip, missionTip)) {
-        await noteProgress();
-        return { ok: true, message: `Mission ${mission.id} already contains ${state.base}.`, data: { mission, tip: missionTip } };
+        return await finishWithProgress({ ok: true, message: `Mission ${mission.id} already contains ${state.base}.`, data: { mission, tip: missionTip } });
       }
       const fromCommit = (await git.branchExists(mission.branch)) ? await git.branchTip(mission.branch) : missionTip;
       const worktree = mission.worktree;
@@ -2219,8 +2215,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           ...(isArtifact ? { acceptanceCleared: hadAcceptanceRecord } : {}),
         },
       );
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: isArtifact
           ? hadAcceptanceRecord
@@ -2228,7 +2223,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             : `Rebased ${mission.branch} onto ${state.base} at ${newTip}; no artifact acceptance was recorded for the old tip, so accept the new tip before merging.`
           : `Rebased ${mission.branch} onto ${state.base} at ${newTip}; conflict-free rebase waives the previous clean review.`,
         data: { mission: updated, tip: newTip },
-      };
+      });
     },
 
     async teardown(input) {
@@ -2362,12 +2357,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         }
       }
 
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Removed ${removed.length} worktree(s); branches and .tower/comms were retained. Tower stays on.`,
         data: { removed, skipped: [] },
-      };
+      });
     },
 
     async retryReview(input) {
@@ -2424,12 +2418,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       } catch (error) {
         return fail("reviewer-prompt-failed", errorMessage(error));
       }
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Retried review round ${review.round} for ${mission.id} with the existing reviewer session.`,
         data: { mission: updated, review: retriedReview, sessionID: review.reviewerSessionID },
-      };
+      });
     },
 
     async pause(input) {
@@ -2453,8 +2446,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       );
       if (sessions.interrupt) await sessions.interrupt(mission.owner).catch(() => undefined);
       await notifyTower(`Mission ${mission.id} paused; worker ${mission.owner} was interrupted.`);
-      await noteProgress();
-      return { ok: true, message: `Paused ${mission.id}; its worker, branch, and worktree were retained.`, data: { mission: updated } };
+      return await finishWithProgress({ ok: true, message: `Paused ${mission.id}; its worker, branch, and worktree were retained.`, data: { mission: updated } });
     },
 
     async abandon(input) {
@@ -2510,8 +2502,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (sessions.interrupt) await sessions.interrupt(sessionID).catch(() => undefined);
       }
       await notifyTower(`Mission ${mission.id} abandoned; branch ${mission.branch} and worktrees were retained.`);
-      await noteProgress();
-      return { ok: true, message: `Abandoned ${mission.id}; branch and worktrees were retained.`, data: { mission: updated } };
+      return await finishWithProgress({ ok: true, message: `Abandoned ${mission.id}; branch and worktrees were retained.`, data: { mission: updated } });
     },
 
     async resume(input) {
@@ -2557,8 +2548,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       } catch (error) {
         return fail("resume-failed", errorMessage(error));
       }
-      await noteProgress();
-      return { ok: true, message: `Resumed worker ${mission.owner} for ${mission.id}.`, data: { mission: updated } };
+      return await finishWithProgress({ ok: true, message: `Resumed worker ${mission.owner} for ${mission.id}.`, data: { mission: updated } });
     },
 
     async mission(input) {
@@ -2650,12 +2640,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             ...(summary ? { summary } : {}),
           },
         );
-        await noteProgress();
-        return {
+        return await finishWithProgress({
           ok: true,
           message: `Accepted artifact mission ${mission.id} at tip ${acceptanceTip}.`,
           data: { mission: updated, acceptance },
-        };
+        });
       }
       if (action === "review" || action === "resume" || action === "pause" || action === "abandon" || action === "retry-review") {
         if (!input.missionID) return fail("missing-mission", `Mission id is required for action ${action}.`);
@@ -2696,8 +2685,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           const entry = state.roster[mission.owner!];
           if (entry) steerRosterEntry(entry);
         });
-        await noteProgress();
-        return { ok: true, message: `Sent steering message to the worker for ${mission.id}.` };
+        return await finishWithProgress({ ok: true, message: `Sent steering message to the worker for ${mission.id}.` });
       }
       if (input.missionID) {
         const mission = await readMission(input.missionID);
@@ -2738,24 +2726,22 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         } else {
           const closed = await closeFinalTickets(existing);
           if (!closed.ok) return closed;
-          await noteProgress();
-          return {
+          return await finishWithProgress({
             ok: true,
             message: `Final review ${closed.data.status}; tickets closed=${closed.data.ticketsClosed}.`,
             data: await finalizeData(closed.data),
-          };
+          });
         }
       }
       const inspected = await inspectFinalizeCheckout(input.target);
       if (!inspected.ok) return inspected;
       const { targetTip, integrationTip } = inspected.data;
       if (existing && sameReviewBinding(existing, { target: input.target, targetTip, integrationTip })) {
-        await noteProgress();
-        return {
+        return await finishWithProgress({
           ok: true,
           message: `Final review is already ${existing.status} for ${input.target} at ${integrationTip}.`,
           data: await finalizeData(existing),
-        };
+        });
       }
 
       const missions = (await store.listMissions()) as Mission[];
@@ -2801,12 +2787,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       } catch (error) {
         return fail("final-reviewer-prompt-failed", errorMessage(error));
       }
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Started final review of ${input.target}..${integrationTip} in read-only session ${reviewerSessionID}.`,
         data: await finalizeData(pending),
-      };
+      });
     },
 
     async submitFinalReview(input) {
@@ -2857,20 +2842,18 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         const closed = await closeFinalTickets(completed);
         if (!closed.ok) return closed;
         await notifyTower(`Final review clean for ${completed.target} at ${completed.integrationTip}; closed ${closed.data.closedTickets.length} ticket(s).`);
-        await noteProgress();
-        return {
+        return await finishWithProgress({
           ok: true,
           message: `Final review clean; closed ${closed.data.closedTickets.length} local ticket(s).`,
           data: await finalizeData(closed.data),
-        };
+        });
       }
       await notifyTower(`Final review hold for ${completed.target} at ${completed.integrationTip}: ${completed.summary ?? ""}`.trim());
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Final review hold; local tickets were retained.`,
         data: await finalizeData(completed),
-      };
+      });
     },
 
     async reconcile() {
