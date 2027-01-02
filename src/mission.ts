@@ -34,7 +34,7 @@ import {
 } from "./graph";
 import { isInScope, normalizeRepoPath, normalizeScope, validateScope } from "./scope";
 import type { WorkItemFormat, WorkItemImporter, WorkItemScopeMap } from "./importer";
-import { createCloseout } from "./closeout";
+import { createCloseout, type FinalizeResult, type TicketCloseAdapter } from "./closeout";
 import { createLocalTicketCloseAdapter } from "./ticket-close";
 import {
   abandonRosterEntry,
@@ -121,32 +121,7 @@ export interface Mission extends MissionFile {
   acceptance?: string[] | ArtifactAcceptance;
 }
 
-export interface TicketCloseInput {
-  ticketID: string;
-  missionID: string;
-  target: string;
-  integrationTip: string;
-  idempotencyKey: string;
-  source?: string;
-}
-
-export interface TicketCloseAdapter {
-  close(input: TicketCloseInput): Promise<void>;
-}
-
-export interface FinalReport extends ReviewBinding {
-  status: FinalReviewRecord["status"];
-  summary?: string;
-  findings: ReviewFinding[];
-  merged: string[];
-  abandoned: string[];
-  tickets: Array<{ missionID: string; ticketID?: string; status: "closed" | "retained" }>;
-}
-
-export interface FinalizeResult {
-  finalReview: FinalReviewRecord;
-  report: FinalReport;
-}
+export type { TicketCloseInput, TicketCloseAdapter, FinalReport, FinalizeResult } from "./closeout";
 
 export interface MissionPlanInput {
   id: string;

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { extname, isAbsolute, relative, resolve } from "node:path";
-import type { TicketCloseAdapter, TicketCloseInput } from "./mission";
+import type { TicketCloseAdapter, TicketCloseInput } from "./closeout";
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
