@@ -4,13 +4,9 @@ import { runSnapshotHandler } from "./agent-cards";
 import { runTowerCommand } from "./command";
 import { createGitPort } from "./git";
 import {
-  detectDestructiveCommand,
-  isConflictResolutionCommand,
-  isTowerRefusal,
+  evaluateShellRefusal,
   isForbiddenWorkerGitCommand,
-  manualGitRefusal,
-  TowerRefusal,
-  type DestructiveCommandKind,
+  isTowerRefusal,
 } from "./guards";
 import { gitLeaseActive } from "./lease";
 import { createWorkItemImporter } from "./importer";
@@ -125,13 +121,6 @@ export interface OwnerWakeFailureEvent {
   message: string;
   retryAfterMs?: number;
 }
-
-const DESTRUCTIVE_REFUSALS: Record<DestructiveCommandKind, string> = {
-  "tower-rm": "Tower refused (tower-rm): do not delete .tower protocol data.",
-  "git-reset-hard":
-    "Tower refused (git-reset-hard): git reset --hard is blocked in the main checkout while Tower is on.",
-  "git-clean": "Tower refused (git-clean): git clean -f -x is blocked in the main checkout while Tower is on.",
-};
 
 export interface OwnerWakeFailureDeps {
   readState: () => Promise<TowerState | undefined>;
@@ -439,38 +428,30 @@ export default Plugin.define({
         }
         // Unknown session directory is treated conservatively: only .tower deletion is
         // blocked so a worktree worker is never refused by mistake.
-        const destructive = detectDestructiveCommand(command, {
-          ...(directory !== undefined ? { sessionDirectory: directory } : {}),
-          canonical: store.canonical,
-        });
-        if (destructive) {
-          throw new TowerRefusal(DESTRUCTIVE_REFUSALS[destructive]);
+        let workerConflictBase: string | undefined;
+        // Only worker merge/rebase commands can use the conflict-resolution exemption.
+        if (role === "worker" && entry?.mission && isForbiddenWorkerGitCommand(command)) {
+          try {
+            const mission = (await store.readMission(entry.mission)) as Mission | undefined;
+            if (mission && needsWorkerConflictResolution(mission)) workerConflictBase = mission.base;
+          } catch {
+            // A mission read failure must not skip destructive checks; without a base,
+            // merge/rebase falls back to the normal worker-merge policy.
+            workerConflictBase = undefined;
+          }
         }
 
-        if (!isForbiddenWorkerGitCommand(command)) return;
-
-        let conflictResolution = false;
-        if (role === "worker" && entry?.mission) {
-          const mission = (await store.readMission(entry.mission)) as Mission | undefined;
-          conflictResolution = Boolean(
-            mission &&
-              needsWorkerConflictResolution(mission) &&
-              isConflictResolutionCommand(command, mission.base),
-          );
-        }
-
-        const refusal = manualGitRefusal({
+        const refusal = evaluateShellRefusal({
+          command,
           mode: state.mode,
           role,
           lease: gitLeaseActive(event.sessionID),
-          conflictResolution,
+          canonical: store.canonical,
+          ...(directory !== undefined ? { sessionDirectory: directory } : {}),
+          platform: process.platform,
+          ...(workerConflictBase !== undefined ? { workerConflictBase } : {}),
         });
-        if (refusal === "worker-merge") {
-          throw new TowerRefusal("Tower refused (worker-merge): workers and reviewers cannot merge or rebase.");
-        }
-        if (refusal === "manual-git") {
-          throw new TowerRefusal("Tower refused (manual-git): use TowerMerge or TowerRebase; manual git merge/rebase is blocked.");
-        }
+        if (refusal) throw refusal;
       });
     });
 
