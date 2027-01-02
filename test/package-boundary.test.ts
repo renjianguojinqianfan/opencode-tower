@@ -217,6 +217,22 @@ describe("package and GUI boundaries", () => {
     });
   });
 
+  test("tests do not import the child-process typescript/sync API", () => {
+    const isTsSync = (specifier: string) =>
+      specifier === "typescript/sync" || specifier.startsWith("typescript/sync/");
+    expect(["typescript/sync", "typescript/sync/transport", "@babel/parser", "./helpers"].filter(isTsSync)).toEqual([
+      "typescript/sync",
+      "typescript/sync/transport",
+    ]);
+
+    const offenders: string[] = [];
+    for (const file of listTsFiles(import.meta.dir)) {
+      const specifiers = collectModuleSpecifiers(readFileSync(file, "utf8"), file);
+      if (specifiers.some(isTsSync)) offenders.push(file.slice(ROOT.length + 1).replaceAll("\\", "/"));
+    }
+    expect(offenders).toEqual([]);
+  });
+
   test("runtime and GUI sources do not import the kimi-code repository", () => {
     const offenders: string[] = [];
     for (const dir of ["src", "gui"]) {
