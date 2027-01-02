@@ -39,7 +39,6 @@ export function clearWakeBackoffFields(wake: TowerAutoWakeState): void {
 export function decideAutoWake(input: {
   autoWake?: TowerAutoWakeState;
   nowMs: number;
-  nowTimestamp: string;
 }): AutoWakeDecision {
   const { autoWake, nowMs } = input;
   const backoffUntil = autoWake?.backoffUntil;
@@ -178,8 +177,4 @@ export function markGapsAlerted(
       alertedGaps.delete(oldest);
     }
   }
-}
-
-export function dropPendingGaps(pendingGaps: Map<string, string>, gaps: ReadonlyArray<GapKeyLike>): void {
-  for (const gap of gaps) pendingGaps.delete(gap.key);
 }

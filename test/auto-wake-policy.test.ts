@@ -7,7 +7,6 @@ import {
   computeNextWakeBackoff,
   confirmPendingGaps,
   decideAutoWake,
-  dropPendingGaps,
   hasWakeBackoffState,
   markGapsAlerted,
   MAX_AUTO_WAKES,
@@ -52,7 +51,7 @@ describe("auto-wake backoff state helpers", () => {
 
 describe("auto-wake policy decisions", () => {
   const decide = (autoWake?: Parameters<typeof decideAutoWake>[0]["autoWake"]) =>
-    decideAutoWake({ autoWake, nowMs: NOW_MS, nowTimestamp: TIMESTAMP });
+    decideAutoWake({ autoWake, nowMs: NOW_MS });
 
   test("backoff skips only before its deadline, and falls through on past or invalid dates", () => {
     expect(decide({ backoffUntil: isoAfter(1) })).toEqual({
@@ -210,13 +209,5 @@ describe("auto-wake gap tracking helpers", () => {
     expect(capped.size).toBe(200);
     expect(capped.has("old-0")).toBe(false);
     expect(capped.has("new")).toBe(true);
-  });
-
-  test("drops only pending entries and leaves alerted entries alone", () => {
-    const pending = new Map([["a", "fingerprint"], ["b", "fingerprint"]]);
-    const alerted = new Set(["a"]);
-    dropPendingGaps(pending, [gap("a")]);
-    expect([...pending]).toEqual([["b", "fingerprint"]]);
-    expect([...alerted]).toEqual(["a"]);
   });
 });

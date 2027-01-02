@@ -19,7 +19,6 @@ import {
   computeNextWakeBackoff,
   confirmPendingGaps,
   decideAutoWake,
-  dropPendingGaps,
   hasWakeBackoffState,
   markGapsAlerted,
   pruneGapTracking,
@@ -2969,7 +2968,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         };
       }
 
-      const decision = decideAutoWake({ autoWake: state.autoWake, nowMs, nowTimestamp: timestamp });
+      const decision = decideAutoWake({ autoWake: state.autoWake, nowMs });
       switch (decision.kind) {
         case "backoff":
           return {
@@ -3006,7 +3005,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         await notifyTower(autoWakeDigest(confirmed));
       } catch (error) {
-        dropPendingGaps(pendingGaps, confirmed);
+        for (const gap of confirmed) pendingGaps.delete(gap.key);
         return fail(
           "notify-failed",
           `Auto-wake notification failed: ${errorMessage(error)}`,
