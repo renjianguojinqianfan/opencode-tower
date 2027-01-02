@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { isValidBranchName } from "../src/git";
 import { slugify, TicketGraphPlanner, type WorkItem } from "../src/work-item";
 
@@ -128,11 +127,16 @@ describe("TicketGraphPlanner", () => {
   });
 
   test("slugify hashes the original title instead of its NFKC projection", () => {
-    const hash = createHash("sha256").update("功能甲").digest("hex").slice(0, 6);
-    expect(slugify("功能甲")).toBe(`mission-${hash}`);
+    const cjk = slugify("功能甲");
+    expect(cjk).toMatch(/^mission-[0-9a-f]{6}$/);
+    expect(slugify("功能甲")).toBe(cjk);
 
+    // "Ａ" and "Ⓐ" share the same NFKC projection ("A"), so identical slugs would prove
+    // the hash ran on the normalized projection rather than the original title.
     const fullwidth = slugify("Ａ");
     const circled = slugify("Ⓐ");
+    expect(fullwidth).toMatch(/^a-[0-9a-f]{6}$/);
+    expect(circled).toMatch(/^a-[0-9a-f]{6}$/);
     expect(fullwidth).not.toBe(circled);
     expect(fullwidth).not.toBe(slugify("A"));
     expect(isValidBranchName(`feat/${fullwidth}`)).toBe(true);

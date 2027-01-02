@@ -66,7 +66,7 @@ describe("/tower command", () => {
     try {
       const store = new TowerStore(dir);
       await mkdir(store.paths.comms, { recursive: true });
-      const content = JSON.stringify({ mode: "branch", roster: { agents: [] }, missions: [] });
+      const content = JSON.stringify({ mode: "branch", roster: { agents: [] }, missions: [{ id: "M1" }] });
       await writeFile(store.paths.state, content, "utf8");
       const git: GitPort = {
         currentBranch: async () => "main",
@@ -90,6 +90,11 @@ describe("/tower command", () => {
       for (const command of ["on", "status"]) {
         const text = await runTowerCommand(mode, "ses_owner", command);
         expect(text.startsWith("Tower refused (foreign-state): ")).toBe(true);
+        expect(text).toContain('mode="branch"');
+        expect(text).toContain("roster.agents");
+        expect(text).toContain("missions[]");
+        expect(text).toContain(".tower/comms");
+        expect(text).toContain(".tower/worktrees");
       }
       expect(await readFile(store.paths.state, "utf8")).toBe(content);
       expect(await readdir(store.paths.comms)).toEqual(["state.json"]);
@@ -100,8 +105,9 @@ describe("/tower command", () => {
 
   test("rethrows unrelated errors", async () => {
     const mode = fakeMode([]);
-    mode.status = async () => { throw new Error("boom"); };
-    await expect(runTowerCommand(mode, "ses_owner", "status")).rejects.toThrow("boom");
+    const boom = new Error("boom");
+    mode.status = async () => { throw boom; };
+    await expect(runTowerCommand(mode, "ses_owner", "status")).rejects.toBe(boom);
   });
 
   test("on enables on the current branch", async () => {

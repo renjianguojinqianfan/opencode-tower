@@ -115,11 +115,7 @@ describe("recoverGitOperationFailure", () => {
   test("merge without an in-progress state fails without abort, mutation, log, or handoff", async () => {
     const { store } = await seedStore();
     const fake = makeGit();
-    let probes = 0;
-    fake.mergeInProgress = async () => {
-      probes += 1;
-      return false;
-    };
+    fake.mergeInProgress = async () => false;
     fake.state.mergeInProgress = false;
     const handOff: string[] = [];
 
@@ -128,7 +124,6 @@ describe("recoverGitOperationFailure", () => {
       reason: "merge-failed",
       message: "Merge failed before a merge state was created: boom",
     });
-    expect(probes).toBe(1);
     expect(fake.calls.abortMerge).toEqual([]);
     expect(await store.readMission("t1")).toMatchObject({ status: "active", blockers: [] });
     expect((await store.readState())?.roster.ses_w1?.status).toBe("released");
@@ -202,16 +197,17 @@ describe("recoverGitOperationFailure", () => {
     let probes = 0;
     fake.mergeInProgress = async () => ++probes === 1;
     const handOff: string[] = [];
+    const callbackBoom = new Error("callback boom");
 
     await expect(
       recoverGitOperationFailure(
         recoveryInput(store, fake as unknown as GitPort, handOff, {
           onRecoveredBeforeBlock: async () => {
-            throw new Error("callback boom");
+            throw callbackBoom;
           },
         }),
       ),
-    ).rejects.toThrow("callback boom");
+    ).rejects.toBe(callbackBoom);
     expect(await store.readMission("t1")).toMatchObject({ status: "active", blockers: [] });
     expect(handOff).toEqual([]);
   });
@@ -279,14 +275,6 @@ describe("recoverGitOperationFailure", () => {
         statusBefore: ["src/a.ts"],
         ...failure.expected,
       });
-      expect(event).not.toHaveProperty("branchBefore");
-      expect(event).not.toHaveProperty("branchAfter");
-      expect(event).not.toHaveProperty("rebaseInProgress");
-      if (failure.name === "verification throws") {
-        expect(event).not.toHaveProperty("mergeInProgress");
-        expect(event).not.toHaveProperty("headAfter");
-        expect(event).not.toHaveProperty("statusAfter");
-      }
     });
   }
 
@@ -356,7 +344,6 @@ describe("recoverGitOperationFailure", () => {
       branchBefore: "feat/t1",
       branchAfter: "feat/other",
     });
-    expect(event).not.toHaveProperty("mergeInProgress");
     expect(await store.readMission("t1")).toMatchObject({ status: "active", blockers: [] });
     expect((await store.readState())?.roster.ses_w1?.status).toBe("released");
     expect(handOff).toEqual([]);

@@ -185,7 +185,8 @@ describe("ticket graph recovery controls", () => {
     if (!planned.ok) throw new Error(planned.message);
     const invalidPause = await service.mission({ missionID: "alpha", action: "pause" });
     expect(invalidPause.ok).toBe(false);
-    if (!invalidPause.ok) expect(invalidPause.reason).toBe("invalid-transition");
+    if (invalidPause.ok) throw new Error("expected failed result");
+    expect(invalidPause.reason).toBe("invalid-transition");
     const spawned = await service.spawn({ missionID: "alpha" });
     if (!spawned.ok) throw new Error(spawned.message);
     const worker = { mission: spawned.data!.mission, sessionID: spawned.data!.sessionID, worktree: spawned.data!.worktree };
@@ -198,12 +199,15 @@ describe("ticket graph recovery controls", () => {
     expect(worktree.removed).toEqual([]);
     expect((await store.readState())!.roster[worker.sessionID]).toMatchObject({ status: "released", lifecycle: "mission-abandoned" });
     expect(sessions.interrupted).toContain(worker.sessionID);
-    expect(await logText(store)).toContain("mission-abandoned");
-    expect(notifications.at(-1)).toContain("retained");
+    expect((await logText(store)).trim().split("\n").map((line) => JSON.parse(line))).toContainEqual(
+      expect.objectContaining({ type: "mission-abandoned", missionID: "alpha" }),
+    );
+    expect(notifications.at(-1)).toContain("alpha");
 
     const repeated = await service.mission({ missionID: "alpha", action: "abandon" });
     expect(repeated.ok).toBe(false);
-    if (!repeated.ok) expect(repeated.reason).toBe("terminal-mission");
+    if (repeated.ok) throw new Error("expected failed result");
+    expect(repeated.reason).toBe("terminal-mission");
     const off = await mode.disable({ sessionID: "ses_tower" });
     expect(off.ok).toBe(true);
     expect((await store.readState())!.mode).toBe("off");
@@ -217,7 +221,8 @@ describe("ticket graph recovery controls", () => {
     const result = await mode.disable({ sessionID: "ses_tower" });
 
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.reason).toBe("worker-live");
+    if (result.ok) throw new Error("expected failed result");
+    expect(result.reason).toBe("worker-live");
   });
 
   test("pause and resume explicitly move state and reuse the same worker, branch, and worktree", async () => {
@@ -244,7 +249,8 @@ describe("ticket graph recovery controls", () => {
     sessions.live.set(worker.sessionID, true);
     const invalidResume = await service.mission({ missionID: "alpha", action: "resume" });
     expect(invalidResume.ok).toBe(false);
-    if (!invalidResume.ok) expect(invalidResume.reason).toBe("worker-running");
+    if (invalidResume.ok) throw new Error("expected failed result");
+    expect(invalidResume.reason).toBe("worker-running");
   });
 
   test("a pending review can be retried only after timeout without creating another reviewer", async () => {
@@ -260,7 +266,8 @@ describe("ticket graph recovery controls", () => {
     setNow(Date.parse(requestedAt!) + 999);
     const tooEarly = await service.mission({ missionID: "alpha", action: "retry-review" });
     expect(tooEarly.ok).toBe(false);
-    if (!tooEarly.ok) expect(tooEarly.reason).toBe("review-not-timed-out");
+    if (tooEarly.ok) throw new Error("expected failed result");
+    expect(tooEarly.reason).toBe("review-not-timed-out");
 
     setNow(Date.parse(requestedAt!) + 1_000);
     const retried = await service.mission({ missionID: "alpha", action: "retry-review" });

@@ -19,12 +19,18 @@ describe("structured findings", () => {
   });
 
   test("validateFinding rejects unknown type, missing title, and extra fields", () => {
-    expect(validateFinding({ type: "nope", title: "x" })).toContain("type must be one of");
-    expect(validateFinding({ type: "bug" })).toContain("title");
-    expect(validateFinding({ type: "bug", title: "   " })).toContain("title");
-    expect(validateFinding({ type: "bug", title: "x", extra: true })).toContain("unknown finding field: extra");
-    expect(validateFinding({ type: "bug", title: "x", severity: 3 })).toContain("severity must be a string");
-    expect(validateFinding("not an object")).toContain("object");
+    expect(validateFinding({ type: "nope", title: "x" })).toBe(
+      "finding type must be one of bug, improve, vuln, idea",
+    );
+    expect(validateFinding({ type: "bug" })).toBe(
+      "finding title is required and must be a non-empty string",
+    );
+    expect(validateFinding({ type: "bug", title: "   " })).toBe(
+      "finding title is required and must be a non-empty string",
+    );
+    expect(validateFinding({ type: "bug", title: "x", extra: true })).toBe("unknown finding field: extra");
+    expect(validateFinding({ type: "bug", title: "x", severity: 3 })).toBe("finding severity must be a string");
+    expect(validateFinding("not an object")).toBe("finding must be an object");
   });
 
   test("validateFindings mixes legacy strings and objects", () => {
@@ -60,19 +66,22 @@ describe("structured findings", () => {
     expect(formatFinding(undefined as never)).toBe("undefined");
     expect(formatFinding(42 as never)).toBe("42");
     expect(formatFinding({ type: "bug" } as never)).toBe('{"type":"bug"}');
-    expect(() => formatFinding({ type: "bug", title: "x", details: {} as never })).not.toThrow();
+    expect(formatFinding({ type: "bug", title: "x", details: {} as never })).toBe("[bug] x");
   });
 
   test("validateFinding rejects text fields over the length limit", () => {
     const long = "x".repeat(MAX_FINDING_TEXT_LENGTH + 1);
-    expect(validateFinding({ type: "bug", title: long })).toContain(`exceeds ${MAX_FINDING_TEXT_LENGTH}`);
+    expect(validateFinding({ type: "bug", title: long })).toBe(
+      `finding title exceeds ${MAX_FINDING_TEXT_LENGTH} characters`,
+    );
     for (const field of ["summary", "location", "details", "suggestedFix"] as const) {
-      expect(validateFinding({ type: "bug", title: "ok", [field]: long })).toContain(
-        `finding ${field} exceeds ${MAX_FINDING_TEXT_LENGTH}`,
+      expect(validateFinding({ type: "bug", title: "ok", [field]: long })).toBe(
+        `finding ${field} exceeds ${MAX_FINDING_TEXT_LENGTH} characters`,
       );
     }
-    expect(validateFinding({ type: "bug", title: "x".repeat(MAX_FINDING_TEXT_LENGTH) })).toMatchObject({
+    expect(validateFinding({ type: "bug", title: "x".repeat(MAX_FINDING_TEXT_LENGTH) })).toEqual({
       type: "bug",
+      title: "x".repeat(MAX_FINDING_TEXT_LENGTH),
     });
   });
 });

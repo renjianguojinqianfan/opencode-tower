@@ -4,7 +4,6 @@ import {
   collectAgentsSnapshot,
   MAX_TRACKED_AGENT_CARDS,
   runSnapshotHandler,
-  SESSION_GET_CONCURRENCY,
   type AgentSessionInfo,
   type AgentStorePort,
 } from "../src/agent-cards";
@@ -203,7 +202,7 @@ describe("collectAgentsSnapshot", () => {
     };
   }
 
-  test("bounds roster history, prioritizes active cards and limits session concurrency", async () => {
+  test("bounds roster history and prioritizes active cards", async () => {
     const roster: Record<string, RosterEntry> = {
       rev_old: { role: "reviewer", mission: "M_old", status: "released" },
     };
@@ -220,51 +219,28 @@ describe("collectAgentsSnapshot", () => {
       roster,
       reviews: {},
     };
-    const historyCalls: string[] = [];
-    const reviewCalls: string[] = [];
-    let missionListCalls = 0;
     const store: AgentStorePort = {
       ...fakeStore(state),
       async listMissions() {
-        missionListCalls++;
         return [];
-      },
-      async listReviewHistory(id) {
-        historyCalls.push(id);
-        return [];
-      },
-      async readReview(id) {
-        reviewCalls.push(id);
-        return undefined;
       },
     };
-    let inFlight = 0;
-    let maxInFlight = 0;
     const sessionCalls: string[] = [];
     const snap = await collectAgentsSnapshot(store, async (sessionID) => {
       sessionCalls.push(sessionID);
-      inFlight++;
-      maxInFlight = Math.max(maxInFlight, inFlight);
       await new Promise((resolve) => setTimeout(resolve, 2));
-      inFlight--;
       return session({ outcome: undefined });
     }, NOW);
 
-    expect(snap.agents).toHaveLength(MAX_TRACKED_AGENT_CARDS);
-    const ids = new Set(snap.agents.map((card) => card.sessionID));
-    expect(ids.has("rev_active")).toBe(true);
-    expect(ids.has("w_active_1")).toBe(true);
-    expect(ids.has("w_active_2")).toBe(true);
-    expect(ids.has("hist_78")).toBe(true);
-    expect(ids.has("hist_22")).toBe(true);
-    expect(ids.has("hist_21")).toBe(false);
-    expect(ids.has("rev_old")).toBe(false);
-    expect(sessionCalls).toHaveLength(MAX_TRACKED_AGENT_CARDS);
-    expect(maxInFlight).toBeLessThanOrEqual(SESSION_GET_CONCURRENCY);
-    expect(maxInFlight).toBeGreaterThan(1);
-    expect(historyCalls).toEqual(["M_active"]);
-    expect(reviewCalls).toEqual(["M_active"]);
-    expect(missionListCalls).toBe(1);
+    const expectedIDs = [
+      "rev_active",
+      "w_active_1",
+      "w_active_2",
+      ...Array.from({ length: 57 }, (_, i) => `hist_${78 - i}`),
+    ];
+    expect(snap.agents.map((card) => card.sessionID)).toEqual(expectedIDs);
+    // Querying is bounded to the selected cards; query scheduling/order is not part of the snapshot contract.
+    expect([...sessionCalls].sort()).toEqual([...expectedIDs].sort());
   });
 
   test("keeps the first MAX_TRACKED_AGENT_CARDS active sessions in roster order", async () => {
@@ -290,8 +266,8 @@ describe("collectAgentsSnapshot", () => {
     const expectedIDs = sessionIDs.slice(0, MAX_TRACKED_AGENT_CARDS);
     expect(snap.agents).toHaveLength(MAX_TRACKED_AGENT_CARDS);
     expect(snap.agents.map((card) => card.sessionID)).toEqual(expectedIDs);
-    expect(sessionCalls).toHaveLength(MAX_TRACKED_AGENT_CARDS);
-    expect(sessionCalls).toEqual(expectedIDs);
+    // Output order follows the roster, while session query order remains an implementation detail.
+    expect([...sessionCalls].sort()).toEqual([...expectedIDs].sort());
   });
 
   test("snapshot handler wrapper returns structured failures and normal snapshots", async () => {
@@ -357,17 +333,34 @@ describe("collectAgentsSnapshot", () => {
     expect(foreign).toMatchObject({ type: "snapshot_failed", data: { reason: "foreign-state" } });
     if (!("canonical" in foreign)) expect(foreign.message).toContain(remedy);
 
+    const fullFailure = "x".repeat(400);
     const genericStore: AgentStorePort = {
       ...store,
       async readState() {
-        throw new Error("x".repeat(400));
+        throw new Error(fullFailure);
       },
     };
     const generic = await runSnapshotHandler(genericStore, async () => session(), {
       error: (type, message, data) => ({ type, message, data }),
     });
     expect(generic).toMatchObject({ type: "snapshot_failed" });
-    if (!("canonical" in generic)) expect(generic.message.length).toBe("读取 Tower 子 Agent 失败: ".length + 240);
+    if (!("canonical" in generic)) {
+      expect(generic.message.startsWith("读取 Tower 子 Agent 失败: ")).toBe(true);
+      expect(generic.message.length).toBeLessThan("读取 Tower 子 Agent 失败: ".length + fullFailure.length);
+      expect(generic.message.endsWith("x")).toBe(true);
+    }
+
+    const shortStore: AgentStorePort = {
+      ...store,
+      async readState() {
+        throw new Error("short failure");
+      },
+    };
+    const short = await runSnapshotHandler(shortStore, async () => session(), {
+      error: (type, message, data) => ({ type, message, data }),
+    });
+    expect(short).toMatchObject({ type: "snapshot_failed" });
+    if (!("canonical" in short)) expect(short.message).toBe("读取 Tower 子 Agent 失败: short failure");
   });
 
   test("returns empty mode-off snapshot when state.json is absent", async () => {

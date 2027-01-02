@@ -87,7 +87,10 @@ describe("readTuiSnapshot", () => {
     await writeFile(join(directory, ".tower", "comms", "MISSIONS.md"), "kimi", "utf8");
     await writeFile(join(directory, ".tower", "comms", "log.jsonl"), "", "utf8");
     await validState(directory);
-    expect((await readTuiSnapshot(directory))?.recovered).toBeUndefined();
+    const snapshot = await readTuiSnapshot(directory);
+    expect(snapshot).not.toBeNull();
+    expect(snapshot?.state.mode).toBe("on");
+    expect(snapshot?.recovered).toBeUndefined();
   });
 
   test("Kimi-shaped state is foreign even though it fails our validator", async () => {

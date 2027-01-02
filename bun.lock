@@ -9,6 +9,7 @@
         "picomatch": "^4.0.7",
       },
       "devDependencies": {
+        "@babel/parser": "^7.29.15",
         "@opencode/theme": "2.6.7",
         "@opentui/core": "^0.9.4",
         "@opentui/solid": "^0.9.4",

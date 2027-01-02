@@ -44,9 +44,10 @@ async function harness(options?: {
   local?: string[];
   teardown?: () => Promise<ModeResult> | ModeResult;
   versionWarning?: string;
+  now?: () => number;
 }) {
   const dir = await tempDir();
-  const store = new TowerStore(dir);
+  const store = new TowerStore(dir, { now: options?.now });
   const active = new Set<string>();
   const teardownCalls: string[] = [];
   const mode = createTowerMode({
@@ -103,10 +104,16 @@ describe("Tower mode", () => {
 
   test("enable refuses a detached checkout", async () => {
     const { store, mode } = await harness({ current: null });
+    await store.updateState((state) => { state.mode = "off"; });
+    const before = await readFile(store.paths.state, "utf8");
+
     const result = await mode.enable({ sessionID: "ses_owner" });
 
     expect(result).toMatchObject({ ok: false, reason: "base-not-local" });
-    expect((await store.readState())?.mode ?? "off").toBe("off");
+    expect(await readFile(store.paths.state, "utf8")).toBe(before);
+    const state = await store.readState();
+    expect(state).toBeDefined();
+    expect(state?.mode).toBe("off");
   });
 
   test("enable refuses a base that is not a local branch", async () => {
@@ -219,7 +226,7 @@ describe("Tower mode", () => {
     expect(state?.mode).toBe("off");
     expect(state?.ownerSessionID).toBeNull();
     expect(state?.missions).toContain("m1");
-    expect(await readFile(join(store.paths.missions, "m1.json"), "utf8")).toContain("merged");
+    expect(JSON.parse(await readFile(join(store.paths.missions, "m1.json"), "utf8"))).toEqual({ id: "m1", status: "merged" });
   });
 
   test("teardown delegates cleanup and keeps Tower mode on", async () => {
@@ -256,12 +263,13 @@ describe("Tower mode", () => {
   });
 
   test("status reports recovery when state.json is missing", async () => {
-    const { store, mode } = await harness();
+    const now = Date.parse("2026-01-01T00:00:00.000Z");
+    const { store, mode } = await harness({ now: () => now });
     await writeMission(store, "m1", "active");
 
     const status = await mode.status();
 
-    expect(status.recoveredAt).toBeTruthy();
+    expect(status.recoveredAt).toBe(new Date(now).toISOString());
     expect(status.mode).toBe("off");
     expect(status.missions.map((mission) => mission.id)).toEqual(["m1"]);
   });

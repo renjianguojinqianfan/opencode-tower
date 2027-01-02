@@ -177,7 +177,8 @@ describe("ticket graph Wave 3 frontier", () => {
     const result = await service.spawn({ missionID: "beta" });
 
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.reason).toBe("deps-unmerged");
+    if (result.ok) throw new Error("expected failed result");
+    expect(result.reason).toBe("deps-unmerged");
     expect(sessions.created).toEqual([]);
     expect(worktree.created).toEqual([]);
     expect((await service.spawnFrontier({})).ok).toBe(true);
@@ -209,7 +210,8 @@ describe("ticket graph Wave 3 frontier", () => {
 
     const direct = await service.spawn({ missionID: "beta" });
     expect(direct.ok).toBe(false);
-    if (!direct.ok) expect(direct.reason).toBe("scope-busy");
+    if (direct.ok) throw new Error("expected failed result");
+    expect(direct.reason).toBe("scope-busy");
     expect(sessions.created).toHaveLength(1);
     expect(worktree.created).toHaveLength(1);
 
@@ -226,10 +228,9 @@ describe("ticket graph Wave 3 frontier", () => {
     expect(sessions.created).toHaveLength(2);
     expect(worktree.created).toHaveLength(2);
     expect(status.ok).toBe(true);
-    if (status.ok) {
-      const data = status.data as { missions: Array<{ id: string; reason: string | null }> };
-      expect(data.missions.find((mission) => mission.id === "beta")!.reason).toBe("scope-busy");
-    }
+    if (!status.ok || !status.data) throw new Error("expected status data");
+    const data = status.data as { missions: Array<{ id: string; reason: string | null }> };
+    expect(data.missions.find((mission) => mission.id === "beta")!.reason).toBe("scope-busy");
   });
 
   test("spawnRequiresDeps gates direct spawn independently of ticket-graph mode", async () => {
@@ -244,7 +245,8 @@ describe("ticket graph Wave 3 frontier", () => {
 
     const refused = await strict.service.spawn({ missionID: "beta" });
     expect(refused.ok).toBe(false);
-    if (!refused.ok) expect(refused.reason).toBe("deps-unmerged");
+    if (refused.ok) throw new Error("expected failed result");
+    expect(refused.reason).toBe("deps-unmerged");
     expect(strict.sessions.created).toEqual([]);
 
     const relaxed = await harness(true, false);
@@ -282,7 +284,7 @@ describe("ticket graph Wave 3 frontier", () => {
     });
     const result = await frontier.service.spawnFrontier({});
     expect(result.ok).toBe(true);
-    if (!result.ok || !result.data) return;
+    if (!result.ok || !result.data) throw new Error("expected successful result with data");
     expect(result.data.blocked).toEqual([{ missionID: "beta", reason: "deps-unmerged", deps: ["alpha"] }]);
     expect(result.data.skipped).toContainEqual({ missionID: "gamma", reason: "scope-busy" });
     expect(result.data.spawned.map((entry) => entry.missionID)).toEqual(["alpha"]);
@@ -307,7 +309,7 @@ describe("ticket graph Wave 3 frontier", () => {
       "  - implement beta",
     ].join("\n"), "status-items.md");
     expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
+    if (!parsed.ok) throw new Error("expected successful result");
     await apply(service, parsed.data.items);
 
     const result = await frontier(service);
@@ -340,27 +342,26 @@ describe("ticket graph Wave 3 frontier", () => {
     const modeStatus = await mode.status();
 
     expect(status.ok).toBe(true);
-    if (status.ok) {
-      const data = status.data as {
-        frontier: string[];
-        missions: Array<{ id: string; ready: boolean; blocked: string[]; reason: string; wave: number; review: string }>;
-      };
-      expect(data.frontier).toEqual([]);
-      expect(data.missions.find((mission) => mission.id === "alpha")).toMatchObject({
-        ready: false,
-        blocked: [],
-        reason: "review-pending",
-        wave: 1,
-        review: "pending",
-      });
-      expect(data.missions.find((mission) => mission.id === "beta")).toMatchObject({
-        ready: false,
-        blocked: ["alpha"],
-        reason: "deps-unmerged",
-        wave: 2,
-        review: "none",
-      });
-    }
+    if (!status.ok || !status.data) throw new Error("expected status data");
+    const data = status.data as {
+      frontier: string[];
+      missions: Array<{ id: string; ready: boolean; blocked: string[]; reason: string; wave: number; review: string }>;
+    };
+    expect(data.frontier).toEqual([]);
+    expect(data.missions.find((mission) => mission.id === "alpha")).toMatchObject({
+      ready: false,
+      blocked: [],
+      reason: "review-pending",
+      wave: 1,
+      review: "pending",
+    });
+    expect(data.missions.find((mission) => mission.id === "beta")).toMatchObject({
+      ready: false,
+      blocked: ["alpha"],
+      reason: "deps-unmerged",
+      wave: 2,
+      review: "none",
+    });
     expect(modeStatus.frontier).toEqual([]);
     expect(modeStatus.counts).toEqual({ ready: 0, active: 0, blocked: 2, merged: 0 });
     expect(modeStatus.missions.find((mission) => mission.id === "alpha")).toMatchObject({ reason: "review-pending", wave: 1, review: "pending" });

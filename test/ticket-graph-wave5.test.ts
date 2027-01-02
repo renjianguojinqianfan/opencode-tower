@@ -221,7 +221,7 @@ describe("ticket graph finalize", () => {
       status: "clean",
     });
     expect(submitted.ok).toBe(true);
-    if (!submitted.ok || !submitted.data) return;
+    if (!submitted.ok || !submitted.data) throw new Error("expected successful result with data");
     expect(submitted.data.finalReview).toMatchObject({ ticketsClosed: true, closedTickets: [] });
     expect(submitted.data.report).toMatchObject({ merged: ["alpha"], abandoned: [], status: "clean" });
     expect(submitted.data.report.tickets).toEqual([
@@ -245,7 +245,7 @@ describe("ticket graph finalize", () => {
       status: "clean",
     });
     expect(submitted.ok).toBe(true);
-    if (!submitted.ok || !submitted.data) return;
+    if (!submitted.ok || !submitted.data) throw new Error("expected successful result with data");
 
     const logBefore = await readFile(store.paths.log, "utf8");
     const stateBefore = await readFile(store.paths.state, "utf8");
@@ -295,7 +295,7 @@ describe("ticket graph finalize", () => {
     });
 
     expect(submitted.ok).toBe(true);
-    if (!submitted.ok || !submitted.data) return;
+    if (!submitted.ok || !submitted.data) throw new Error("expected successful result with data");
     expect(closes).toEqual(["alpha"]);
     expect(submitted.data.finalReview).toMatchObject({ ticketsClosed: true, closedTickets: ["alpha"] });
     expect(submitted.data.report.tickets).toEqual([
@@ -313,11 +313,10 @@ describe("ticket graph finalize", () => {
     const result = await service.finalize({ target: "target" });
 
     expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.reason).toBe("open-missions");
-      expect(result.message).toContain("alpha (planned)");
-      expect(result.message).toContain("beta (planned)");
-    }
+    if (result.ok) throw new Error("expected failed finalize");
+    expect(result.reason).toBe("open-missions");
+    expect(result.message).toContain("alpha (planned)");
+    expect(result.message).toContain("beta (planned)");
     expect(sessions.created).toHaveLength(0);
   });
 
@@ -329,10 +328,9 @@ describe("ticket graph finalize", () => {
     const result = await service.finalize({ target: "target" });
 
     expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.reason).toBe("base-dirty");
-      expect(result.message).toContain("src/uncommitted.ts");
-    }
+    if (result.ok) throw new Error("expected failed finalize");
+    expect(result.reason).toBe("base-dirty");
+    expect(result.message).toContain("src/uncommitted.ts");
     expect(sessions.created).toHaveLength(0);
   });
 
@@ -344,7 +342,8 @@ describe("ticket graph finalize", () => {
     const result = await service.finalize({ target: "target" });
 
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.reason).toBe("base-mismatch");
+    if (result.ok) throw new Error("expected failed result");
+    expect(result.reason).toBe("base-mismatch");
     expect(sessions.created).toHaveLength(0);
   });
 
@@ -354,16 +353,19 @@ describe("ticket graph finalize", () => {
 
     const missing = await service.finalize({ target: "missing" });
     expect(missing.ok).toBe(false);
-    if (!missing.ok) expect(missing.reason).toBe("target-missing");
+    if (missing.ok) throw new Error("expected failed result");
+    expect(missing.reason).toBe("target-missing");
 
     const invalid = await service.finalize({ target: "--force" });
     expect(invalid.ok).toBe(false);
-    if (!invalid.ok) expect(invalid.reason).toBe("invalid-target");
+    if (invalid.ok) throw new Error("expected failed result");
+    expect(invalid.reason).toBe("invalid-target");
 
     git.ancestry = false;
     const unrelated = await service.finalize({ target: "other" });
     expect(unrelated.ok).toBe(false);
-    if (!unrelated.ok) expect(unrelated.reason).toBe("target-not-ancestor");
+    if (unrelated.ok) throw new Error("expected failed result");
+    expect(unrelated.reason).toBe("target-not-ancestor");
     expect(sessions.created).toHaveLength(0);
   });
 
@@ -399,7 +401,8 @@ describe("ticket graph finalize", () => {
     expect(sessions.prompts[0]!.text).toContain("TowerFinalReview");
     const status = await service.status();
     expect(status.ok).toBe(true);
-    if (status.ok && status.data) expect(status.data).toMatchObject({ finalReview: first.finalReview });
+    if (!status.ok || !status.data) throw new Error("expected status data");
+    expect(status.data).toMatchObject({ finalReview: first.finalReview });
   });
 
   test("only the exact pending reviewer can submit a verdict", async () => {
@@ -410,13 +413,15 @@ describe("ticket graph finalize", () => {
 
     const wrong = await service.submitFinalReview({ sessionID: "ses_other", status: "clean" });
     expect(wrong.ok).toBe(false);
-    if (!wrong.ok) expect(wrong.reason).toBe("not-final-reviewer");
+    if (wrong.ok) throw new Error("expected failed result");
+    expect(wrong.reason).toBe("not-final-reviewer");
 
     const clean = await service.submitFinalReview({ sessionID: reviewerID, status: "clean", summary: "integrated", findings: [] });
     expect(clean.ok).toBe(true);
     const repeated = await service.submitFinalReview({ sessionID: reviewerID, status: "clean" });
     expect(repeated.ok).toBe(false);
-    if (!repeated.ok) expect(repeated.reason).toBe("no-pending-final-review");
+    if (repeated.ok) throw new Error("expected failed result");
+    expect(repeated.reason).toBe("no-pending-final-review");
   });
 
   test("a clean verdict closes every local ticket through the adapter and reports it", async () => {
@@ -436,7 +441,7 @@ describe("ticket graph finalize", () => {
     });
 
     expect(submitted.ok).toBe(true);
-    if (!submitted.ok || !submitted.data) return;
+    if (!submitted.ok || !submitted.data) throw new Error("expected successful result with data");
     expect(submitted.data.finalReview).toMatchObject({
       status: "clean",
       summary: "integration is clean",
@@ -478,7 +483,7 @@ describe("ticket graph finalize", () => {
     });
 
     expect(submitted.ok).toBe(true);
-    if (!submitted.ok || !submitted.data) return;
+    if (!submitted.ok || !submitted.data) throw new Error("expected successful result with data");
     expect(submitted.data.finalReview).toMatchObject({ ticketsClosed: true, closedTickets: ["alpha"] });
     expect(submitted.data.report.abandoned).toEqual(["beta"]);
     expect(submitted.data.report.tickets).toEqual([
@@ -535,7 +540,7 @@ describe("ticket graph finalize", () => {
     });
 
     expect(submitted).toMatchObject({ ok: true });
-    if (!submitted.ok || !submitted.data) return;
+    if (!submitted.ok || !submitted.data) throw new Error("expected successful result with data");
     expect(submitted.data.finalReview).toMatchObject({ ticketsClosed: true, closedTickets: ["alpha", "beta"] });
     const updated = await readFile(source, "utf8");
     expect(updated.match(/- Status: closed/g)).toHaveLength(2);
@@ -548,16 +553,16 @@ describe("ticket graph finalize", () => {
     git.dirty = ["tickets.md"];
     const repeated = await service.finalize({ target: "target" });
     expect(repeated.ok).toBe(true);
-    if (repeated.ok && repeated.data) {
-      expect(repeated.data.finalReview).toEqual(submitted.data.finalReview);
-      expect(repeated.data.report).toEqual(submitted.data.report);
-    }
+    if (!repeated.ok || !repeated.data) throw new Error("expected repeated finalize data");
+    expect(repeated.data.finalReview).toEqual(submitted.data.finalReview);
+    expect(repeated.data.report).toEqual(submitted.data.report);
     expect(sessions.created).toHaveLength(1);
 
     git.dirty = ["src/unrelated.ts"];
     const blocked = await service.finalize({ target: "target" });
     expect(blocked.ok).toBe(false);
-    if (!blocked.ok) expect(blocked.reason).toBe("base-dirty");
+    if (blocked.ok) throw new Error("expected failed result");
+    expect(blocked.reason).toBe("base-dirty");
   });
 
   test("a hold verdict records findings and leaves tickets open", async () => {
@@ -574,7 +579,7 @@ describe("ticket graph finalize", () => {
     });
 
     expect(submitted.ok).toBe(true);
-    if (!submitted.ok || !submitted.data) return;
+    if (!submitted.ok || !submitted.data) throw new Error("expected successful result with data");
     expect(submitted.data.finalReview).toMatchObject({ status: "hold", ticketsClosed: false, closedTickets: [] });
     expect(submitted.data.report.tickets.every((ticket) => ticket.status === "retained")).toBe(true);
     expect(closes).toEqual([]);
@@ -605,25 +610,29 @@ describe("ticket graph finalize", () => {
 
     const dirty = await service.submitFinalReview({ sessionID: reviewerID, status: "clean" });
     expect(dirty.ok).toBe(false);
-    if (!dirty.ok) expect(dirty.reason).toBe("base-dirty");
+    if (dirty.ok) throw new Error("expected failed result");
+    expect(dirty.reason).toBe("base-dirty");
 
     git.dirty = [];
     git.current.set("canonical", "other");
     const wrongBranch = await service.submitFinalReview({ sessionID: reviewerID, status: "clean" });
     expect(wrongBranch.ok).toBe(false);
-    if (!wrongBranch.ok) expect(wrongBranch.reason).toBe("base-mismatch");
+    if (wrongBranch.ok) throw new Error("expected failed result");
+    expect(wrongBranch.reason).toBe("base-mismatch");
 
     git.current.set("canonical", "main");
     git.heads.set("canonical", "moved-integration-tip");
     const movedBase = await service.submitFinalReview({ sessionID: reviewerID, status: "clean" });
     expect(movedBase.ok).toBe(false);
-    if (!movedBase.ok) expect(movedBase.reason).toBe("tip-moved");
+    if (movedBase.ok) throw new Error("expected failed result");
+    expect(movedBase.reason).toBe("tip-moved");
 
     git.heads.set("canonical", "integration-tip");
     git.branchHeads.set("target", "moved-target-tip");
     const movedTarget = await service.submitFinalReview({ sessionID: reviewerID, status: "clean" });
     expect(movedTarget.ok).toBe(false);
-    if (!movedTarget.ok) expect(movedTarget.reason).toBe("tip-moved");
+    if (movedTarget.ok) throw new Error("expected failed result");
+    expect(movedTarget.reason).toBe("tip-moved");
     expect((await store.readState())!.finalReview).toMatchObject({ status: "pending" });
   });
 
@@ -663,7 +672,8 @@ describe("ticket graph finalize", () => {
 
     const submitted = await service.submitFinalReview({ sessionID: pending.finalReview.reviewerSessionID!, status: "clean" });
     expect(submitted.ok).toBe(false);
-    if (!submitted.ok) expect(submitted.reason).toBe("ticket-close-failed");
+    if (submitted.ok) throw new Error("expected failed result");
+    expect(submitted.reason).toBe("ticket-close-failed");
     expect((await store.readState())!.finalReview).toMatchObject({ status: "clean", ticketsClosed: false, closedTickets: ["alpha"] });
 
     const retried = await finalize(service);

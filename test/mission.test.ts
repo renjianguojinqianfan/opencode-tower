@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, open, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runTowerCommand } from "../src/command";
@@ -34,10 +34,12 @@ import {
   type WorktreePort,
 } from "../src/mission";
 import { createTowerMode } from "../src/mode";
-import { TowerStore, type ReviewFile } from "../src/store";
+import { TowerStore, type ReviewFile, type TowerStoreOptions } from "../src/store";
 import { ForeignTowerStateError } from "../src/foreign-state";
 
 const dirs: string[] = [];
+const FIXED_NOW = Date.parse("2026-01-01T00:00:00.000Z");
+const FIXED_ISO = new Date(FIXED_NOW).toISOString();
 
 class FakeGit implements GitPort {
   readonly branches = new Set(["main"]);
@@ -299,10 +301,11 @@ async function harness(options?: {
   reviewerModel?: SessionModel;
   maxRunning?: number;
   now?: () => Date;
+  storeOptions?: TowerStoreOptions;
 }) {
   const dir = await mkdtemp(join(tmpdir(), "tower-mission-"));
   dirs.push(dir);
-  const store = new TowerStore(dir);
+  const store = new TowerStore(dir, options?.storeOptions);
   await store.updateState((state) => {
     state.mode = "on";
     state.base = "main";
@@ -630,7 +633,7 @@ describe("mission service", () => {
   });
 
   test("survey spawns with a read-only brief, completes with zero changes, and merges as a noop", async () => {
-    const { store, service, git, sessions } = await harness();
+    const { store, service, git, sessions } = await harness({ now: () => new Date(FIXED_NOW) });
     const planned = await service.plan({
       missions: [
         {
@@ -669,7 +672,7 @@ describe("mission service", () => {
     expect(await store.readReview("s1")).toBeUndefined();
     const mission = (await store.readMission("s1")) as Mission;
     expect(mission.status).toBe("merged");
-    expect(mission.mergedAt).toBeTruthy();
+    expect(mission.mergedAt).toBe(FIXED_ISO);
     expect(mission.mergedTip).toBe("base-tip");
     const log = await readFile(store.paths.log, "utf8");
     expect(log).toContain('"noop":true');
@@ -1625,8 +1628,17 @@ describe("mission service", () => {
   });
 
   test("spawn failure cleans up a newly created branch and worktree without touching pre-existing branches", async () => {
-    const { store, service, git, sessions, worktree } = await harness();
+    let failLock = false;
+    const { store, service, git, sessions, worktree } = await harness({
+      storeOptions: {
+        openLockFile: async (path, flags) => {
+          if (failLock) throw new Error("store down");
+          return open(path, flags);
+        },
+      },
+    });
     await plan(service);
+    const preexisting = await worktree.create({ name: "preexisting", ref: "main" });
     const originalSwitch = git.switchNewBranch.bind(git);
     git.switchNewBranch = async (cwd, branch, startPoint) => {
       await originalSwitch(cwd, branch, startPoint);
@@ -1636,7 +1648,11 @@ describe("mission service", () => {
     expect(switchFailed).toMatchObject({ ok: false, reason: "worktree-failed" });
     expect(git.deleteBranchCalls).toEqual(["feat/alpha-feature"]);
     expect(git.branches.has("feat/alpha-feature")).toBe(false);
-    expect(worktree.removed.length).toBeGreaterThan(0);
+    const newlyCreated = worktree.created.at(-1)!.directory;
+    expect(newlyCreated).not.toBe(preexisting.directory);
+    expect(worktree.removed).toEqual([newlyCreated]);
+    expect(worktree.removed).not.toContain(preexisting.directory);
+    expect(await worktree.list()).toEqual([{ directory: preexisting.directory }]);
     git.switchNewBranch = originalSwitch;
 
     sessions.createError = "session failed";
@@ -1646,15 +1662,12 @@ describe("mission service", () => {
     expect(git.branches.has("feat/alpha-feature")).toBe(false);
     sessions.createError = null;
 
-    const originalTransaction = store.transaction.bind(store);
-    store.transaction = (async () => {
-      throw new Error("store down");
-    }) as never;
+    failLock = true;
     const txFailed = await service.spawn({ missionID: "t1" });
     expect(txFailed).toMatchObject({ ok: false, reason: "store-error" });
     expect(git.deleteBranchCalls).toHaveLength(3);
     expect(git.branches.has("feat/alpha-feature")).toBe(false);
-    store.transaction = originalTransaction;
+    failLock = false;
 
     git.branches.add("feat/alpha-feature");
     const exists = await service.spawn({ missionID: "t1" });
@@ -1925,17 +1938,26 @@ describe("mission service", () => {
   });
 
   test("lifecycle rechecks review completion before writing reviewer state", async () => {
-    const { service, store, git, notifications } = await harness();
+    let injectReview!: () => Promise<void>;
+    let lifecycleStarted = false;
+    const { service, store, git, notifications } = await harness({
+      storeOptions: {
+        openLockFile: async (path, flags) => {
+          // lifecycle has completed its initial read but has not acquired its write lock.
+          // Run the public review action at that external filesystem boundary, before lifecycle
+          // can enter its transaction and read the review again.
+          if (lifecycleStarted) await injectReview();
+          return open(path, flags);
+        },
+      },
+    });
     await plan(service);
     await completeMission(service, store, git, "t1");
     const request = await service.requestReview({ missionID: "t1" });
     if (!request.ok || !request.data) throw new Error(request.message);
     const reviewerSessionID = request.data.sessionID;
-    const originalUpdateState = store.updateState.bind(store);
-    const originalTransaction = store.transaction.bind(store);
     let injected = false;
-    let lifecycleCall = false;
-    const injectReview = async () => {
+    injectReview = async () => {
       if (injected) return;
       injected = true;
       const reviewed = await service.review({
@@ -1946,27 +1968,13 @@ describe("mission service", () => {
       });
       expect(reviewed.ok).toBe(true);
     };
-    store.updateState = async (mutate, event) => {
-      if (event?.type === "session-lifecycle") await injectReview();
-      return originalUpdateState(mutate, event);
-    };
-    store.transaction = async (run, event) => {
-      if (lifecycleCall && !injected) await injectReview();
-      return originalTransaction(run, event);
-    };
 
-    let result: Awaited<ReturnType<MissionService["lifecycle"]>>;
-    try {
-      lifecycleCall = true;
-      result = await service.lifecycle({ sessionID: reviewerSessionID, state: "idle" });
-    } finally {
-      lifecycleCall = false;
-      store.updateState = originalUpdateState;
-      store.transaction = originalTransaction;
-    }
+    lifecycleStarted = true;
+    const result = await service.lifecycle({ sessionID: reviewerSessionID, state: "idle" });
 
     expect(result).toMatchObject({ ok: true });
     expect(injected).toBe(true);
+    expect(await store.readReview("t1")).toMatchObject({ status: "clean", reviewerSessionID });
     const entry = (await store.readState())?.roster[reviewerSessionID];
     expect(entry).toMatchObject({ status: "released" });
     expect(entry?.lifecycle).toBeUndefined();
@@ -1983,49 +1991,43 @@ describe("mission service", () => {
   });
 
   test("lifecycle rechecks mission status before writing worker state", async () => {
-    const { service, store, git, notifications } = await harness();
+    let injectPause!: () => Promise<void>;
+    let lifecycleStarted = false;
+    const { service, store, git, notifications } = await harness({
+      storeOptions: {
+        openLockFile: async (path, flags) => {
+          // Pause through the public service after lifecycle's initial read but before its
+          // transaction acquires the external lock-file boundary and rechecks mission status.
+          if (lifecycleStarted) await injectPause();
+          return open(path, flags);
+        },
+      },
+    });
     await plan(service);
     const spawned = await service.spawn({ missionID: "t1" });
     if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
     const workerSessionID = spawned.data.sessionID;
-    const originalUpdateState = store.updateState.bind(store);
-    const originalTransaction = store.transaction.bind(store);
     let injected = false;
-    let lifecycleCall = false;
-    const injectPause = async () => {
+    injectPause = async () => {
       if (injected) return;
       injected = true;
-      await originalTransaction(async (tx) => {
-        const mission = await tx.readMission("t1");
-        if (mission) await tx.writeMission({ ...mission, status: "paused", updatedAt: "2026-01-01T00:00:00.000Z" });
-      });
-    };
-    store.updateState = async (mutate, event) => {
-      if (event?.type === "session-lifecycle") await injectPause();
-      return originalUpdateState(mutate, event);
-    };
-    store.transaction = async (run, event) => {
-      if (lifecycleCall && !injected) await injectPause();
-      return originalTransaction(run, event);
+      expect(await service.pause({ missionID: "t1" })).toMatchObject({ ok: true });
     };
 
-    let result: Awaited<ReturnType<MissionService["lifecycle"]>>;
-    try {
-      lifecycleCall = true;
-      result = await service.lifecycle({ sessionID: workerSessionID, state: "idle" });
-    } finally {
-      lifecycleCall = false;
-      store.updateState = originalUpdateState;
-      store.transaction = originalTransaction;
-    }
+    lifecycleStarted = true;
+    const result = await service.lifecycle({ sessionID: workerSessionID, state: "idle" });
 
     expect(result).toMatchObject({ ok: true });
     expect(injected).toBe(true);
+    expect(await store.readMission("t1")).toMatchObject({ status: "paused" });
     const entry = (await store.readState())?.roster[workerSessionID];
-    expect(entry?.lifecycle).not.toBe("idle-without-complete");
+    expect(entry).toMatchObject({ status: "released", lifecycle: "paused" });
     expect(notifications.some((text) => text.includes("idle-without-complete"))).toBe(false);
+    const entries = await readLog(store);
+    const pauseIndex = entries.findIndex((entry) => entry.type === "mission-paused");
+    expect(pauseIndex).toBeGreaterThanOrEqual(0);
     expect(
-      (await readLog(store)).some(
+      entries.slice(pauseIndex + 1).some(
         (entry) => entry.type === "session-lifecycle" && entry.lifecycle === "idle-without-complete",
       ),
     ).toBe(false);
@@ -2277,7 +2279,7 @@ describe("mission service", () => {
     expect(verdict.ok).toBe(true);
     const second = await service.requestReview({ missionID: "t1" });
     expect(second).toMatchObject({ ok: false, reason: "rework-limit" });
-    expect(completed.tip).toBeTruthy();
+    expect(completed.tip).toBe("tip:t1");
   });
 
   test("mission status lists deps and steering reaches the worker", async () => {
@@ -2290,7 +2292,12 @@ describe("mission service", () => {
     expect(summary.ok).toBe(true);
     if (!summary.ok) return;
     const list = summary.data as Array<{ id: string; deps: string[] }>;
-    expect(list.find((mission) => mission.id === "t1")).toBeTruthy();
+    expect(list).toMatchObject([
+      { id: "t1", deps: [] },
+      { id: "t2", deps: ["t1"] },
+      { id: "t3", deps: ["t1"] },
+      { id: "t4", deps: ["t1", "t2", "t3"] },
+    ]);
 
     const steer = await service.mission({ missionID: "t1", action: "steer", text: "please add a test" });
     expect(steer.ok).toBe(true);
@@ -2298,7 +2305,7 @@ describe("mission service", () => {
   });
 
   test("lifecycle records death diagnostics for failed and interrupted sessions and truncates reason", async () => {
-    const { service, store } = await harness();
+    const { service, store } = await harness({ now: () => new Date(FIXED_NOW) });
     await plan(service);
     const first = await service.spawn({ missionID: "t1" });
     const second = await service.spawn({ missionID: "t2" });
@@ -2317,7 +2324,7 @@ describe("mission service", () => {
       lifecycleDetail: long,
       deathStatus: "failed",
     });
-    expect(roster?.[first.data.sessionID]?.diedAt).toBeTruthy();
+    expect(roster?.[first.data.sessionID]?.diedAt).toBe(FIXED_ISO);
     expect(roster?.[first.data.sessionID]?.deathReason).toHaveLength(500);
     expect(roster?.[second.data.sessionID]).toMatchObject({
       status: "released",
@@ -2325,21 +2332,21 @@ describe("mission service", () => {
       deathStatus: "interrupted",
       deathReason: "shutdown",
     });
-    expect(roster?.[second.data.sessionID]?.diedAt).toBeTruthy();
+    expect(roster?.[second.data.sessionID]?.diedAt).toBe(FIXED_ISO);
     expect(roster?.[third.data.sessionID]).toMatchObject({ status: "released", lifecycle: "idle-without-complete" });
     expect(roster?.[third.data.sessionID]?.diedAt).toBeUndefined();
     expect(roster?.[third.data.sessionID]?.deathStatus).toBeUndefined();
   });
 
   test("resume, steer, and reactivation clear death diagnostics from the worker roster", async () => {
-    const { service, store, git, sessions } = await harness();
+    const { service, store, git, sessions } = await harness({ now: () => new Date(FIXED_NOW) });
     await plan(service);
     const spawned = await service.spawn({ missionID: "t1" });
     if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
     const workerID = spawned.data.sessionID;
 
     await service.lifecycle({ sessionID: workerID, state: "failed", detail: "boom" });
-    expect((await store.readState())?.roster[workerID]?.diedAt).toBeTruthy();
+    expect((await store.readState())?.roster[workerID]?.diedAt).toBe(FIXED_ISO);
 
     sessions.live.set(workerID, false);
     expect(await service.mission({ missionID: "t1", action: "resume" })).toMatchObject({ ok: true });
@@ -2402,7 +2409,7 @@ describe("mission service", () => {
   });
 
   test("reconcile confirms a worker gap on the second tick and records autoWake", async () => {
-    const { service, store, sessions, notifications } = await harness();
+    const { service, store, sessions, notifications } = await harness({ now: () => new Date(FIXED_NOW) });
     await plan(service);
     const spawned = await service.spawn({ missionID: "t1" });
     if (!spawned.ok || !spawned.data) throw new Error("spawn failed");
@@ -2424,7 +2431,7 @@ describe("mission service", () => {
     expect(notifications[0]).toContain("TowerMission");
     const state = await store.readState();
     expect(state?.autoWake?.consecutive).toBe(1);
-    expect(state?.autoWake?.lastWakeAt).toBeTruthy();
+    expect(state?.autoWake?.lastWakeAt).toBe(FIXED_ISO);
     const log = await readFile(store.paths.log, "utf8");
     expect(log).toContain('"type":"auto-wake"');
   });
@@ -2544,7 +2551,7 @@ describe("mission service", () => {
   });
 
   test("progress operations clear autoWake counters and backoff", async () => {
-    const { service, store, sessions } = await harness();
+    const { service, store, sessions } = await harness({ now: () => new Date(FIXED_NOW) });
     await plan(service);
     const spawned = await service.spawn({ missionID: "t1" });
     if (!spawned.ok || !spawned.data) throw new Error("spawn failed");
@@ -2556,7 +2563,7 @@ describe("mission service", () => {
 
     let state = await store.readState();
     expect(state?.autoWake?.consecutive).toBe(1);
-    expect(state?.autoWake?.backoffUntil).toBeTruthy();
+    expect(state?.autoWake?.backoffUntil).toBe(new Date(FIXED_NOW + 60_000).toISOString());
     expect(state?.autoWake?.backoffFailures).toBe(1);
 
     const planned = await service.plan({
@@ -2569,7 +2576,7 @@ describe("mission service", () => {
     expect(state?.autoWake?.backoffUntil).toBeUndefined();
     expect(state?.autoWake?.backoffKind).toBeUndefined();
     expect(state?.autoWake?.backoffFailures).toBeUndefined();
-    expect(state?.autoWake?.lastWakeAt).toBeTruthy();
+    expect(state?.autoWake?.lastWakeAt).toBe(FIXED_ISO);
   });
 
   test("owner execution success clears autoWake backoff but worker success does not", async () => {
@@ -3021,7 +3028,7 @@ describe("mission service", () => {
   });
 
   test("lifecycle records death diagnostics for a blocked mission worker", async () => {
-    const { service, store, git, sessions } = await harness();
+    const { service, store, git, sessions } = await harness({ now: () => new Date(FIXED_NOW) });
     await plan(service);
     const spawned = await service.spawn({ missionID: "t1" });
     if (!spawned.ok || !spawned.data) throw new Error("spawn failed");
@@ -3035,8 +3042,7 @@ describe("mission service", () => {
       ok: true,
     });
     const entry = (await store.readState())?.roster[workerID];
-    expect(entry).toMatchObject({ deathStatus: "failed", deathReason: "blocked boom" });
-    expect(entry?.diedAt).toBeTruthy();
+    expect(entry).toMatchObject({ deathStatus: "failed", deathReason: "blocked boom", diedAt: FIXED_ISO });
 
     sessions.live.set("ses_tower", false);
     const mode = createTowerMode({ store, git, isSessionActive: async () => false });
@@ -3455,7 +3461,8 @@ describe("mission service", () => {
 
     expect(await service.merge({ missionID: "t1" })).toMatchObject({ ok: false, reason: "merge-conflict" });
     expect(git.abortedMerges).toBe(1);
-    expect(sessions.prompts.length).toBeGreaterThan(promptsBefore);
+    expect(sessions.prompts.length).toBe(promptsBefore + 1);
+    expect(sessions.prompts.at(-1)).toMatchObject({ sessionID: spawned.sessionID });
     expect(sessions.prompts.at(-1)?.text).toContain("Merge conflict");
     const mission = (await store.readMission("t1")) as Mission;
     expect(mission.status).toBe("blocked");
@@ -3742,7 +3749,7 @@ describe("mission service", () => {
   });
 
   test("rebase records a waiver and keeps the old clean review valid for merge", async () => {
-    const { service, store, git } = await harness();
+    const { service, store, git } = await harness({ now: () => new Date(FIXED_NOW) });
     await plan(service);
     const { spawned } = await reviewedMission(service, store, git);
     git.ancestor = false;
@@ -3751,10 +3758,11 @@ describe("mission service", () => {
     expect(result.ok).toBe(true);
     const mission = (await store.readMission("t1")) as Mission;
     expect(mission.completionTip).toBe("rebase-tip");
-    expect(mission.lastRebaseAt).toBeTruthy();
+    expect(mission.lastRebaseAt).toBe(FIXED_ISO);
     expect(mission.rebaseWaivers).toEqual([{ fromCommit: "tip:t1", toCommit: "rebase-tip" }]);
     expect(await store.readReview("t1")).toMatchObject({ status: "clean", merge: "merge", tip: "tip:t1" });
-    expect(spawned.worktree).toBeTruthy();
+    expect(spawned.worktree).toBeDefined();
+    expect(mission.worktree).toBe(spawned.worktree);
 
     git.ancestor = true;
     const merged = await service.merge({ missionID: "t1" });
@@ -3956,7 +3964,8 @@ describe("mission service", () => {
 
     expect(await service.rebase({ missionID: "t1" })).toMatchObject({ ok: false, reason: "rebase-conflict" });
     expect(git.abortedRebases).toBe(1);
-    expect(sessions.prompts.length).toBeGreaterThan(promptsBefore);
+    expect(sessions.prompts.length).toBe(promptsBefore + 1);
+    expect(sessions.prompts.at(-1)).toMatchObject({ sessionID: spawned.sessionID });
     expect(sessions.prompts.at(-1)?.text).toContain("Rebase conflict");
     const mission = (await store.readMission("t1")) as Mission;
     expect(mission.status).toBe("blocked");
@@ -4193,7 +4202,7 @@ describe("mission service", () => {
   });
 
   test("final reviewer failure records death diagnostics and reconcile died gap", async () => {
-    const { service, store, git, sessions, notifications } = await harness();
+    const { service, store, git, sessions, notifications } = await harness({ now: () => new Date(FIXED_NOW) });
     await service.plan({
       missions: [{ id: "m1", title: "mission one", scope: ["src/one.ts"], tasks: ["implement one"] }],
     });
@@ -4227,7 +4236,7 @@ describe("mission service", () => {
       deathStatus: "failed",
       deathReason: "final boom",
     });
-    expect(entry?.diedAt).toBeTruthy();
+    expect(entry?.diedAt).toBe(FIXED_ISO);
     expect(entry?.expectedInterrupt).toBeUndefined();
 
     const mode = createTowerMode({ store, git, isSessionActive: async () => false });
@@ -4920,7 +4929,7 @@ describe("mission service", () => {
   });
 
   test("spawn re-dispatch clears old owner death diagnostics and reconcile gaps", async () => {
-    const { service, store, git, sessions } = await harness();
+    const { service, store, git, sessions } = await harness({ now: () => new Date(FIXED_NOW) });
     await plan(service);
     const oldOwner = "ses_old";
     await store.transaction(async (tx) => {
@@ -4931,7 +4940,7 @@ describe("mission service", () => {
     expect(
       await service.lifecycle({ sessionID: oldOwner, state: "failed", detail: "blocked boom" }),
     ).toMatchObject({ ok: true });
-    expect((await store.readState())?.roster[oldOwner]?.diedAt).toBeTruthy();
+    expect((await store.readState())?.roster[oldOwner]?.diedAt).toBe(FIXED_ISO);
 
     const second = await service.spawn({ missionID: "t1" });
     expect(second.ok).toBe(true);

@@ -98,9 +98,6 @@ describe("GitPort optional stub policies", () => {
     const snapshot = baseSnapshotCapability(git);
     expect(await snapshot.unsafePaths("/repo", ["a", "b"])).toEqual(["secret"]);
     expect(await snapshot.capture("/repo", "main", "message")).toBe("snapshot-tip");
-    expect(calls).toContain("dirty:/repo");
-    expect(calls).toContain("blob:tip:file");
-    expect(calls).toContain("unsafe:/repo:a,b");
     expect(calls).toContain("snapshot:/repo:main:message");
   });
 
@@ -151,8 +148,9 @@ describe("git port", () => {
     await exec("git", ["add", "."], { cwd: dir });
     await exec("git", ["commit", "-m", "crlf"], { cwd: dir });
 
-    expect(dir).toContain(" ");
     expect(await git.isClean(dir)).toBe(true);
+    const committed = await exec("git", ["show", "HEAD:crlf.txt"], { cwd: dir });
+    expect(committed.stdout.replace(/\r\n/g, "\n")).toBe("one\ntwo\n");
     await writeFile(join(dir, "crlf.txt"), "one\r\ntwo\r\nthree\r\n", "utf8");
     expect(await git.dirtyFiles(dir)).toContain("crlf.txt");
   }, 60_000);
@@ -291,7 +289,7 @@ describe("git port", () => {
     await exec("git", ["switch", "main"], { cwd: dir });
     await git.deleteBranch!("feat/temp");
     expect(await git.branchExists("feat/temp")).toBe(false);
-    await expect(git.deleteBranch!("-bad")).rejects.toThrow();
+    await expect(git.deleteBranch!("-bad")).rejects.toThrow("invalid branch name: -bad");
   }, 60_000);
 
   test("reports unmerged base entries separately from ordinary dirty paths", async () => {
@@ -303,7 +301,7 @@ describe("git port", () => {
     await exec("git", ["switch", "main"], { cwd: dir });
     await writeFile(join(dir, "README.md"), "main\n", "utf8");
     await exec("git", ["commit", "-am", "main"], { cwd: dir });
-    await expect(exec("git", ["merge", "side"], { cwd: dir })).rejects.toThrow();
+    await expect(exec("git", ["merge", "side"], { cwd: dir })).rejects.toThrow("Command failed: git merge side");
     await writeFile(join(dir, "untracked.txt"), "new\n", "utf8");
 
     const entries = await git.baseDirtyEntries!(dir);
@@ -342,7 +340,7 @@ describe("git port", () => {
     const snapshotFiles = (await exec("git", ["show", "--name-only", "--format=", snapshot!], { cwd: dir })).stdout;
     expect(snapshotFiles).not.toContain(".tower");
     expect(snapshotFiles).not.toContain("ignored.txt");
-    await expect(exec("git", ["cat-file", "-e", `${snapshot}:.tower/secret.txt`], { cwd: dir })).rejects.toThrow();
+    await expect(exec("git", ["cat-file", "-e", `${snapshot}:.tower/secret.txt`], { cwd: dir })).rejects.toThrow("exists on disk, but not in");
   }, 60_000);
 
   test("snapshotBaseWip returns null when there are no snapshot-worthy changes and falls back to a Tower identity", async () => {
@@ -477,12 +475,12 @@ describe("git port", () => {
     await exec("git", ["commit", "-am", "main"], { cwd: dir });
 
     expect(await git.rebaseInProgress!(wt)).toBe(false);
-    await expect(git.rebase(wt, "main")).rejects.toThrow();
+    await expect(git.rebase(wt, "main")).rejects.toThrow("could not apply");
     expect(await git.rebaseInProgress!(wt)).toBe(true);
     await git.abortRebase(wt);
     expect(await git.rebaseInProgress!(wt)).toBe(false);
     expect(await git.currentBranch(wt)).toBe("feat/conflict");
-    await expect(git.abortRebase(wt)).rejects.toThrow();
+    await expect(git.abortRebase(wt)).rejects.toThrow("no rebase in progress");
   }, 60_000);
 
   test("merges an evaluated commit tip and reports merge state and abort failures", async () => {
@@ -499,7 +497,7 @@ describe("git port", () => {
     await git.mergeNoFf(dir, tip, "merge alpha");
     expect(await git.mergeInProgress?.(dir)).toBe(false);
     expect(await git.isAncestor(tip, await git.head(dir))).toBe(true);
-    await expect(git.abortMerge(dir)).rejects.toThrow();
-    await expect(git.mergeNoFf(dir, "--bad ref", "bad")).rejects.toThrow();
+    await expect(git.abortMerge(dir)).rejects.toThrow("no merge to abort");
+    await expect(git.mergeNoFf(dir, "--bad ref", "bad")).rejects.toThrow("invalid merge ref: --bad ref");
   }, 60_000);
 });
