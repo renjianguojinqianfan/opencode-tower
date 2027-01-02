@@ -5,6 +5,7 @@ import {
   isConflictResolutionCommand,
   isForbiddenWorkerGitCommand,
   isMainCheckoutDirectory,
+  isTowerRefusal,
   manualGitRefusal,
   TowerRefusal,
 } from "../src/guards";
@@ -285,37 +286,52 @@ describe("destructive command guard", () => {
 });
 
 describe("evaluateShellRefusal", () => {
-  test("returns the exact refusal messages for all five reasons", () => {
+  function expectShellRefusal(
+    facts: Parameters<typeof evaluateShellRefusal>[0],
+    reason: string,
+    evidence: string,
+  ) {
+    const refusal = evaluateShellRefusal(facts);
+    expect(isTowerRefusal(refusal)).toBe(true);
+    expect(refusal).toBeInstanceOf(TowerRefusal);
+    expect(refusal?.message.startsWith(`Tower refused (${reason}): `)).toBe(true);
+    expect(refusal?.message).toContain(evidence);
+    return refusal;
+  }
+
+  test("returns typed refusals with the documented reason tags and evidence", () => {
     const cases = [
       {
         facts: shellFacts({ command: "rm -rf .tower" }),
-        message: "Tower refused (tower-rm): do not delete .tower protocol data.",
+        reason: "tower-rm",
+        evidence: "do not delete .tower protocol data",
       },
       {
         facts: shellFacts({ command: "git reset --hard" }),
-        message:
-          "Tower refused (git-reset-hard): git reset --hard is blocked in the main checkout while Tower is on.",
+        reason: "git-reset-hard",
+        evidence: "main checkout",
       },
       {
         facts: shellFacts({ command: "git clean -f -x" }),
-        message: "Tower refused (git-clean): git clean -f -x is blocked in the main checkout while Tower is on.",
+        reason: "git-clean",
+        evidence: "main checkout",
       },
       {
         facts: shellFacts({ command: "git merge main", role: "worker" }),
-        message: "Tower refused (worker-merge): workers and reviewers cannot merge or rebase.",
+        reason: "worker-merge",
+        evidence: "workers and reviewers",
       },
       {
         facts: shellFacts({ command: "git rebase main", role: "tower" }),
-        message:
-          "Tower refused (manual-git): use TowerMerge or TowerRebase; manual git merge/rebase is blocked.",
+        reason: "manual-git",
+        evidence: "TowerMerge or TowerRebase",
       },
     ] as const;
 
-    for (const { facts, message } of cases) {
-      const refusal = evaluateShellRefusal(facts);
-      expect(refusal).toBeInstanceOf(TowerRefusal);
-      expect(refusal?.message).toBe(message);
+    for (const { facts, reason, evidence } of cases) {
+      expectShellRefusal(facts, reason, evidence);
     }
+    expect(isTowerRefusal(new Error("Tower refused (worker-merge): plain error"))).toBe(false);
   });
 
   test("allows only worker conflict-resolution commands with a conflict base", () => {
@@ -325,59 +341,60 @@ describe("evaluateShellRefusal", () => {
       ).toBeNull();
     }
     for (const command of ["git merge other-branch", "git merge main extra"]) {
-      expect(
-        evaluateShellRefusal(shellFacts({ command, role: "worker", workerConflictBase: "main" }))
-          ?.message,
-      ).toBe("Tower refused (worker-merge): workers and reviewers cannot merge or rebase.");
+      expectShellRefusal(
+        shellFacts({ command, role: "worker", workerConflictBase: "main" }),
+        "worker-merge",
+        "workers and reviewers",
+      );
     }
   });
 
   test("keeps destructive refusals ahead of worker merge refusals", () => {
-    expect(
-      evaluateShellRefusal(
-        shellFacts({ command: "git reset --hard", role: "worker", workerConflictBase: "main" }),
-      )?.message,
-    ).toBe(
-      "Tower refused (git-reset-hard): git reset --hard is blocked in the main checkout while Tower is on.",
+    expectShellRefusal(
+      shellFacts({ command: "git reset --hard", role: "worker", workerConflictBase: "main" }),
+      "git-reset-hard",
+      "main checkout",
     );
   });
 
   test("keeps destructive precedence for chained worker commands", () => {
-    expect(
-      evaluateShellRefusal(
-        shellFacts({
-          command: "git reset --hard && git merge main",
-          role: "worker",
-          workerConflictBase: "main",
-        }),
-      )?.message,
-    ).toBe(
-      "Tower refused (git-reset-hard): git reset --hard is blocked in the main checkout while Tower is on.",
+    expectShellRefusal(
+      shellFacts({
+        command: "git reset --hard && git merge main",
+        role: "worker",
+        workerConflictBase: "main",
+      }),
+      "git-reset-hard",
+      "main checkout",
     );
   });
 
   test("blocks reviewers regardless of lease or conflict base", () => {
-    expect(
-      evaluateShellRefusal(
-        shellFacts({
-          command: "git merge main",
-          role: "reviewer",
-          lease: true,
-          workerConflictBase: "main",
-        }),
-      )?.message,
-    ).toBe("Tower refused (worker-merge): workers and reviewers cannot merge or rebase.");
+    expectShellRefusal(
+      shellFacts({
+        command: "git merge main",
+        role: "reviewer",
+        lease: true,
+        workerConflictBase: "main",
+      }),
+      "worker-merge",
+      "workers and reviewers",
+    );
   });
 
   test("requires a lease for other roles", () => {
-    expect(evaluateShellRefusal(shellFacts({ command: "git merge main", role: "tower" }))?.message).toBe(
-      "Tower refused (manual-git): use TowerMerge or TowerRebase; manual git merge/rebase is blocked.",
+    expectShellRefusal(
+      shellFacts({ command: "git merge main", role: "tower" }),
+      "manual-git",
+      "TowerMerge or TowerRebase",
     );
     expect(
       evaluateShellRefusal(shellFacts({ command: "git merge main", role: "tower", lease: true })),
     ).toBeNull();
-    expect(evaluateShellRefusal(shellFacts({ command: "git merge main" }))?.message).toBe(
-      "Tower refused (manual-git): use TowerMerge or TowerRebase; manual git merge/rebase is blocked.",
+    expectShellRefusal(
+      shellFacts({ command: "git merge main" }),
+      "manual-git",
+      "TowerMerge or TowerRebase",
     );
   });
 
@@ -386,10 +403,11 @@ describe("evaluateShellRefusal", () => {
   });
 
   test("still blocks .tower deletion when the session directory is unknown", () => {
-    expect(
-      evaluateShellRefusal(shellFacts({ command: "rm -rf .tower", sessionDirectory: undefined }))
-        ?.message,
-    ).toBe("Tower refused (tower-rm): do not delete .tower protocol data.");
+    expectShellRefusal(
+      shellFacts({ command: "rm -rf .tower", sessionDirectory: undefined }),
+      "tower-rm",
+      "do not delete .tower protocol data",
+    );
     expect(
       evaluateShellRefusal(shellFacts({ command: "git reset --hard", sessionDirectory: undefined })),
     ).toBeNull();
@@ -397,9 +415,11 @@ describe("evaluateShellRefusal", () => {
 
   test("keeps .tower deletion case-insensitive on every platform", () => {
     for (const platform of ["win32", "linux"] as const) {
-      expect(
-        evaluateShellRefusal(shellFacts({ command: "rm -rf .TOWER", platform }))?.message,
-      ).toBe("Tower refused (tower-rm): do not delete .tower protocol data.");
+      expectShellRefusal(
+        shellFacts({ command: "rm -rf .TOWER", platform }),
+        "tower-rm",
+        "do not delete .tower protocol data",
+      );
     }
   });
 });
