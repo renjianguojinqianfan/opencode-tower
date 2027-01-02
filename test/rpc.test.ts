@@ -1,14 +1,10 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { join } from "node:path";
-import { API } from "typescript/sync";
 import { collectAgentsSnapshot } from "../src/agent-cards";
 import { TowerRpc } from "../src/rpc";
 import { collectModuleSpecifiers, validateSchema } from "./helpers";
-
-const ts = new API();
-afterAll(() => ts.close());
 
 describe("TowerRpc contract", () => {
   test("exposes exactly one read-only snapshot method with declared schema and no events", () => {
@@ -87,7 +83,7 @@ describe("TowerRpc contract", () => {
 
   test("src/rpc.ts imports only public read-only dependencies", () => {
     const source = readFileSync(join(import.meta.dir, "..", "src", "rpc.ts"), "utf8");
-    const specifiers = collectModuleSpecifiers(ts, source, "rpc.ts");
+    const specifiers = collectModuleSpecifiers(source, "rpc.ts");
     expect(specifiers.length).toBeGreaterThan(0);
     const forbidden = specifiers.filter((specifier) =>
       specifier.startsWith("node:") ||

@@ -1,17 +1,17 @@
-import {
-  isCallExpression,
-  isExportDeclaration,
-  isExternalModuleReference,
-  isIdentifier,
-  isImportDeclaration,
-  isImportEqualsDeclaration,
-  isImportTypeNode,
-  isLiteralTypeNode,
-  isStringLiteral,
-  SyntaxKind,
-  type Node,
-} from "typescript/ast";
-import type { API } from "typescript/sync";
+import { parse } from "@babel/parser";
+import type { Node } from "@babel/types";
+
+const AST_METADATA = new Set(["loc", "start", "end", "extra", "leadingComments", "innerComments", "trailingComments"]);
+
+export function walkAst(node: unknown, visit: (node: Node) => void): void {
+  if (node === null || typeof node !== "object" || !("type" in node) || typeof node.type !== "string") return;
+  visit(node as Node);
+  for (const [key, value] of Object.entries(node)) {
+    if (AST_METADATA.has(key)) continue;
+    if (Array.isArray(value)) value.forEach((child) => walkAst(child, visit));
+    else walkAst(value, visit);
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -90,50 +90,36 @@ export function validateSchema(schema: unknown, value: unknown, path = "$"): str
   return errors;
 }
 
+function stringLiteralValue(node: Node | null | undefined): string | undefined {
+  return node?.type === "StringLiteral" ? node.value : undefined;
+}
+
 function moduleSpecifier(node: Node): string | undefined {
-  if ((isImportDeclaration(node) || isExportDeclaration(node)) && node.moduleSpecifier && isStringLiteral(node.moduleSpecifier)) {
-    return node.moduleSpecifier.text;
+  if (node.type === "ImportDeclaration") return stringLiteralValue(node.source);
+  if (node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") {
+    return stringLiteralValue(node.source);
   }
-  if (
-    isImportEqualsDeclaration(node) &&
-    isExternalModuleReference(node.moduleReference) &&
-    node.moduleReference.expression &&
-    isStringLiteral(node.moduleReference.expression)
-  ) {
-    return node.moduleReference.expression.text;
+  if (node.type === "TSImportEqualsDeclaration" && node.moduleReference.type === "TSExternalModuleReference") {
+    return stringLiteralValue(node.moduleReference.expression);
   }
-  if (
-    isImportTypeNode(node) &&
-    node.argument &&
-    isLiteralTypeNode(node.argument) &&
-    isStringLiteral(node.argument.literal)
-  ) {
-    return node.argument.literal.text;
+  if (node.type === "TSImportType") return stringLiteralValue(node.argument);
+  if (node.type === "CallExpression") {
+    const argument = stringLiteralValue(node.arguments[0]);
+    if (argument !== undefined && (
+      (node.callee.type === "Identifier" && node.callee.name === "require") ||
+      node.callee.type === "Import"
+    )) return argument;
   }
-  if (isCallExpression(node)) {
-    const expression = node.expression;
-    const argument = node.arguments[0];
-    if (expression && argument && isStringLiteral(argument)) {
-      const isDynamicImport = expression.kind === SyntaxKind.ImportKeyword;
-      const isRequire = isIdentifier(expression) && expression.text === "require";
-      if (isDynamicImport || isRequire) return argument.text;
-    }
-  }
+  if (node.type === "ImportExpression") return stringLiteralValue(node.source);
   return undefined;
 }
 
-export function collectModuleSpecifiers(ts: API, source: string, fileName = "module.ts"): string[] {
-  const retained = ts.createSourceFile(fileName, source);
-  try {
-    const specifiers: string[] = [];
-    const visit = (node: Node): void => {
-      const specifier = moduleSpecifier(node);
-      if (specifier !== undefined) specifiers.push(specifier);
-      node.forEachChild(visit);
-    };
-    retained.sourceFile.forEachChild(visit);
-    return specifiers;
-  } finally {
-    retained.dispose();
-  }
+export function collectModuleSpecifiers(source: string, fileName = "module.ts"): string[] {
+  const ast = parse(source, { sourceType: "module", sourceFilename: fileName, plugins: ["typescript", "jsx"] });
+  const specifiers: string[] = [];
+  walkAst(ast.program, (node) => {
+    const specifier = moduleSpecifier(node);
+    if (specifier !== undefined) specifiers.push(specifier);
+  });
+  return specifiers;
 }

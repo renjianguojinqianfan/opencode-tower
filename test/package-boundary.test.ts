@@ -1,34 +1,12 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { join } from "node:path";
-import {
-  isBindingElement,
-  isCallExpression,
-  isClassDeclaration,
-  isExportAssignment,
-  isFunctionDeclaration,
-  isGetAccessorDeclaration,
-  isIdentifier,
-  isImportDeclaration,
-  isJsxAttribute,
-  isMethodDeclaration,
-  isParenthesizedExpression,
-  isPropertyAccessExpression,
-  isPropertyAssignment,
-  isSetAccessorDeclaration,
-  isShorthandPropertyAssignment,
-  isStringLiteral,
-  isVariableDeclaration,
-  SyntaxKind,
-  type Node,
-} from "typescript/ast";
-import { API } from "typescript/sync";
-import { collectModuleSpecifiers } from "./helpers";
+import { parse } from "@babel/parser";
+import type { Node } from "@babel/types";
+import { collectModuleSpecifiers, walkAst } from "./helpers";
 
 const ROOT = join(import.meta.dir, "..");
-const ts = new API();
-afterAll(() => ts.close());
 
 function listTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -54,33 +32,26 @@ function parseFlatToml(text: string): Record<string, unknown> {
 }
 
 function walkSource(source: string, visit: (node: Node) => void, fileName = "module.ts"): void {
-  const retained = ts.createSourceFile(fileName, source);
-  try {
-    const walk = (node: Node): void => {
-      visit(node);
-      node.forEachChild(walk);
-    };
-    retained.sourceFile.forEachChild(walk);
-  } finally {
-    retained.dispose();
-  }
+  const ast = parse(source, { sourceType: "module", sourceFilename: fileName, plugins: ["typescript", "jsx"] });
+  walkAst(ast.program, visit);
 }
 
 function forbiddenKimiCodeSpecifiers(source: string): string[] {
-  return collectModuleSpecifiers(ts, source).filter((specifier) => /(^|[/\\])kimi-code(?:[/\\]|$)/.test(specifier));
+  return collectModuleSpecifiers(source).filter((specifier) => /(^|[/\\])kimi-code(?:[/\\]|$)/.test(specifier));
 }
 
 function unwrapParentheses(node: Node): Node {
-  while (isParenthesizedExpression(node)) node = node.expression;
+  while (node.type === "ParenthesizedExpression") node = node.expression;
   return node;
 }
 
 function isDefineWindowCall(node: Node, pluginImports: ReadonlySet<string>): boolean {
-  if (!isCallExpression(node) || !isPropertyAccessExpression(node.expression)) return false;
-  const callee = node.expression;
-  return callee.name.text === "defineWindow" &&
-    isIdentifier(callee.expression) &&
-    pluginImports.has(callee.expression.text);
+  if (node.type !== "CallExpression" || node.callee.type !== "MemberExpression") return false;
+  const callee = node.callee;
+  return callee.property.type === "Identifier" &&
+    callee.property.name === "defineWindow" &&
+    callee.object.type === "Identifier" &&
+    pluginImports.has(callee.object.name);
 }
 
 function defaultWindowExport(source: string): { hasDefaultExport: boolean; defineWindow: boolean } {
@@ -89,32 +60,24 @@ function defaultWindowExport(source: string): { hasDefaultExport: boolean; defin
   let hasDefaultExport = false;
   let defineWindow = false;
   walkSource(source, (node) => {
-    if (
-      isImportDeclaration(node) &&
-      isStringLiteral(node.moduleSpecifier) &&
-      node.moduleSpecifier.text === "@opencode/plugin"
-    ) {
-      const importName = node.importClause?.name;
-      if (importName && isIdentifier(importName)) pluginImports.add(importName.text);
+    if (node.type === "ImportDeclaration" && node.source.value === "@opencode/plugin") {
+      for (const specifier of node.specifiers) {
+        if (specifier.type === "ImportDefaultSpecifier") pluginImports.add(specifier.local.name);
+      }
     }
     if (
-      isVariableDeclaration(node) &&
-      isIdentifier(node.name) &&
-      node.initializer
+      node.type === "VariableDeclarator" &&
+      node.id.type === "Identifier" &&
+      node.init !== null && node.init !== undefined &&
+      isDefineWindowCall(unwrapParentheses(node.init), pluginImports)
     ) {
-      const initializer = unwrapParentheses(node.initializer);
-      if (isDefineWindowCall(initializer, pluginImports)) windowBindings.add(node.name.text);
+      windowBindings.add(node.id.name);
     }
-    if (isExportAssignment(node) && !node.isExportEquals) {
+    if (node.type === "ExportDefaultDeclaration") {
       hasDefaultExport = true;
-      const expression = unwrapParentheses(node.expression);
+      const expression = unwrapParentheses(node.declaration);
       defineWindow = isDefineWindowCall(expression, pluginImports) ||
-        (isIdentifier(expression) && windowBindings.has(expression.text));
-    } else if (
-      (isFunctionDeclaration(node) || isClassDeclaration(node)) &&
-      node.modifiers?.some((modifier) => modifier.kind === SyntaxKind.DefaultKeyword)
-    ) {
-      hasDefaultExport = true;
+        (expression.type === "Identifier" && windowBindings.has(expression.name));
     }
   });
   return { hasDefaultExport, defineWindow };
@@ -134,42 +97,39 @@ function forbiddenGuiSpecifier(specifier: string): boolean {
 
 function hasForbiddenName(node: Node, name: string): boolean {
   if (
-    isPropertyAssignment(node) ||
-    isMethodDeclaration(node) ||
-    isGetAccessorDeclaration(node) ||
-    isSetAccessorDeclaration(node) ||
-    isShorthandPropertyAssignment(node)
-  ) {
-    return isIdentifier(node.name) && node.name.text === name;
+    (node.type === "ObjectProperty" || node.type === "ObjectMethod" || node.type === "ClassMethod") &&
+    ((!node.computed && node.key.type === "Identifier" && node.key.name === name) ||
+      (node.key.type === "StringLiteral" && node.key.value === name))
+  ) return true;
+  if (node.type === "MemberExpression") {
+    return (!node.computed && node.property.type === "Identifier" && node.property.name === name) ||
+      (node.property.type === "StringLiteral" && node.property.value === name);
   }
-  if (isPropertyAccessExpression(node)) return node.name.text === name;
-  if (isJsxAttribute(node)) return isIdentifier(node.name) && node.name.text === name;
-  if (isBindingElement(node)) {
-    return (node.name !== undefined && isIdentifier(node.name) && node.name.text === name) ||
-      (node.propertyName !== undefined && isIdentifier(node.propertyName) && node.propertyName.text === name);
-  }
-  return false;
+  return node.type === "JSXAttribute" && node.name.type === "JSXIdentifier" && node.name.name === name;
 }
 
 function calledName(expression: Node): string | undefined {
-  if (isIdentifier(expression)) return expression.text;
-  if (isPropertyAccessExpression(expression)) return expression.name.text;
+  if (expression.type === "Identifier") return expression.name;
+  if (expression.type === "MemberExpression" && !expression.computed && expression.property.type === "Identifier") {
+    return expression.property.name;
+  }
   return undefined;
 }
 
 function forbiddenApis(source: string, fileName = "module.ts"): string[] {
   const forbidden: string[] = [];
   walkSource(source, (node) => {
-    if (isCallExpression(node)) {
-      const name = calledName(node.expression);
+    if (node.type === "CallExpression") {
+      const name = calledName(node.callee);
       if (name === "setTimeout" || name === "setInterval") forbidden.push(name);
     }
     if (hasForbiddenName(node, "onClick")) forbidden.push("onClick");
     if (
-      isPropertyAccessExpression(node) &&
-      isIdentifier(node.expression) &&
-      node.expression.text === "Intl" &&
-      node.name.text === "DurationFormat"
+      node.type === "MemberExpression" &&
+      node.object.type === "Identifier" &&
+      node.object.name === "Intl" &&
+      node.property.type === "Identifier" &&
+      node.property.name === "DurationFormat"
     ) {
       forbidden.push("Intl.DurationFormat");
     }
@@ -198,7 +158,7 @@ describe("package and GUI boundaries", () => {
       '// import "kimi-code";',
       'const prose = "require(\\"kimi-code\\")";',
     ].join("\n");
-    expect(collectModuleSpecifiers(ts, source)).toEqual([
+    expect(collectModuleSpecifiers(source)).toEqual([
       "node:fs",
       "fs",
       "@opencode/server",
@@ -207,7 +167,7 @@ describe("package and GUI boundaries", () => {
       "util",
       "node:os",
     ]);
-    expect(collectModuleSpecifiers(ts, 'const prose = "kimi-code"; // import "node:fs";')).toEqual([]);
+    expect(collectModuleSpecifiers('const prose = "kimi-code"; // import "node:fs";')).toEqual([]);
 
     expect(forbiddenApis([
       "ui.col({ onClick: () => {} });",
@@ -330,7 +290,7 @@ describe("package and GUI boundaries", () => {
 
     for (const file of files) {
       const source = readFileSync(file, "utf8");
-      const fileSpecifiers = collectModuleSpecifiers(ts, source, file);
+      const fileSpecifiers = collectModuleSpecifiers(source, file);
       specifiers.push(...fileSpecifiers);
       expect(fileSpecifiers.filter(forbiddenGuiSpecifier)).toEqual([]);
 
