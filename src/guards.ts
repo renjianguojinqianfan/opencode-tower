@@ -1,4 +1,4 @@
-import { resolve, win32 } from "node:path";
+import { posix, win32 } from "node:path";
 import type { TowerRole } from "./roles";
 
 export class TowerRefusal extends Error {
@@ -40,31 +40,41 @@ function isWindowsAbsolutePath(path: string): boolean {
   return /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
 }
 
-function normalizeComparablePath(input: string): string {
-  if (process.platform !== "win32" && isWindowsAbsolutePath(input)) {
+function normalizeComparablePath(input: string, platform: NodeJS.Platform): string {
+  if (platform !== "win32" && isWindowsAbsolutePath(input)) {
     return win32.resolve(input).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   }
-  const resolvedPath = resolve(input).replace(/\\/g, "/").replace(/\/+$/, "");
-  const caseInsensitive = process.platform === "win32" || /^[A-Za-z]:\//.test(resolvedPath);
+  const path = platform === "win32" ? win32 : posix;
+  const resolvedPath = path.resolve(input).replace(/\\/g, "/").replace(/\/+$/, "");
+  const caseInsensitive = platform === "win32" || /^[A-Za-z]:\//.test(resolvedPath);
   return caseInsensitive ? resolvedPath.toLowerCase() : resolvedPath;
 }
 
-export function isMainCheckoutDirectory(directory: string, canonical: string): boolean {
-  const dir = normalizeComparablePath(directory);
-  const root = normalizeComparablePath(canonical);
+export function isMainCheckoutDirectory(
+  directory: string,
+  canonical: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const dir = normalizeComparablePath(directory, platform);
+  const root = normalizeComparablePath(canonical, platform);
   if (dir === root) return true;
   if (!dir.startsWith(`${root}/`)) return false;
   if (dir === `${root}/.tower/worktrees` || dir.startsWith(`${root}/.tower/worktrees/`)) return false;
   return true;
 }
 
-function resolveCommandPath(current: string | undefined, target: string): string | undefined {
+function resolveCommandPath(
+  current: string | undefined,
+  target: string,
+  platform: NodeJS.Platform,
+): string | undefined {
   if (target.startsWith("/") || isWindowsAbsolutePath(target)) return target;
   if (current === undefined) return undefined;
-  if (process.platform !== "win32" && isWindowsAbsolutePath(current)) {
+  if (platform !== "win32" && isWindowsAbsolutePath(current)) {
     return win32.resolve(current, target);
   }
-  return resolve(current, target);
+  const path = platform === "win32" ? win32 : posix;
+  return path.resolve(current, target);
 }
 
 function splitCommandSegments(command: string): string[] {
@@ -165,7 +175,11 @@ interface GitInvocation {
   targetDirectory?: string;
 }
 
-function gitInvocation(tokens: string[], currentDirectory: string | undefined): GitInvocation | null {
+function gitInvocation(
+  tokens: string[],
+  currentDirectory: string | undefined,
+  platform: NodeJS.Platform,
+): GitInvocation | null {
   const index = commandTokenIndex(tokens);
   const command = tokens[index];
   if (!command || tokenBasename(command) !== "git") return null;
@@ -176,23 +190,23 @@ function gitInvocation(tokens: string[], currentDirectory: string | undefined): 
     const token = tokens[cursor]!;
     if (token === "-C") {
       const value = tokens[cursor + 1];
-      if (value !== undefined) workingDirectory = resolveCommandPath(workingDirectory, value);
+      if (value !== undefined) workingDirectory = resolveCommandPath(workingDirectory, value, platform);
       cursor += 2;
       continue;
     }
     if (token.startsWith("-C") && token.length > 2) {
-      workingDirectory = resolveCommandPath(workingDirectory, token.slice(2));
+      workingDirectory = resolveCommandPath(workingDirectory, token.slice(2), platform);
       cursor += 1;
       continue;
     }
     if (token === "--work-tree") {
       const value = tokens[cursor + 1];
-      if (value !== undefined) workTree = resolveCommandPath(workingDirectory, value);
+      if (value !== undefined) workTree = resolveCommandPath(workingDirectory, value, platform);
       cursor += 2;
       continue;
     }
     if (token.startsWith("--work-tree=")) {
-      workTree = resolveCommandPath(workingDirectory, token.slice("--work-tree=".length));
+      workTree = resolveCommandPath(workingDirectory, token.slice("--work-tree=".length), platform);
       cursor += 1;
       continue;
     }
@@ -306,9 +320,15 @@ function resolveCdTarget(tokens: string[], commandIndex: number): string | undef
   return tokens[index];
 }
 
+interface DestructiveCommandOptions {
+  sessionDirectory?: string;
+  canonical: string;
+  platform: NodeJS.Platform;
+}
+
 function detectDestructiveCommandInternal(
   command: string,
-  options: { sessionDirectory?: string; canonical: string },
+  options: DestructiveCommandOptions,
   initialDirectory: string | undefined,
   sessionKnown: boolean,
   depth: number,
@@ -335,7 +355,7 @@ function detectDestructiveCommandInternal(
       currentDirectory =
         target === undefined || target === "-"
           ? undefined
-          : resolveCommandPath(currentDirectory, target);
+          : resolveCommandPath(currentDirectory, target, options.platform);
       continue;
     }
     const nested = nestedShellScript(tokens, commandIndex, base);
@@ -354,7 +374,7 @@ function detectDestructiveCommandInternal(
     }
     if (!sessionKnown) continue;
 
-    const invocation = gitInvocation(tokens, currentDirectory);
+    const invocation = gitInvocation(tokens, currentDirectory, options.platform);
     if (!invocation) {
       if (base === "git") {
         const fallback = rawDestructiveCommand(segment);
@@ -363,7 +383,10 @@ function detectDestructiveCommandInternal(
       continue;
     }
     const targetDirectory = invocation.targetDirectory;
-    if (targetDirectory === undefined || !isMainCheckoutDirectory(targetDirectory, options.canonical)) {
+    if (
+      targetDirectory === undefined ||
+      !isMainCheckoutDirectory(targetDirectory, options.canonical, options.platform)
+    ) {
       continue;
     }
     if (invocation.subcommand === "reset" && invocation.args.includes("--hard")) return "git-reset-hard";
@@ -374,7 +397,7 @@ function detectDestructiveCommandInternal(
 
 export function detectDestructiveCommand(
   command: string,
-  options: { sessionDirectory?: string; canonical: string },
+  options: DestructiveCommandOptions,
 ): DestructiveCommandKind | null {
   return detectDestructiveCommandInternal(
     command,
@@ -398,4 +421,47 @@ export function manualGitRefusal(input: {
   if (input.role === "reviewer") return "worker-merge";
   if (!input.lease) return "manual-git";
   return null;
+}
+
+const SHELL_REFUSAL_MESSAGES: Record<DestructiveCommandKind | ManualGitRefusal, string> = {
+  "tower-rm": "Tower refused (tower-rm): do not delete .tower protocol data.",
+  "git-reset-hard":
+    "Tower refused (git-reset-hard): git reset --hard is blocked in the main checkout while Tower is on.",
+  "git-clean": "Tower refused (git-clean): git clean -f -x is blocked in the main checkout while Tower is on.",
+  "worker-merge": "Tower refused (worker-merge): workers and reviewers cannot merge or rebase.",
+  "manual-git":
+    "Tower refused (manual-git): use TowerMerge or TowerRebase; manual git merge/rebase is blocked.",
+};
+
+export function evaluateShellRefusal(input: {
+  command: string;
+  mode: "on" | "off";
+  role?: TowerRole;
+  lease: boolean;
+  canonical: string;
+  sessionDirectory?: string;
+  platform: NodeJS.Platform;
+  workerConflictBase?: string;
+}): TowerRefusal | null {
+  if (input.mode !== "on") return null;
+
+  const destructive = detectDestructiveCommand(input.command, {
+    ...(input.sessionDirectory !== undefined ? { sessionDirectory: input.sessionDirectory } : {}),
+    canonical: input.canonical,
+    platform: input.platform,
+  });
+  if (destructive) return new TowerRefusal(SHELL_REFUSAL_MESSAGES[destructive]);
+
+  if (!isForbiddenWorkerGitCommand(input.command)) return null;
+
+  const conflictResolution =
+    input.workerConflictBase !== undefined &&
+    isConflictResolutionCommand(input.command, input.workerConflictBase);
+  const refusal = manualGitRefusal({
+    mode: input.mode,
+    role: input.role,
+    lease: input.lease,
+    conflictResolution,
+  });
+  return refusal ? new TowerRefusal(SHELL_REFUSAL_MESSAGES[refusal]) : null;
 }
