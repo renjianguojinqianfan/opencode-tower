@@ -42,6 +42,13 @@ import {
   unmergedDependencies,
 } from "./graph";
 import { isConflictBlocker, recoverGitOperationFailure } from "./conflict-recovery";
+import {
+  evaluateAcceptTipBinding,
+  evaluateArtifactMergeTipBinding,
+  evaluateBuildMergeTipBinding,
+  hasArtifactAcceptanceRecord,
+  type ReviewBindingKind,
+} from "./tip-binding";
 import { isInScope, normalizeRepoPath, normalizeScope, validateScope } from "./scope";
 import type { WorkItemFormat, WorkItemImporter, WorkItemScopeMap } from "./importer";
 import { createCloseout, type FinalizeResult, type TicketCloseAdapter } from "./closeout";
@@ -65,6 +72,8 @@ import {
 
 export { isRosterDeathWarning } from "./roster-lifecycle";
 export { isConflictBlocker } from "./conflict-recovery";
+export { reviewBindingFor } from "./tip-binding";
+export type { ReviewBindingKind } from "./tip-binding";
 
 export type MissionStatus =
   | "planned"
@@ -320,27 +329,6 @@ function artifactCompletionReport(
     "",
     report,
   ].join("\n");
-}
-
-export type ReviewBindingKind = "exact-tip" | "clean-rebase-waived" | "stale-tip";
-
-export function reviewBindingFor(
-  mission: Pick<Mission, "rebaseWaivers">,
-  reviewTip: string,
-  missionTip: string,
-): ReviewBindingKind {
-  if (reviewTip === missionTip) return "exact-tip";
-  const waivers = mission.rebaseWaivers ?? [];
-  let cursor = reviewTip;
-  const visited = new Set([cursor]);
-  for (;;) {
-    const hop = waivers.find((waiver) => waiver.fromCommit === cursor);
-    if (!hop) return "stale-tip";
-    if (hop.toCommit === missionTip) return "clean-rebase-waived";
-    if (visited.has(hop.toCommit)) return "stale-tip";
-    visited.add(hop.toCommit);
-    cursor = hop.toCommit;
-  }
 }
 
 export function needsWorkerConflictResolution(mission: Mission): boolean {
@@ -1945,38 +1933,13 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
 
         let reviewBinding: ReviewBindingKind | undefined;
         if (mission.kind === "artifact") {
-          const acceptance = mission.acceptance;
-          if (!acceptance || Array.isArray(acceptance)) {
-            return fail(
-              "no-acceptance",
-              `Artifact mission ${mission.id} has no acceptance; record one with TowerMission action "accept" before merging.`,
-            );
-          }
-          if (!mission.completionTip || missionTip !== mission.completionTip) {
-            return fail(
-              "tip-moved",
-              `Branch tip ${missionTip} moved after completion ${mission.completionTip ?? "(none)"} for artifact mission ${mission.id}.`,
-            );
-          }
-          if (acceptance.acceptanceTip !== mission.completionTip) {
-            return fail(
-              "completion-tip-mismatch",
-              `Acceptance tip ${acceptance.acceptanceTip} does not match completion tip ${mission.completionTip} for mission ${mission.id}.`,
-            );
-          }
+          const result = evaluateArtifactMergeTipBinding({ mission, missionTip });
+          if (!result.ok) return fail(result.reason, result.message);
         } else {
           const review = await store.readReview(mission.id);
-          if (!review) return fail("no-review", `Mission ${mission.id} has no review.`);
-          if (review.status === "hold" || review.status === "fix-then-merge") {
-            return fail("review-hold", `Review is ${review.status}.`);
-          }
-          if (review.status !== "clean") return fail("not-clean", `Review is ${review.status}.`);
-          if (review.merge !== "merge") return fail("review-not-approved", "Review did not approve a merge.");
-          if (missionTip !== mission.completionTip) return fail("tip-moved", `Branch tip ${missionTip} moved after completion.`);
-          reviewBinding = reviewBindingFor(mission, review.tip, missionTip);
-          if (reviewBinding === "stale-tip") {
-            return fail("tip-moved", `Review tip ${review.tip} does not match ${missionTip}.`);
-          }
+          const result = evaluateBuildMergeTipBinding({ mission, review, missionTip });
+          if (!result.ok) return fail(result.reason, result.message);
+          reviewBinding = result.reviewBinding;
         }
 
         const diffBase = await missionDiffBase(mission, baseTip, missionTip);
@@ -2237,7 +2200,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         );
       }
       const isArtifact = mission.kind === "artifact";
-      const hadAcceptanceRecord = mission.acceptance !== undefined && !Array.isArray(mission.acceptance);
+      const hadAcceptanceRecord = hasArtifactAcceptanceRecord(mission);
       const rebaseWaivers: RebaseWaiver[] = [...(mission.rebaseWaivers ?? []), { fromCommit, toCommit: newTip }];
       const updated: Mission = {
         ...mission,
@@ -2671,22 +2634,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (mission.status !== "completed") return fail("not-completed", `Mission ${mission.id} is ${mission.status}.`);
         const acceptanceTip = typeof input.acceptanceTip === "string" ? input.acceptanceTip.trim() : "";
         if (acceptanceTip === "") return fail("missing-acceptance-tip", "acceptanceTip is required for action accept.");
-        if (!(await git.branchExists(mission.branch))) {
-          return fail("tip-moved", `Mission ${mission.id} branch ${mission.branch} does not exist.`);
-        }
-        const branchTip = await git.branchTip(mission.branch);
-        if (branchTip !== mission.completionTip) {
-          return fail(
-            "tip-moved",
-            `Branch ${mission.branch} is at ${branchTip}, but mission ${mission.id} completed at ${mission.completionTip ?? "(none)"}.`,
-          );
-        }
-        if (acceptanceTip !== mission.completionTip) {
-          return fail(
-            "completion-tip-mismatch",
-            `acceptanceTip ${acceptanceTip} does not match completion tip ${mission.completionTip} for mission ${mission.id}.`,
-          );
-        }
+        const branchTip = (await git.branchExists(mission.branch)) ? await git.branchTip(mission.branch) : undefined;
+        const result = evaluateAcceptTipBinding({ mission, branchTip, acceptanceTip });
+        if (!result.ok) return fail(result.reason, result.message);
         const summary = typeof input.summary === "string" ? input.summary.trim() : "";
         const acceptance: ArtifactAcceptance = {
           acceptanceTip,
