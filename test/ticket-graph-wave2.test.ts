@@ -218,9 +218,10 @@ describe("ticket graph Wave 2 plan apply", () => {
     // Both missions reach disk before state.json is committed. Block that commit:
     // Windows rejects replacing a read-only file; POSIX rejects creating its temp
     // file in a non-writable directory. Reads and the rollback target remain intact.
-    const obstructedPath = process.platform === "win32" ? store.paths.state : store.paths.comms;
-    const previousMode = process.platform === "win32" ? 0o644 : 0o755;
-    await chmod(obstructedPath, process.platform === "win32" ? 0o444 : 0o555);
+    const isWindows = process.platform === "win32";
+    const obstructedPath = isWindows ? store.paths.state : store.paths.comms;
+    const previousMode = isWindows ? 0o644 : 0o755;
+    await chmod(obstructedPath, isWindows ? 0o444 : 0o555);
 
     try {
       // Prove the real store cannot commit through the obstructed filesystem boundary.

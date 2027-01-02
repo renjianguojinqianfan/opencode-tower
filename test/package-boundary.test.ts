@@ -7,16 +7,11 @@ import {
   isCallExpression,
   isClassDeclaration,
   isExportAssignment,
-  isExportDeclaration,
-  isExternalModuleReference,
   isFunctionDeclaration,
   isGetAccessorDeclaration,
   isIdentifier,
   isImportDeclaration,
-  isImportEqualsDeclaration,
-  isImportTypeNode,
   isJsxAttribute,
-  isLiteralTypeNode,
   isMethodDeclaration,
   isParenthesizedExpression,
   isPropertyAccessExpression,
@@ -29,6 +24,7 @@ import {
   type Node,
 } from "typescript/ast";
 import { API } from "typescript/sync";
+import { collectModuleSpecifiers } from "./helpers";
 
 const ROOT = join(import.meta.dir, "..");
 const ts = new API();
@@ -70,45 +66,21 @@ function walkSource(source: string, visit: (node: Node) => void, fileName = "mod
   }
 }
 
-function moduleSpecifiers(source: string): string[] {
-  const specifiers: string[] = [];
-  walkSource(source, (node) => {
-    if ((isImportDeclaration(node) || isExportDeclaration(node)) && node.moduleSpecifier && isStringLiteral(node.moduleSpecifier)) {
-      specifiers.push(node.moduleSpecifier.text);
-    } else if (
-      isImportEqualsDeclaration(node) &&
-      isExternalModuleReference(node.moduleReference) &&
-      node.moduleReference.expression &&
-      isStringLiteral(node.moduleReference.expression)
-    ) {
-      specifiers.push(node.moduleReference.expression.text);
-    } else if (
-      isImportTypeNode(node) &&
-      node.argument &&
-      isLiteralTypeNode(node.argument) &&
-      isStringLiteral(node.argument.literal)
-    ) {
-      specifiers.push(node.argument.literal.text);
-    } else if (isCallExpression(node)) {
-      const expression = node.expression;
-      const argument = node.arguments[0];
-      if (expression && argument && isStringLiteral(argument)) {
-        const isDynamicImport = expression.kind === SyntaxKind.ImportKeyword;
-        const isRequire = isIdentifier(expression) && expression.text === "require";
-        if (isDynamicImport || isRequire) specifiers.push(argument.text);
-      }
-    }
-  });
-  return specifiers;
-}
-
 function forbiddenKimiCodeSpecifiers(source: string): string[] {
-  return moduleSpecifiers(source).filter((specifier) => /(^|[/\\])kimi-code(?:[/\\]|$)/.test(specifier));
+  return collectModuleSpecifiers(ts, source).filter((specifier) => /(^|[/\\])kimi-code(?:[/\\]|$)/.test(specifier));
 }
 
 function unwrapParentheses(node: Node): Node {
   while (isParenthesizedExpression(node)) node = node.expression;
   return node;
+}
+
+function isDefineWindowCall(node: Node, pluginImports: ReadonlySet<string>): boolean {
+  if (!isCallExpression(node) || !isPropertyAccessExpression(node.expression)) return false;
+  const callee = node.expression;
+  return callee.name.text === "defineWindow" &&
+    isIdentifier(callee.expression) &&
+    pluginImports.has(callee.expression.text);
 }
 
 function defaultWindowExport(source: string): { hasDefaultExport: boolean; defineWindow: boolean } {
@@ -131,26 +103,13 @@ function defaultWindowExport(source: string): { hasDefaultExport: boolean; defin
       node.initializer
     ) {
       const initializer = unwrapParentheses(node.initializer);
-      if (
-        isCallExpression(initializer) &&
-        isPropertyAccessExpression(initializer.expression) &&
-        isIdentifier(initializer.expression.expression) &&
-        pluginImports.has(initializer.expression.expression.text) &&
-        initializer.expression.name.text === "defineWindow"
-      ) {
-        windowBindings.add(node.name.text);
-      }
+      if (isDefineWindowCall(initializer, pluginImports)) windowBindings.add(node.name.text);
     }
     if (isExportAssignment(node) && !node.isExportEquals) {
       hasDefaultExport = true;
       const expression = unwrapParentheses(node.expression);
-      defineWindow = (
-        isCallExpression(expression) &&
-        isPropertyAccessExpression(expression.expression) &&
-        isIdentifier(expression.expression.expression) &&
-        pluginImports.has(expression.expression.expression.text) &&
-        expression.expression.name.text === "defineWindow"
-      ) || (isIdentifier(expression) && windowBindings.has(expression.text));
+      defineWindow = isDefineWindowCall(expression, pluginImports) ||
+        (isIdentifier(expression) && windowBindings.has(expression.text));
     } else if (
       (isFunctionDeclaration(node) || isClassDeclaration(node)) &&
       node.modifiers?.some((modifier) => modifier.kind === SyntaxKind.DefaultKeyword)
@@ -192,16 +151,17 @@ function hasForbiddenName(node: Node, name: string): boolean {
   return false;
 }
 
+function calledName(expression: Node): string | undefined {
+  if (isIdentifier(expression)) return expression.text;
+  if (isPropertyAccessExpression(expression)) return expression.name.text;
+  return undefined;
+}
+
 function forbiddenApis(source: string, fileName = "module.ts"): string[] {
   const forbidden: string[] = [];
   walkSource(source, (node) => {
     if (isCallExpression(node)) {
-      const callee = node.expression;
-      const name = isIdentifier(callee)
-        ? callee.text
-        : isPropertyAccessExpression(callee)
-          ? callee.name.text
-          : undefined;
+      const name = calledName(node.expression);
       if (name === "setTimeout" || name === "setInterval") forbidden.push(name);
     }
     if (hasForbiddenName(node, "onClick")) forbidden.push("onClick");
@@ -238,7 +198,7 @@ describe("package and GUI boundaries", () => {
       '// import "kimi-code";',
       'const prose = "require(\\"kimi-code\\")";',
     ].join("\n");
-    expect(moduleSpecifiers(source)).toEqual([
+    expect(collectModuleSpecifiers(ts, source)).toEqual([
       "node:fs",
       "fs",
       "@opencode/server",
@@ -247,7 +207,7 @@ describe("package and GUI boundaries", () => {
       "util",
       "node:os",
     ]);
-    expect(moduleSpecifiers('const prose = "kimi-code"; // import "node:fs";')).toEqual([]);
+    expect(collectModuleSpecifiers(ts, 'const prose = "kimi-code"; // import "node:fs";')).toEqual([]);
 
     expect(forbiddenApis([
       "ui.col({ onClick: () => {} });",
@@ -370,7 +330,7 @@ describe("package and GUI boundaries", () => {
 
     for (const file of files) {
       const source = readFileSync(file, "utf8");
-      const fileSpecifiers = moduleSpecifiers(source);
+      const fileSpecifiers = collectModuleSpecifiers(ts, source);
       specifiers.push(...fileSpecifiers);
       expect(fileSpecifiers.filter(forbiddenGuiSpecifier)).toEqual([]);
 

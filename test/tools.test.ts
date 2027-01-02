@@ -8,6 +8,7 @@ import { registerTowerTools, requireTowerOwner } from "../src/tools";
 import { FINDING_TYPES } from "../src/findings";
 import { FINAL_REVIEW_VERDICTS, MISSION_ACTIONS, REVIEW_VERDICTS } from "../src/mission";
 import { MISSION_KINDS } from "../src/work-item";
+import { validateSchema } from "./helpers";
 
 const dirs: string[] = [];
 
@@ -44,79 +45,6 @@ async function registerTools(
     { mission: mission as never, store: tower },
   );
   return tools;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function matchesType(type: string, value: unknown): boolean {
-  switch (type) {
-    case "object":
-      return isRecord(value);
-    case "array":
-      return Array.isArray(value);
-    case "string":
-      return typeof value === "string";
-    case "number":
-      return typeof value === "number" && Number.isFinite(value);
-    case "boolean":
-      return typeof value === "boolean";
-    case "null":
-      return value === null;
-    default:
-      return false;
-  }
-}
-
-// Validate the JSON Schema subset used by registered Tower tool inputs.
-function validateSchema(schema: unknown, value: unknown, path = "$"): string[] {
-  if (!isRecord(schema)) return [`${path}: invalid schema`];
-  const errors: string[] = [];
-
-  if (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.includes(value))) {
-    errors.push(`${path}: not in enum`);
-  }
-  if (Array.isArray(schema.oneOf)) {
-    const matches = schema.oneOf.filter((branch) => validateSchema(branch, value, path).length === 0).length;
-    if (matches !== 1) errors.push(`${path}: expected exactly one matching schema`);
-  }
-  if (Array.isArray(schema.anyOf) && !schema.anyOf.some((branch) => validateSchema(branch, value, path).length === 0)) {
-    errors.push(`${path}: no matching schema`);
-  }
-
-  if (schema.type !== undefined) {
-    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
-    if (!types.some((type) => typeof type === "string" && matchesType(type, value))) {
-      errors.push(`${path}: type mismatch`);
-      return errors;
-    }
-  }
-
-  const types = schema.type === undefined ? [] : Array.isArray(schema.type) ? schema.type : [schema.type];
-  if ((types.length === 0 || types.includes("object")) && isRecord(value)) {
-    const properties = isRecord(schema.properties) ? schema.properties : {};
-    for (const key of Array.isArray(schema.required) ? schema.required : []) {
-      if (typeof key === "string" && !Object.prototype.hasOwnProperty.call(value, key)) {
-        errors.push(`${path}.${key}: missing required`);
-      }
-    }
-    for (const [key, property] of Object.entries(value)) {
-      const propertySchema = properties[key];
-      if (propertySchema !== undefined) {
-        errors.push(...validateSchema(propertySchema, property, `${path}.${key}`));
-      } else if (schema.additionalProperties === false) {
-        errors.push(`${path}.${key}: additional property`);
-      } else if (schema.additionalProperties !== undefined && schema.additionalProperties !== true) {
-        errors.push(...validateSchema(schema.additionalProperties, property, `${path}.${key}`));
-      }
-    }
-  }
-
-  if ((types.length === 0 || types.includes("array")) && Array.isArray(value) && schema.items !== undefined) {
-    value.forEach((item, index) => errors.push(...validateSchema(schema.items, item, `${path}[${index}]`)));
-  }
-  return errors;
 }
 
 function toolData(result: { content: string }): unknown {
