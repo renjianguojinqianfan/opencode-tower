@@ -330,7 +330,7 @@ describe("package and GUI boundaries", () => {
 
     for (const file of files) {
       const source = readFileSync(file, "utf8");
-      const fileSpecifiers = collectModuleSpecifiers(ts, source);
+      const fileSpecifiers = collectModuleSpecifiers(ts, source, file);
       specifiers.push(...fileSpecifiers);
       expect(fileSpecifiers.filter(forbiddenGuiSpecifier)).toEqual([]);
 

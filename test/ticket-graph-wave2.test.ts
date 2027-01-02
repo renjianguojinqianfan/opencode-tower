@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { chmod, mkdtemp, open, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { missionGraphState } from "../src/graph";
 import type { GitPort } from "../src/git";
 import {
@@ -14,7 +14,7 @@ import {
   type WorktreePort,
 } from "../src/mission";
 import { createTowerMode } from "../src/mode";
-import { TowerStore } from "../src/store";
+import { TowerStore, type TowerStoreOptions } from "../src/store";
 import type { WorkItem } from "../src/work-item";
 
 const dirs: string[] = [];
@@ -59,10 +59,10 @@ class GraphSessions implements SessionPort {
   async prompt(): Promise<void> {}
 }
 
-async function harness(ticketGraph = true) {
+async function harness(ticketGraph = true, storeOptions: TowerStoreOptions = {}) {
   const dir = await mkdtemp(join(tmpdir(), "tower wave two "));
   dirs.push(dir);
-  const store = new TowerStore(dir);
+  const store = new TowerStore(dir, storeOptions);
   await store.updateState((state) => {
     state.mode = "on";
     state.base = "main";
@@ -210,35 +210,58 @@ describe("ticket graph Wave 2 plan apply", () => {
   });
 
   test("a store failure rolls back partial writes and the same plan can be retried safely", async () => {
-    const { store, service } = await harness();
+    let blockAfterLock = false;
+    let lockOpened = false;
+    const { store, service } = await harness(true, {
+      openLockFile: async (path, flags) => {
+        const handle = await open(path, flags);
+        if (blockAfterLock && basename(path) === "lock") {
+          blockAfterLock = false;
+          await chmod(dirname(path), 0o555);
+          lockOpened = true;
+        }
+        return handle;
+      },
+    });
     await service.plan({ missions: [{ id: "sentinel", title: "Sentinel", scope: ["src/sentinel.ts"] }] });
     const stateBefore = await readFile(store.paths.state, "utf8");
     const sentinelBefore = await readFile(join(store.paths.missions, "sentinel.json"), "utf8");
     const logBefore = await logText(store);
     // Both missions reach disk before state.json is committed. Block that commit:
-    // Windows rejects replacing a read-only file; POSIX rejects creating its temp
-    // file in a non-writable directory. Reads and the rollback target remain intact.
+    // Windows rejects replacing a read-only file; POSIX acquires the lock first,
+    // then rejects creating the state temp file in a non-writable comms directory.
     const isWindows = process.platform === "win32";
     const obstructedPath = isWindows ? store.paths.state : store.paths.comms;
-    const previousMode = isWindows ? 0o644 : 0o755;
-    await chmod(obstructedPath, isWindows ? 0o444 : 0o555);
+    const previousMode = (await stat(obstructedPath)).mode & 0o777;
 
     try {
       // Prove the real store cannot commit through the obstructed filesystem boundary.
-      await expect(store.updateState((state) => { state.base = "blocked"; })).rejects.toThrow(/EPERM|EACCES/);
+      if (isWindows) {
+        await chmod(obstructedPath, 0o444);
+        await expect(store.updateState((state) => { state.base = "blocked"; })).rejects.toThrow(/EPERM|EACCES/);
+      }
+      blockAfterLock = !isWindows;
       const failed = await service.planItems({ items: ITEMS, apply: true });
 
       expect(failed.ok).toBe(false);
       if (failed.ok) throw new Error("expected failed result");
       expect(failed.reason).toBe("store-error");
+      expect(failed.message).toContain(store.paths.state);
+      if (!isWindows) {
+        expect(lockOpened).toBe(true);
+        expect(JSON.parse(await readFile(store.paths.lock, "utf8"))).toMatchObject({ pid: process.pid });
+      }
       expect((await store.listMissions()).map((mission) => mission.id)).toEqual(["sentinel"]);
       expect(await store.readMission("alpha")).toBeUndefined();
+      expect(await store.readMission("beta")).toBeUndefined();
       expect(await readFile(store.paths.state, "utf8")).toBe(stateBefore);
       expect(await readFile(join(store.paths.missions, "sentinel.json"), "utf8")).toBe(sentinelBefore);
       expect(await logText(store)).toBe(logBefore);
       expect(await readdir(store.paths.missions)).not.toContain("alpha.json");
+      expect(await readdir(store.paths.missions)).not.toContain("beta.json");
     } finally {
       await chmod(obstructedPath, previousMode);
+      if (!isWindows) await rm(store.paths.lock, { force: true });
     }
 
     expect(await store.readMission("beta")).toBeUndefined();

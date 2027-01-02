@@ -56,7 +56,7 @@ Tower 注册 `session.hook("experimental.idle")` 接收 idle 通知，也监听 
 
 ## Standalone 回归守卫
 
-`test/ticket-graph-standalone.test.ts` 用没有 `skill` API 的 context 加载真实 server 插件，执行 `/tower on`，验证手动 `TowerPlan` 可用、普通模式下 `TowerPlanItems` 拒绝 `ticket-graph-off`，以及 ticket-graph 模式下不依赖票模板的中性 `items` 可通过 `TowerPlanItems` 预览（不写状态）和应用（写入 mission 及 deps/context），以运行时行为验证核心路径不依赖 skill 或 `.scratch` 约定。票模板词汇（如 `Blocked by`）的解析与格式校验由 `test/ticket-graph-to-tickets.test.ts` 覆盖，核心规划不依赖可选 to-tickets producer fixture 由 `test/ticket-graph-importer.test.ts` 覆盖。
+`test/ticket-graph-standalone.test.ts` 用没有 `skill` API 的 context 加载真实 server 插件，执行 `/tower on`，验证手动 `TowerPlan` 可用、普通模式下 `TowerPlanItems` 应用（`apply`）拒绝 `ticket-graph-off`，以及 ticket-graph 模式下不依赖票模板的中性 `items` 可通过 `TowerPlanItems` 预览（不写状态）和应用（写入 mission 及 deps/context），以运行时行为验证核心路径不依赖 skill 或 `.scratch` 约定。票模板词汇（如 `Blocked by`）的解析与格式校验由 `test/ticket-graph-to-tickets.test.ts` 覆盖，核心规划不依赖可选 to-tickets producer fixture 由 `test/ticket-graph-importer.test.ts` 覆盖。
 
 运行机械检查：
 
