@@ -1,12 +1,41 @@
 import { relative } from "node:path";
-import type { FinalizeResult, FinalReport, Mission, TicketCloseAdapter } from "./mission";
+import type { Mission } from "./mission";
+import type { ReviewFinding } from "./findings";
 import { normalizeRepoPath } from "./scope";
 import { isForeignTowerStateError } from "./foreign-state";
 import {
   sameReviewBinding,
   type FinalReviewRecord,
+  type ReviewBinding,
   type TowerStore,
 } from "./store";
+
+export interface TicketCloseInput {
+  ticketID: string;
+  missionID: string;
+  target: string;
+  integrationTip: string;
+  idempotencyKey: string;
+  source?: string;
+}
+
+export interface TicketCloseAdapter {
+  close(input: TicketCloseInput): Promise<void>;
+}
+
+export interface FinalReport extends ReviewBinding {
+  status: FinalReviewRecord["status"];
+  summary?: string;
+  findings: ReviewFinding[];
+  merged: string[];
+  abandoned: string[];
+  tickets: Array<{ missionID: string; ticketID?: string; status: "closed" | "retained" }>;
+}
+
+export interface FinalizeResult {
+  finalReview: FinalReviewRecord;
+  report: FinalReport;
+}
 
 type CloseResult<T> =
   | { ok: true; message: string; data: T }

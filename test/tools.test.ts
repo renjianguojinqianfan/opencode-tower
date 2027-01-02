@@ -5,6 +5,9 @@ import { join } from "node:path";
 import { ALL_TOWER_TOOLS } from "../src/roles";
 import { TowerStore } from "../src/store";
 import { registerTowerTools, requireTowerOwner } from "../src/tools";
+import { FINDING_TYPES } from "../src/findings";
+import { FINAL_REVIEW_VERDICTS, MISSION_ACTIONS, REVIEW_VERDICTS } from "../src/mission";
+import { MISSION_KINDS } from "../src/work-item";
 
 const dirs: string[] = [];
 
@@ -84,6 +87,31 @@ describe("Tower tool ownership", () => {
 });
 
 describe("Tower tool schemas", () => {
+  test("enum vocabularies come from their exported domain constants", async () => {
+    const tower = await store();
+    const tools = new Map<string, { input: any }>();
+    await registerTowerTools(
+      {
+        session: { get: async () => ({ model: undefined }) },
+        tool: {
+          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
+            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+        },
+      } as never,
+      { mission: {} as never, store: tower },
+    );
+    const properties = (name: string) => tools.get(name)!.input.properties;
+    expect(properties("TowerPlan").missions.items.properties.kind.enum).toEqual([...MISSION_KINDS]);
+    expect(properties("TowerPlanItems").items.items.properties.kind.enum).toEqual([...MISSION_KINDS]);
+    expect(properties("TowerFinding").type.enum).toEqual([...FINDING_TYPES]);
+    expect(properties("TowerMission").action.enum).toEqual([...MISSION_ACTIONS]);
+    expect(properties("TowerReview").status.enum).toEqual([...REVIEW_VERDICTS]);
+    expect(properties("TowerFinalReview").status.enum).toEqual([...FINAL_REVIEW_VERDICTS]);
+    for (const name of ["TowerReview", "TowerFinalReview"]) {
+      expect(properties(name).findings.items.oneOf[1].properties.type.enum).toEqual([...FINDING_TYPES]);
+    }
+  });
+
   test("review and final review findings accept string or structured finding objects", async () => {
     const tower = await store();
     const tools = new Map<string, { input: Record<string, unknown> }>();

@@ -1,6 +1,18 @@
 import { randomBytes } from "node:crypto";
 import { formatFinding, validateFinding, validateFindings, type Finding, type ReviewFinding } from "./findings";
-import { BaseSnapshotSensitiveError, isValidBranchName, type GitPort } from "./git";
+import {
+  BaseSnapshotSensitiveError,
+  baseDirtyEntriesOrEmpty,
+  baseSnapshotCapability,
+  isBlobOrSkipped,
+  isValidBranchName,
+  mergeInProgressAfterAbort,
+  mergeInProgressAfterFailure,
+  mergeInProgressBeforeMerge,
+  rebaseInProgressAfterAbort,
+  removeMissionBranchIfPresent,
+  type GitPort,
+} from "./git";
 import { basename } from "node:path";
 import { classifyWakeFailure, parseRetryAfterMs, wakeBackoffDelayMs } from "./backoff";
 import { TOWER_TOOLS } from "./roles";
@@ -34,7 +46,7 @@ import {
 } from "./graph";
 import { isInScope, normalizeRepoPath, normalizeScope, validateScope } from "./scope";
 import type { WorkItemFormat, WorkItemImporter, WorkItemScopeMap } from "./importer";
-import { createCloseout } from "./closeout";
+import { createCloseout, type FinalizeResult, type TicketCloseAdapter } from "./closeout";
 import { createLocalTicketCloseAdapter } from "./ticket-close";
 import {
   abandonRosterEntry,
@@ -121,32 +133,7 @@ export interface Mission extends MissionFile {
   acceptance?: string[] | ArtifactAcceptance;
 }
 
-export interface TicketCloseInput {
-  ticketID: string;
-  missionID: string;
-  target: string;
-  integrationTip: string;
-  idempotencyKey: string;
-  source?: string;
-}
-
-export interface TicketCloseAdapter {
-  close(input: TicketCloseInput): Promise<void>;
-}
-
-export interface FinalReport extends ReviewBinding {
-  status: FinalReviewRecord["status"];
-  summary?: string;
-  findings: ReviewFinding[];
-  merged: string[];
-  abandoned: string[];
-  tickets: Array<{ missionID: string; ticketID?: string; status: "closed" | "retained" }>;
-}
-
-export interface FinalizeResult {
-  finalReview: FinalReviewRecord;
-  report: FinalReport;
-}
+export type { TicketCloseInput, TicketCloseAdapter, FinalReport, FinalizeResult } from "./closeout";
 
 export interface MissionPlanInput {
   id: string;
@@ -597,7 +584,7 @@ export interface MergePrecheckResult {
   blocks: Array<{ reason: string; message: string }>;
 }
 
-const MISSION_ACTIONS = [
+export const MISSION_ACTIONS = [
   "status",
   "review",
   "steer",
@@ -612,6 +599,12 @@ const MISSION_ACTIONS = [
 ] as const;
 
 export type MissionAction = (typeof MISSION_ACTIONS)[number];
+
+export const REVIEW_VERDICTS = ["clean", "hold", "fix-then-merge"] as const;
+export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
+
+export const FINAL_REVIEW_VERDICTS = ["clean", "hold"] as const;
+export type FinalReviewVerdict = (typeof FINAL_REVIEW_VERDICTS)[number];
 
 export const MAX_AUTO_WAKES = 8;
 export const AUTO_WAKE_COOLDOWN_MS = 300_000;
@@ -671,7 +664,7 @@ export interface MissionService {
   review(input: {
     sessionID: string;
     missionID: string;
-    status: "clean" | "hold" | "fix-then-merge";
+    status: ReviewVerdict;
     summary?: string;
     findings?: ReviewFinding[];
   }): Promise<ServiceResult<{ mission: Mission; review: ReviewFile }>>;
@@ -704,7 +697,7 @@ export interface MissionService {
   finalize(input: { target: string; model?: SessionModel }): Promise<ServiceResult<FinalizeResult>>;
   submitFinalReview(input: {
     sessionID: string;
-    status: "clean" | "hold";
+    status: FinalReviewVerdict;
     summary?: string;
     findings?: ReviewFinding[];
   }): Promise<ServiceResult<FinalizeResult>>;
@@ -997,9 +990,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
   }
 
   async function removeCreatedBranch(branch: string): Promise<void> {
-    if (!git.deleteBranch) return;
-    if (!(await git.branchExists(branch).catch(() => false))) return;
-    await git.deleteBranch(branch).catch(() => undefined);
+    await removeMissionBranchIfPresent(git, branch);
   }
 
   async function spawnMission(input: {
@@ -1047,9 +1038,8 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         `Concurrency limit reached: ${activeCount} active mission(s), maxRunning=${maxRunning}.`,
       );
     }
-    const dirtyEntries = git.baseDirtyEntries
-      ? await git.baseDirtyEntries(store.canonical)
-      : { paths: [], unmerged: [] };
+    const baseSnapshot = baseSnapshotCapability(git);
+    const dirtyEntries = await baseDirtyEntriesOrEmpty(git, store.canonical);
     if (dirtyEntries.unmerged.length > 0) {
       return fail(
         "base-unmerged",
@@ -1070,17 +1060,17 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         `The main checkout is dirty and on ${mainBranch ?? "detached"}; switch to ${state.base} before spawning.`,
       );
     }
-    if (baseDirty && git.snapshotBaseWip && git.snapshotUnsafePaths) {
-      const unsafe = await git.snapshotUnsafePaths(store.canonical, dirtyEntries.paths);
+    if (baseDirty) {
+      const unsafe = await baseSnapshot.unsafePaths(store.canonical, dirtyEntries.paths);
       if (unsafe.length > 0) return snapshotSensitiveFailure(unsafe, mission.base);
     }
     if (await git.branchExists(mission.branch)) return fail("branch-exists", `Branch already exists: ${mission.branch}`);
 
     let spawnBase: string | undefined;
-    if (baseDirty && git.snapshotBaseWip) {
+    if (baseDirty) {
       try {
         spawnBase =
-          (await git.snapshotBaseWip(
+          (await baseSnapshot.capture(
             store.canonical,
             mission.base,
             `tower: snapshot of uncommitted base checkout changes (${mission.id})`,
@@ -1550,17 +1540,15 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             `keyArtifacts for mission ${mission.id} must appear in the committed branch diff ${diffBase}..${completionTip}: ${notInDiff.join(", ")}.`,
           );
         }
-        if (git.isBlob) {
-          const notBlobs: string[] = [];
-          for (const path of keyArtifacts) {
-            if (!(await git.isBlob(completionTip, path))) notBlobs.push(path);
-          }
-          if (notBlobs.length > 0) {
-            return fail(
-              "invalid-artifacts",
-              `keyArtifacts for mission ${mission.id} must name files present as blobs at tip ${completionTip}: ${notBlobs.join(", ")}.`,
-            );
-          }
+        const notBlobs: string[] = [];
+        for (const path of keyArtifacts) {
+          if (!(await isBlobOrSkipped(git, completionTip, path))) notBlobs.push(path);
+        }
+        if (notBlobs.length > 0) {
+          return fail(
+            "invalid-artifacts",
+            `keyArtifacts for mission ${mission.id} must name files present as blobs at tip ${completionTip}: ${notBlobs.join(", ")}.`,
+          );
         }
       } else {
         const commitBase = await missionDiffBase(mission, mission.base, worktreeTip);
@@ -2008,7 +1996,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           return fail("base-mismatch", `Main checkout is on ${currentBranch ?? "detached"}, expected ${state.base}.`);
         }
 
-        if (git.mergeInProgress && (await git.mergeInProgress(store.canonical))) {
+        if (await mergeInProgressBeforeMerge(git, store.canonical)) {
           return fail("repo-busy", `Main checkout ${store.canonical} already has a merge in progress.`);
         }
 
@@ -2086,7 +2074,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         await git.mergeNoFf(store.canonical, missionTip, `merge: ${mission.id} ${mission.title}`);
       } catch (error) {
         const message = errorMessage(error);
-        const inProgress = git.mergeInProgress ? await git.mergeInProgress(store.canonical) : true;
+        const inProgress = await mergeInProgressAfterFailure(git, store.canonical);
         if (!inProgress) {
           return fail("merge-failed", `Merge failed before a merge state was created: ${message}`);
         }
@@ -2104,7 +2092,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           detail?: string;
         };
         try {
-          const stillInProgress = git.mergeInProgress ? await git.mergeInProgress(store.canonical) : false;
+          const stillInProgress = await mergeInProgressAfterAbort(git, store.canonical);
           const headAfter = await git.head(store.canonical);
           const statusAfter = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath).sort();
           const statusSame =
@@ -2292,7 +2280,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           detail?: string;
         };
         try {
-          const stillInProgress = git.rebaseInProgress ? await git.rebaseInProgress(worktree) : false;
+          const stillInProgress = await rebaseInProgressAfterAbort(git, worktree);
           const headAfter = await git.head(worktree);
           const branchAfter = await git.currentBranch(worktree);
           const statusAfter = (await git.dirtyFiles(worktree)).map(normalizeRepoPath).sort();
