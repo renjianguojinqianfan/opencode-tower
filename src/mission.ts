@@ -6,10 +6,7 @@ import {
   baseSnapshotCapability,
   isBlobOrSkipped,
   isValidBranchName,
-  mergeInProgressAfterAbort,
-  mergeInProgressAfterFailure,
   mergeInProgressBeforeMerge,
-  rebaseInProgressAfterAbort,
   removeMissionBranchIfPresent,
   type GitPort,
 } from "./git";
@@ -44,6 +41,7 @@ import {
   scopesOverlap,
   unmergedDependencies,
 } from "./graph";
+import { isConflictBlocker, recoverGitOperationFailure } from "./conflict-recovery";
 import { isInScope, normalizeRepoPath, normalizeScope, validateScope } from "./scope";
 import type { WorkItemFormat, WorkItemImporter, WorkItemScopeMap } from "./importer";
 import { createCloseout, type FinalizeResult, type TicketCloseAdapter } from "./closeout";
@@ -66,6 +64,7 @@ import {
 } from "./roster-lifecycle";
 
 export { isRosterDeathWarning } from "./roster-lifecycle";
+export { isConflictBlocker } from "./conflict-recovery";
 
 export type MissionStatus =
   | "planned"
@@ -321,10 +320,6 @@ function artifactCompletionReport(
     "",
     report,
   ].join("\n");
-}
-
-export function isConflictBlocker(blocker: string): boolean {
-  return blocker.startsWith("merge-conflict:") || blocker.startsWith("rebase-conflict:");
 }
 
 export type ReviewBindingKind = "exact-tip" | "clean-rebase-waived" | "stale-tip";
@@ -2073,85 +2068,29 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         await git.mergeNoFf(store.canonical, missionTip, `merge: ${mission.id} ${mission.title}`);
       } catch (error) {
-        const message = errorMessage(error);
-        const inProgress = await mergeInProgressAfterFailure(git, store.canonical);
-        if (!inProgress) {
-          return fail("merge-failed", `Merge failed before a merge state was created: ${message}`);
-        }
-        let abortError: string | undefined;
-        try {
-          await git.abortMerge(store.canonical);
-        } catch (abortFailure) {
-          abortError = errorMessage(abortFailure);
-        }
-        let recovery: {
-          ok: boolean;
-          mergeInProgress?: boolean;
-          headAfter?: string;
-          statusAfter?: string[];
-          detail?: string;
-        };
-        try {
-          const stillInProgress = await mergeInProgressAfterAbort(git, store.canonical);
-          const headAfter = await git.head(store.canonical);
-          const statusAfter = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath).sort();
-          const statusSame =
-            statusAfter.length === statusBefore.length &&
-            statusAfter.every((path, index) => path === statusBefore[index]);
-          recovery = {
-            ok: !stillInProgress && headAfter === headBefore && statusSame,
-            mergeInProgress: stillInProgress,
-            headAfter,
-            statusAfter,
-          };
-        } catch (validationError) {
-          recovery = {
-            ok: false,
-            detail: errorMessage(validationError),
-          };
-        }
-        if (!recovery.ok) {
-          await store
-            .appendLog({
-              type: "merge-recovery-required",
-              missionID: mission.id,
-              abortError,
-              mergeInProgress: recovery.mergeInProgress,
-              headBefore,
-              headAfter: recovery.headAfter,
-              statusBefore,
-              statusAfter: recovery.statusAfter,
-              detail: recovery.detail,
-            })
-            .catch(() => undefined);
-          return fail(
-            "recovery-required",
-            `Merge failed and abort recovery could not be verified for ${mission.id}; inspect ${store.canonical} before retrying: ${message}`,
-          );
-        }
-        const stillDirty = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath);
-        const stillColliding = stillDirty.filter((path) => mergeTouched.includes(path));
-        if (stillColliding.length > 0) {
-          return fail("base-dirty", `Uncommitted base changes would be overwritten: ${stillColliding.join(", ")}.`);
-        }
-        await store.transaction(
-          async (tx) => {
-            const current = (await tx.readMission(mission.id)) as Mission;
-            current.status = "blocked";
-            current.blockers = Array.from(new Set([...current.blockers, `merge-conflict: ${message}`]));
-            current.updatedAt = now();
-            await tx.writeMission(current);
-            reactivateWorker(tx, mission);
+        return await recoverGitOperationFailure({
+          kind: "merge",
+          missionID: mission.id,
+          isArtifact: mission.kind === "artifact",
+          owner: mission.owner,
+          base: state.base!,
+          cwd: store.canonical,
+          headBefore,
+          statusBefore,
+          error,
+          store,
+          git,
+          now,
+          handOff: (text) => handOffToWorker(mission, text),
+          onRecoveredBeforeBlock: async () => {
+            const stillDirty = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath);
+            const stillColliding = stillDirty.filter((path) => mergeTouched.includes(path));
+            if (stillColliding.length > 0) {
+              return fail("base-dirty", `Uncommitted base changes would be overwritten: ${stillColliding.join(", ")}.`);
+            }
+            return null;
           },
-          { type: "merge-conflict", missionID: mission.id },
-        );
-        await handOffToWorker(
-          mission,
-          mission.kind === "artifact"
-            ? `Merge conflict for ${mission.id} on ${state.base}. TowerMerge aborted the merge. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again with keyArtifacts.`
-            : `Merge conflict for ${mission.id} on ${state.base}. TowerMerge aborted the merge. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again.`,
-        );
-        return fail("merge-conflict", `Merge conflict; merge was aborted: ${message}`);
+        });
       }
 
       const mergedTip = await git.head(store.canonical);
@@ -2264,85 +2203,22 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         await git.rebase(worktree, state.base);
       } catch (error) {
-        const message = errorMessage(error);
-        let abortError: string | undefined;
-        try {
-          await git.abortRebase(worktree);
-        } catch (abortFailure) {
-          abortError = errorMessage(abortFailure);
-        }
-        let recovery: {
-          ok: boolean;
-          rebaseInProgress?: boolean;
-          headAfter?: string;
-          branchAfter?: string | null;
-          statusAfter?: string[];
-          detail?: string;
-        };
-        try {
-          const stillInProgress = await rebaseInProgressAfterAbort(git, worktree);
-          const headAfter = await git.head(worktree);
-          const branchAfter = await git.currentBranch(worktree);
-          const statusAfter = (await git.dirtyFiles(worktree)).map(normalizeRepoPath).sort();
-          const statusSame =
-            statusAfter.length === statusBefore.length &&
-            statusAfter.every((path, index) => path === statusBefore[index]);
-          recovery = {
-            ok:
-              !stillInProgress &&
-              headAfter === headBefore &&
-              branchAfter === branchBefore &&
-              statusSame,
-            rebaseInProgress: stillInProgress,
-            headAfter,
-            branchAfter,
-            statusAfter,
-          };
-        } catch (validationError) {
-          recovery = {
-            ok: false,
-            detail: errorMessage(validationError),
-          };
-        }
-        if (!recovery.ok) {
-          await store
-            .appendLog({
-              type: "rebase-recovery-required",
-              missionID: mission.id,
-              abortError,
-              rebaseInProgress: recovery.rebaseInProgress,
-              headBefore,
-              headAfter: recovery.headAfter,
-              branchBefore,
-              branchAfter: recovery.branchAfter,
-              statusBefore,
-              statusAfter: recovery.statusAfter,
-              detail: recovery.detail,
-            })
-            .catch(() => undefined);
-          return fail(
-            "recovery-required",
-            `Rebase failed and abort recovery could not be verified for ${mission.id}; inspect ${worktree} before retrying: ${message}`,
-          );
-        }
-        await store.transaction(
-          async (tx) => {
-            const current = (await tx.readMission(mission.id)) as Mission;
-            current.status = "blocked";
-            current.blockers = Array.from(new Set([...current.blockers, `rebase-conflict: ${message}`]));
-            current.updatedAt = now();
-            await tx.writeMission(current);
-            reactivateWorker(tx, mission);
-          },
-          { type: "rebase-conflict", missionID: mission.id },
-        );
-        await handOffToWorker(
-          mission,
-          mission.kind === "artifact"
-            ? `Rebase conflict for ${mission.id} onto ${state.base}. TowerRebase aborted the rebase. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again with keyArtifacts.`
-            : `Rebase conflict for ${mission.id} onto ${state.base}. TowerRebase aborted the rebase. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again.`,
-        );
-        return fail("rebase-conflict", `Rebase conflict; rebase was aborted: ${message}`);
+        return await recoverGitOperationFailure({
+          kind: "rebase",
+          missionID: mission.id,
+          isArtifact: mission.kind === "artifact",
+          owner: mission.owner,
+          base: state.base!,
+          cwd: worktree,
+          headBefore,
+          statusBefore,
+          branchBefore,
+          error,
+          store,
+          git,
+          now,
+          handOff: (text) => handOffToWorker(mission, text),
+        });
       }
 
       const newTip = await git.head(mission.worktree);
