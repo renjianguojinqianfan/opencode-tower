@@ -118,10 +118,9 @@ describe("optional local work item importer", () => {
     for (const source of ["items.json", "wrapped.json"]) {
       const result = await importer.read({ source });
       expect(result.ok).toBe(true);
-      if (result.ok) {
-        expect(result.data.items).toEqual(JSON_ITEMS);
-        expect(result.data.format).toBe("json");
-      }
+      if (!result.ok || !result.data) throw new Error("expected imported JSON data");
+      expect(result.data.items).toEqual(JSON_ITEMS);
+      expect(result.data.format).toBe("json");
     }
   });
 
@@ -131,12 +130,11 @@ describe("optional local work item importer", () => {
     await writeFile(join(dir, "tickets.md"), MARKDOWN);
     const result = await createWorkItemImporter(dir).read({ source: "tickets.md" });
     expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.data.items.map((item) => item.id)).toEqual(["alpha", "beta"]);
-      expect(result.data.items[1]!.deps).toEqual(["alpha"]);
-      expect(result.data.items[0]!.scope).toEqual(["src\\alpha.ts", "test/alpha.test.ts"]);
-      expect(result.data.items[0]!.acceptance).toEqual(["implement alpha", "test alpha"]);
-    }
+    if (!result.ok || !result.data) throw new Error("expected imported markdown data");
+    expect(result.data.items.map((item) => item.id)).toEqual(["alpha", "beta"]);
+    expect(result.data.items[1]!.deps).toEqual(["alpha"]);
+    expect(result.data.items[0]!.scope).toEqual(["src\\alpha.ts", "test/alpha.test.ts"]);
+    expect(result.data.items[0]!.acceptance).toEqual(["implement alpha", "test alpha"]);
   });
 
   test("reads a markdown directory with a file pattern and validates cross-file deps", async () => {
@@ -151,12 +149,11 @@ describe("optional local work item importer", () => {
     const result = await createWorkItemImporter(dir).read({ source: "tickets", format: "markdown", pattern: "*.md" });
 
     expect(result).toMatchObject({ ok: true });
-    if (result.ok) {
-      expect(result.data.items.map((item) => item.id)).toEqual(["alpha", "beta"]);
-      expect(result.data.items[1]!.deps).toEqual(["alpha"]);
-      expect(result.data.sources.alpha).toBe(join(tickets, "01-alpha.md"));
-      expect(result.data.sources.beta).toBe(join(tickets, "02-beta.md"));
-    }
+    if (!result.ok || !result.data) throw new Error("expected imported directory data");
+    expect(result.data.items.map((item) => item.id)).toEqual(["alpha", "beta"]);
+    expect(result.data.items[1]!.deps).toEqual(["alpha"]);
+    expect(result.data.sources.alpha).toBe(join(tickets, "01-alpha.md"));
+    expect(result.data.sources.beta).toBe(join(tickets, "02-beta.md"));
   });
 
   test("returns clear errors for missing, malformed, duplicate, unknown-dep and missing-scope input", async () => {
@@ -175,10 +172,24 @@ describe("optional local work item importer", () => {
     expect(parseWorkItemsJson("{}", "input.json")).toMatchObject({ ok: false, reason: "invalid-json" });
   });
 
-  test("disabled importer performs no read and returns importer-disabled", async () => {
-    const { service } = await harness();
-    expect(await service.importItems({ source: "does-not-exist.json" })).toMatchObject({ ok: false, reason: "importer-disabled" });
-    expect(await service.importItems({})).toMatchObject({ ok: false, reason: "importer-disabled" });
+  test("disabled importer short-circuits before reading and returns importer-disabled", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "tower disabled import "));
+    dirs.push(dir);
+    await writeFile(join(dir, "items.json"), JSON.stringify(JSON_ITEMS));
+    const disabled = await harness(undefined, "items.json", dir);
+    expect(await disabled.service.importItems({})).toMatchObject({ ok: false, reason: "importer-disabled" });
+    expect(await disabled.service.importItems({ source: "items.json" })).toMatchObject({ ok: false, reason: "importer-disabled" });
+    expect(await disabled.store.listMissions()).toEqual([]);
+
+    const enabled = await harness(createWorkItemImporter(dir), "items.json", dir);
+    const imported = await enabled.service.importItems({});
+    expect(imported.ok).toBe(true);
+    if (!imported.ok || !imported.data) throw new Error("expected enabled importer data");
+    expect(imported.data.missions.map((mission) => ({ id: mission.id, deps: mission.deps }))).toEqual([
+      { id: "alpha", deps: [] },
+      { id: "beta", deps: ["alpha"] },
+    ]);
+    expect(await disabled.store.listMissions()).toEqual([]);
   });
 
   test("configured source is read only on import and applies all dependencies", async () => {
@@ -225,18 +236,24 @@ describe("optional local work item importer", () => {
     expect(missions.find((mission) => mission.id === "beta")!.deps).toEqual(["alpha"]);
   });
 
-  test("includes an optional to-tickets-shaped producer fixture without making it mandatory", async () => {
-    const fixture = await readFile(new URL("../docs/examples/to-tickets-work-items.md", import.meta.url), "utf8");
-    expect(fixture).toContain("# 01: Alpha feature");
-    expect(fixture).toContain("**Blocked by:** None");
-    expect(fixture).toContain("- [ ] implement alpha");
+  test("core planning does not require an optional to-tickets producer fixture", async () => {
+    const { store, service } = await harness();
+    const result = await service.planItems({ items: JSON_ITEMS });
+    expect(result.ok).toBe(true);
+    if (!result.ok || !result.data) throw new Error("expected core preview data");
+    expect(result.data.missions.map((mission) => ({ id: mission.id, deps: mission.deps }))).toEqual([
+      { id: "alpha", deps: [] },
+      { id: "beta", deps: ["alpha"] },
+    ]);
+    expect(await store.listMissions()).toEqual([]);
   });
 
   test("documented markdown example parses to the exact WorkItem contract", async () => {
     const fixture = await readFile(new URL("../docs/examples/work-items.md", import.meta.url), "utf8");
     const result = parseWorkItemsMarkdown(fixture, "docs/examples/work-items.md");
     expect(result.ok).toBe(true);
-    if (result.ok) expect(result.data.items).toEqual([
+    if (!result.ok || !result.data) throw new Error("expected parsed WorkItems");
+    expect(result.data.items).toEqual([
       {
         id: "alpha",
         title: "Alpha feature",

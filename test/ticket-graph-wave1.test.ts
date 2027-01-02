@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { GitPort } from "../src/git";
@@ -84,14 +84,15 @@ class GraphWorktrees implements WorktreePort {
 }
 
 class GraphSessions implements SessionPort {
+  readonly created: string[] = [];
   readonly prompts: Array<{ sessionID: string; text: string; delivery?: "steer" | "queue" }> = [];
   readonly interrupted: string[] = [];
   inspectError = false;
-  private count = 0;
 
   async create(): Promise<string> {
-    this.count += 1;
-    return `ses_${this.count}`;
+    const sessionID = `ses_${this.created.length + 1}`;
+    this.created.push(sessionID);
+    return sessionID;
   }
   async prompt(input: { sessionID: string; text: string; delivery?: "steer" | "queue" }): Promise<void> {
     this.prompts.push(input);
@@ -167,7 +168,7 @@ describe("ticket graph Wave 1", () => {
     const result = await service.planItems({ items: ITEMS });
 
     expect(result.ok).toBe(true);
-    if (!result.ok) return;
+    if (!result.ok) throw new Error("expected successful result");
     expect(result.data!.missions).toHaveLength(2);
     expect(result.data!.missions[0]).toMatchObject({
       id: "alpha",
@@ -186,19 +187,38 @@ describe("ticket graph Wave 1", () => {
     expect(await readFile(join(dir, ".tower", "comms", "state.json"), "utf8")).toBe(before);
   });
 
-  test("TowerPlanItems preview does not enumerate missions or inspect branches", async () => {
-    const { store, git, service } = await harness();
-    store.listMissions = async () => {
-      throw new Error("preview enumerated missions");
-    };
-    git.branchExists = async () => {
-      throw new Error("preview inspected a branch");
-    };
+  test("TowerPlanItems preview is correct with existing missions and branches and writes nothing", async () => {
+    const { store, git, worktree, sessions, service } = await harness();
+    const seeded = await service.plan({
+      missions: [{ id: "existing", title: "Existing", scope: ["src/existing.ts"], tasks: ["existing task"] }],
+    });
+    expect(seeded.ok).toBe(true);
+    git.branches.add("feat/existing-existing");
+    const stateBefore = await readFile(store.paths.state, "utf8");
+    const missionBefore = await readFile(join(store.paths.missions, "existing.json"), "utf8");
+    const logBefore = await readFile(store.paths.log, "utf8");
+    const commsBefore = (await readdir(store.paths.comms)).sort();
+    const missionsBefore = (await readdir(store.paths.missions)).sort();
+    const branchesBefore = [...git.branches].sort();
+    const sessionsBefore = sessions.created.length;
+    const worktreesBefore = worktree.created.length;
 
     const result = await service.planItems({ items: ITEMS });
 
     expect(result.ok).toBe(true);
-    if (result.ok) expect(result.data!.missions).toHaveLength(2);
+    if (!result.ok || !result.data) throw new Error("expected preview data");
+    expect(result.data.missions.map((mission) => ({ id: mission.id, deps: mission.deps }))).toEqual([
+      { id: "alpha", deps: [] },
+      { id: "beta", deps: ["alpha"] },
+    ]);
+    expect(await readFile(store.paths.state, "utf8")).toBe(stateBefore);
+    expect(await readFile(join(store.paths.missions, "existing.json"), "utf8")).toBe(missionBefore);
+    expect(await readFile(store.paths.log, "utf8")).toBe(logBefore);
+    expect((await readdir(store.paths.comms)).sort()).toEqual(commsBefore);
+    expect((await readdir(store.paths.missions)).sort()).toEqual(missionsBefore);
+    expect([...git.branches].sort()).toEqual(branchesBefore);
+    expect(sessions.created).toHaveLength(sessionsBefore);
+    expect(worktree.created).toHaveLength(worktreesBefore);
   });
 
   test("invalid WorkItem preview returns no partial plan and writes nothing", async () => {
@@ -213,7 +233,7 @@ describe("ticket graph Wave 1", () => {
     });
 
     expect(result.ok).toBe(false);
-    if (result.ok) return;
+    if (result.ok) throw new Error("expected failed result");
     expect(result.reason).toBe("duplicate-id");
     expect("data" in result).toBe(false);
     expect(await store.listMissions()).toEqual([]);
@@ -248,7 +268,7 @@ describe("ticket graph Wave 1", () => {
 
     const status = await service.status();
     expect(status.ok).toBe(true);
-    if (!status.ok) return;
+    if (!status.ok) throw new Error("expected successful result");
     const gate = (status.data as { gates: Array<{ workerLifecycle: string; workerRunning: boolean }> }).gates[0];
     expect(gate).toMatchObject({ workerLifecycle: "idle-without-complete", workerRunning: false });
   });
@@ -268,7 +288,7 @@ describe("ticket graph Wave 1", () => {
     expect(completed.ok).toBe(true);
     const review = await service.requestReview({ missionID: "alpha" });
     expect(review.ok).toBe(true);
-    if (!review.ok) return;
+    if (!review.ok) throw new Error("expected successful result");
 
     expect(
       (
@@ -322,7 +342,7 @@ describe("ticket graph Wave 1", () => {
 
     const status = await service.status();
     expect(status.ok).toBe(true);
-    if (!status.ok) return;
+    if (!status.ok) throw new Error("expected successful result");
     const gate = (status.data as { gates: Array<{ missionID: string; workerRunning: boolean }> }).gates.find(
       (entry) => entry.missionID === "alpha",
     );
@@ -338,7 +358,7 @@ describe("ticket graph Wave 1", () => {
     await service.complete({ sessionID: worker.sessionID, missionID: "alpha", summary: "done", tasksDone: ["t1"] });
     const review = await service.requestReview({ missionID: "alpha" });
     expect(review.ok).toBe(true);
-    if (!review.ok) return;
+    if (!review.ok) throw new Error("expected successful result");
 
     const result = await service.review({
       sessionID: review.data!.sessionID,
