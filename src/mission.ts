@@ -6,10 +6,7 @@ import {
   baseSnapshotCapability,
   isBlobOrSkipped,
   isValidBranchName,
-  mergeInProgressAfterAbort,
-  mergeInProgressAfterFailure,
   mergeInProgressBeforeMerge,
-  rebaseInProgressAfterAbort,
   removeMissionBranchIfPresent,
   type GitPort,
 } from "./git";
@@ -44,6 +41,14 @@ import {
   scopesOverlap,
   unmergedDependencies,
 } from "./graph";
+import { isConflictBlocker, recoverGitOperationFailure } from "./conflict-recovery";
+import {
+  evaluateAcceptTipBinding,
+  evaluateArtifactMergeTipBinding,
+  evaluateBuildMergeTipBinding,
+  hasArtifactAcceptanceRecord,
+  type ReviewBindingKind,
+} from "./tip-binding";
 import { isInScope, normalizeRepoPath, normalizeScope, validateScope } from "./scope";
 import type { WorkItemFormat, WorkItemImporter, WorkItemScopeMap } from "./importer";
 import { createCloseout, type FinalizeResult, type TicketCloseAdapter } from "./closeout";
@@ -66,6 +71,9 @@ import {
 } from "./roster-lifecycle";
 
 export { isRosterDeathWarning } from "./roster-lifecycle";
+export { isConflictBlocker } from "./conflict-recovery";
+export { reviewBindingFor } from "./tip-binding";
+export type { ReviewBindingKind } from "./tip-binding";
 
 export type MissionStatus =
   | "planned"
@@ -321,31 +329,6 @@ function artifactCompletionReport(
     "",
     report,
   ].join("\n");
-}
-
-export function isConflictBlocker(blocker: string): boolean {
-  return blocker.startsWith("merge-conflict:") || blocker.startsWith("rebase-conflict:");
-}
-
-export type ReviewBindingKind = "exact-tip" | "clean-rebase-waived" | "stale-tip";
-
-export function reviewBindingFor(
-  mission: Pick<Mission, "rebaseWaivers">,
-  reviewTip: string,
-  missionTip: string,
-): ReviewBindingKind {
-  if (reviewTip === missionTip) return "exact-tip";
-  const waivers = mission.rebaseWaivers ?? [];
-  let cursor = reviewTip;
-  const visited = new Set([cursor]);
-  for (;;) {
-    const hop = waivers.find((waiver) => waiver.fromCommit === cursor);
-    if (!hop) return "stale-tip";
-    if (hop.toCommit === missionTip) return "clean-rebase-waived";
-    if (visited.has(hop.toCommit)) return "stale-tip";
-    visited.add(hop.toCommit);
-    cursor = hop.toCommit;
-  }
 }
 
 export function needsWorkerConflictResolution(mission: Mission): boolean {
@@ -1950,38 +1933,13 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
 
         let reviewBinding: ReviewBindingKind | undefined;
         if (mission.kind === "artifact") {
-          const acceptance = mission.acceptance;
-          if (!acceptance || Array.isArray(acceptance)) {
-            return fail(
-              "no-acceptance",
-              `Artifact mission ${mission.id} has no acceptance; record one with TowerMission action "accept" before merging.`,
-            );
-          }
-          if (!mission.completionTip || missionTip !== mission.completionTip) {
-            return fail(
-              "tip-moved",
-              `Branch tip ${missionTip} moved after completion ${mission.completionTip ?? "(none)"} for artifact mission ${mission.id}.`,
-            );
-          }
-          if (acceptance.acceptanceTip !== mission.completionTip) {
-            return fail(
-              "completion-tip-mismatch",
-              `Acceptance tip ${acceptance.acceptanceTip} does not match completion tip ${mission.completionTip} for mission ${mission.id}.`,
-            );
-          }
+          const result = evaluateArtifactMergeTipBinding({ mission, missionTip });
+          if (!result.ok) return fail(result.reason, result.message);
         } else {
           const review = await store.readReview(mission.id);
-          if (!review) return fail("no-review", `Mission ${mission.id} has no review.`);
-          if (review.status === "hold" || review.status === "fix-then-merge") {
-            return fail("review-hold", `Review is ${review.status}.`);
-          }
-          if (review.status !== "clean") return fail("not-clean", `Review is ${review.status}.`);
-          if (review.merge !== "merge") return fail("review-not-approved", "Review did not approve a merge.");
-          if (missionTip !== mission.completionTip) return fail("tip-moved", `Branch tip ${missionTip} moved after completion.`);
-          reviewBinding = reviewBindingFor(mission, review.tip, missionTip);
-          if (reviewBinding === "stale-tip") {
-            return fail("tip-moved", `Review tip ${review.tip} does not match ${missionTip}.`);
-          }
+          const result = evaluateBuildMergeTipBinding({ mission, review, missionTip });
+          if (!result.ok) return fail(result.reason, result.message);
+          reviewBinding = result.reviewBinding;
         }
 
         const diffBase = await missionDiffBase(mission, baseTip, missionTip);
@@ -2073,85 +2031,29 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         await git.mergeNoFf(store.canonical, missionTip, `merge: ${mission.id} ${mission.title}`);
       } catch (error) {
-        const message = errorMessage(error);
-        const inProgress = await mergeInProgressAfterFailure(git, store.canonical);
-        if (!inProgress) {
-          return fail("merge-failed", `Merge failed before a merge state was created: ${message}`);
-        }
-        let abortError: string | undefined;
-        try {
-          await git.abortMerge(store.canonical);
-        } catch (abortFailure) {
-          abortError = errorMessage(abortFailure);
-        }
-        let recovery: {
-          ok: boolean;
-          mergeInProgress?: boolean;
-          headAfter?: string;
-          statusAfter?: string[];
-          detail?: string;
-        };
-        try {
-          const stillInProgress = await mergeInProgressAfterAbort(git, store.canonical);
-          const headAfter = await git.head(store.canonical);
-          const statusAfter = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath).sort();
-          const statusSame =
-            statusAfter.length === statusBefore.length &&
-            statusAfter.every((path, index) => path === statusBefore[index]);
-          recovery = {
-            ok: !stillInProgress && headAfter === headBefore && statusSame,
-            mergeInProgress: stillInProgress,
-            headAfter,
-            statusAfter,
-          };
-        } catch (validationError) {
-          recovery = {
-            ok: false,
-            detail: errorMessage(validationError),
-          };
-        }
-        if (!recovery.ok) {
-          await store
-            .appendLog({
-              type: "merge-recovery-required",
-              missionID: mission.id,
-              abortError,
-              mergeInProgress: recovery.mergeInProgress,
-              headBefore,
-              headAfter: recovery.headAfter,
-              statusBefore,
-              statusAfter: recovery.statusAfter,
-              detail: recovery.detail,
-            })
-            .catch(() => undefined);
-          return fail(
-            "recovery-required",
-            `Merge failed and abort recovery could not be verified for ${mission.id}; inspect ${store.canonical} before retrying: ${message}`,
-          );
-        }
-        const stillDirty = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath);
-        const stillColliding = stillDirty.filter((path) => mergeTouched.includes(path));
-        if (stillColliding.length > 0) {
-          return fail("base-dirty", `Uncommitted base changes would be overwritten: ${stillColliding.join(", ")}.`);
-        }
-        await store.transaction(
-          async (tx) => {
-            const current = (await tx.readMission(mission.id)) as Mission;
-            current.status = "blocked";
-            current.blockers = Array.from(new Set([...current.blockers, `merge-conflict: ${message}`]));
-            current.updatedAt = now();
-            await tx.writeMission(current);
-            reactivateWorker(tx, mission);
+        return await recoverGitOperationFailure({
+          kind: "merge",
+          missionID: mission.id,
+          isArtifact: mission.kind === "artifact",
+          owner: mission.owner,
+          base: state.base!,
+          cwd: store.canonical,
+          headBefore,
+          statusBefore,
+          error,
+          store,
+          git,
+          now,
+          handOff: (text) => handOffToWorker(mission, text),
+          onRecoveredBeforeBlock: async () => {
+            const stillDirty = (await git.dirtyFiles(store.canonical)).map(normalizeRepoPath);
+            const stillColliding = stillDirty.filter((path) => mergeTouched.includes(path));
+            if (stillColliding.length > 0) {
+              return fail("base-dirty", `Uncommitted base changes would be overwritten: ${stillColliding.join(", ")}.`);
+            }
+            return null;
           },
-          { type: "merge-conflict", missionID: mission.id },
-        );
-        await handOffToWorker(
-          mission,
-          mission.kind === "artifact"
-            ? `Merge conflict for ${mission.id} on ${state.base}. TowerMerge aborted the merge. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again with keyArtifacts.`
-            : `Merge conflict for ${mission.id} on ${state.base}. TowerMerge aborted the merge. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again.`,
-        );
-        return fail("merge-conflict", `Merge conflict; merge was aborted: ${message}`);
+        });
       }
 
       const mergedTip = await git.head(store.canonical);
@@ -2264,85 +2166,22 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       try {
         await git.rebase(worktree, state.base);
       } catch (error) {
-        const message = errorMessage(error);
-        let abortError: string | undefined;
-        try {
-          await git.abortRebase(worktree);
-        } catch (abortFailure) {
-          abortError = errorMessage(abortFailure);
-        }
-        let recovery: {
-          ok: boolean;
-          rebaseInProgress?: boolean;
-          headAfter?: string;
-          branchAfter?: string | null;
-          statusAfter?: string[];
-          detail?: string;
-        };
-        try {
-          const stillInProgress = await rebaseInProgressAfterAbort(git, worktree);
-          const headAfter = await git.head(worktree);
-          const branchAfter = await git.currentBranch(worktree);
-          const statusAfter = (await git.dirtyFiles(worktree)).map(normalizeRepoPath).sort();
-          const statusSame =
-            statusAfter.length === statusBefore.length &&
-            statusAfter.every((path, index) => path === statusBefore[index]);
-          recovery = {
-            ok:
-              !stillInProgress &&
-              headAfter === headBefore &&
-              branchAfter === branchBefore &&
-              statusSame,
-            rebaseInProgress: stillInProgress,
-            headAfter,
-            branchAfter,
-            statusAfter,
-          };
-        } catch (validationError) {
-          recovery = {
-            ok: false,
-            detail: errorMessage(validationError),
-          };
-        }
-        if (!recovery.ok) {
-          await store
-            .appendLog({
-              type: "rebase-recovery-required",
-              missionID: mission.id,
-              abortError,
-              rebaseInProgress: recovery.rebaseInProgress,
-              headBefore,
-              headAfter: recovery.headAfter,
-              branchBefore,
-              branchAfter: recovery.branchAfter,
-              statusBefore,
-              statusAfter: recovery.statusAfter,
-              detail: recovery.detail,
-            })
-            .catch(() => undefined);
-          return fail(
-            "recovery-required",
-            `Rebase failed and abort recovery could not be verified for ${mission.id}; inspect ${worktree} before retrying: ${message}`,
-          );
-        }
-        await store.transaction(
-          async (tx) => {
-            const current = (await tx.readMission(mission.id)) as Mission;
-            current.status = "blocked";
-            current.blockers = Array.from(new Set([...current.blockers, `rebase-conflict: ${message}`]));
-            current.updatedAt = now();
-            await tx.writeMission(current);
-            reactivateWorker(tx, mission);
-          },
-          { type: "rebase-conflict", missionID: mission.id },
-        );
-        await handOffToWorker(
-          mission,
-          mission.kind === "artifact"
-            ? `Rebase conflict for ${mission.id} onto ${state.base}. TowerRebase aborted the rebase. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again with keyArtifacts.`
-            : `Rebase conflict for ${mission.id} onto ${state.base}. TowerRebase aborted the rebase. Rebase your branch on ${state.base} in your worktree, resolve the conflict, commit, then call TowerComplete again.`,
-        );
-        return fail("rebase-conflict", `Rebase conflict; rebase was aborted: ${message}`);
+        return await recoverGitOperationFailure({
+          kind: "rebase",
+          missionID: mission.id,
+          isArtifact: mission.kind === "artifact",
+          owner: mission.owner,
+          base: state.base!,
+          cwd: worktree,
+          headBefore,
+          statusBefore,
+          branchBefore,
+          error,
+          store,
+          git,
+          now,
+          handOff: (text) => handOffToWorker(mission, text),
+        });
       }
 
       const newTip = await git.head(mission.worktree);
@@ -2361,7 +2200,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         );
       }
       const isArtifact = mission.kind === "artifact";
-      const hadAcceptanceRecord = mission.acceptance !== undefined && !Array.isArray(mission.acceptance);
+      const hadAcceptanceRecord = hasArtifactAcceptanceRecord(mission);
       const rebaseWaivers: RebaseWaiver[] = [...(mission.rebaseWaivers ?? []), { fromCommit, toCommit: newTip }];
       const updated: Mission = {
         ...mission,
@@ -2795,22 +2634,9 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (mission.status !== "completed") return fail("not-completed", `Mission ${mission.id} is ${mission.status}.`);
         const acceptanceTip = typeof input.acceptanceTip === "string" ? input.acceptanceTip.trim() : "";
         if (acceptanceTip === "") return fail("missing-acceptance-tip", "acceptanceTip is required for action accept.");
-        if (!(await git.branchExists(mission.branch))) {
-          return fail("tip-moved", `Mission ${mission.id} branch ${mission.branch} does not exist.`);
-        }
-        const branchTip = await git.branchTip(mission.branch);
-        if (branchTip !== mission.completionTip) {
-          return fail(
-            "tip-moved",
-            `Branch ${mission.branch} is at ${branchTip}, but mission ${mission.id} completed at ${mission.completionTip ?? "(none)"}.`,
-          );
-        }
-        if (acceptanceTip !== mission.completionTip) {
-          return fail(
-            "completion-tip-mismatch",
-            `acceptanceTip ${acceptanceTip} does not match completion tip ${mission.completionTip} for mission ${mission.id}.`,
-          );
-        }
+        const branchTip = (await git.branchExists(mission.branch)) ? await git.branchTip(mission.branch) : undefined;
+        const result = evaluateAcceptTipBinding({ mission, branchTip, acceptanceTip });
+        if (!result.ok) return fail(result.reason, result.message);
         const summary = typeof input.summary === "string" ? input.summary.trim() : "";
         const acceptance: ArtifactAcceptance = {
           acceptanceTip,
