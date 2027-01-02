@@ -246,6 +246,7 @@ class FakeSessions implements SessionPort {
   transcriptError: string | null = null;
   promptError: string | null = null;
   createError: string | null = null;
+  onInterrupt?: (sessionID: string) => Promise<void>;
   private count = 0;
 
   async create(input: {
@@ -275,6 +276,7 @@ class FakeSessions implements SessionPort {
 
   async interrupt(sessionID: string): Promise<void> {
     this.interrupted.push(sessionID);
+    if (this.onInterrupt) await this.onInterrupt(sessionID);
   }
 
   async inspect(sessionID: string): Promise<{ running: boolean }> {
@@ -384,6 +386,29 @@ async function plan(service: MissionService) {
   const result = await service.plan({ missions: PLAN });
   if (!result.ok) throw new Error(`${result.reason}: ${result.message}`);
   return result.data!.missions;
+}
+
+async function readLog(store: TowerStore): Promise<Array<Record<string, unknown>>> {
+  const content = await readFile(store.paths.log, "utf8");
+  return content.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+async function expectNoInterruptedDeath(
+  store: TowerStore,
+  notifications: string[],
+  sessionIDs: string[],
+): Promise<void> {
+  const roster = (await store.readState())?.roster ?? {};
+  for (const sessionID of sessionIDs) {
+    expect(roster[sessionID]?.diedAt).toBeUndefined();
+    expect(roster[sessionID]?.expectedInterrupt).toBeUndefined();
+  }
+  expect(
+    (await readLog(store)).some(
+      (entry) => entry.type === "session-lifecycle" && entry.lifecycle === "execution-interrupted",
+    ),
+  ).toBe(false);
+  expect(notifications.some((text) => text.includes(": execution-interrupted."))).toBe(false);
 }
 
 async function completeMission(
@@ -1897,6 +1922,113 @@ describe("mission service", () => {
     const roster = (await store.readState())?.roster[reviewerSessionID];
     expect(roster).toMatchObject({ status: "released" });
     expect(roster?.lifecycle).toBeUndefined();
+  });
+
+  test("lifecycle rechecks review completion before writing reviewer state", async () => {
+    const { service, store, git, notifications } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerSessionID = request.data.sessionID;
+    const originalUpdateState = store.updateState.bind(store);
+    const originalTransaction = store.transaction.bind(store);
+    let injected = false;
+    let lifecycleCall = false;
+    const injectReview = async () => {
+      if (injected) return;
+      injected = true;
+      const reviewed = await service.review({
+        sessionID: reviewerSessionID,
+        missionID: "t1",
+        status: "clean",
+        summary: "clean",
+      });
+      expect(reviewed.ok).toBe(true);
+    };
+    store.updateState = async (mutate, event) => {
+      if (event?.type === "session-lifecycle") await injectReview();
+      return originalUpdateState(mutate, event);
+    };
+    store.transaction = async (run, event) => {
+      if (lifecycleCall && !injected) await injectReview();
+      return originalTransaction(run, event);
+    };
+
+    let result: Awaited<ReturnType<MissionService["lifecycle"]>>;
+    try {
+      lifecycleCall = true;
+      result = await service.lifecycle({ sessionID: reviewerSessionID, state: "idle" });
+    } finally {
+      lifecycleCall = false;
+      store.updateState = originalUpdateState;
+      store.transaction = originalTransaction;
+    }
+
+    expect(result).toMatchObject({ ok: true });
+    expect(injected).toBe(true);
+    const entry = (await store.readState())?.roster[reviewerSessionID];
+    expect(entry).toMatchObject({ status: "released" });
+    expect(entry?.lifecycle).toBeUndefined();
+    expect(entry?.diedAt).toBeUndefined();
+    expect(notifications.some((text) => text.includes("idle-without-review"))).toBe(false);
+    const entries = await readLog(store);
+    const reviewIndex = entries.findIndex((entry) => entry.type === "review-completed");
+    expect(reviewIndex).toBeGreaterThanOrEqual(0);
+    expect(
+      entries.slice(reviewIndex + 1).some(
+        (entry) => entry.type === "session-lifecycle" && entry.lifecycle === "idle-without-review",
+      ),
+    ).toBe(false);
+  });
+
+  test("lifecycle rechecks mission status before writing worker state", async () => {
+    const { service, store, git, notifications } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const workerSessionID = spawned.data.sessionID;
+    const originalUpdateState = store.updateState.bind(store);
+    const originalTransaction = store.transaction.bind(store);
+    let injected = false;
+    let lifecycleCall = false;
+    const injectPause = async () => {
+      if (injected) return;
+      injected = true;
+      await originalTransaction(async (tx) => {
+        const mission = await tx.readMission("t1");
+        if (mission) await tx.writeMission({ ...mission, status: "paused", updatedAt: "2026-01-01T00:00:00.000Z" });
+      });
+    };
+    store.updateState = async (mutate, event) => {
+      if (event?.type === "session-lifecycle") await injectPause();
+      return originalUpdateState(mutate, event);
+    };
+    store.transaction = async (run, event) => {
+      if (lifecycleCall && !injected) await injectPause();
+      return originalTransaction(run, event);
+    };
+
+    let result: Awaited<ReturnType<MissionService["lifecycle"]>>;
+    try {
+      lifecycleCall = true;
+      result = await service.lifecycle({ sessionID: workerSessionID, state: "idle" });
+    } finally {
+      lifecycleCall = false;
+      store.updateState = originalUpdateState;
+      store.transaction = originalTransaction;
+    }
+
+    expect(result).toMatchObject({ ok: true });
+    expect(injected).toBe(true);
+    const entry = (await store.readState())?.roster[workerSessionID];
+    expect(entry?.lifecycle).not.toBe("idle-without-complete");
+    expect(notifications.some((text) => text.includes("idle-without-complete"))).toBe(false);
+    expect(
+      (await readLog(store)).some(
+        (entry) => entry.type === "session-lifecycle" && entry.lifecycle === "idle-without-complete",
+      ),
+    ).toBe(false);
   });
 
   test("lifecycle records idle-without-review while the reviewer's review is pending", async () => {
@@ -4706,6 +4838,85 @@ describe("mission service", () => {
     expect(entry).toMatchObject({ role: "worker", mission: "t1", status: "active" });
     expect(entry?.expectedInterrupt).toBeUndefined();
     expect(entry?.diedAt).toBeUndefined();
+  });
+
+  test("pause consumes an interrupted event delivered during sessions.interrupt", async () => {
+    const { service, store, sessions, notifications } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const workerID = spawned.data.sessionID;
+    sessions.onInterrupt = async (sessionID) => {
+      await service.lifecycle({ sessionID, state: "interrupted", detail: "host-interrupt" });
+    };
+
+    expect(await service.pause({ missionID: "t1" })).toMatchObject({ ok: true });
+    expect((await store.readState())?.roster[workerID]).toMatchObject({
+      status: "released",
+      lifecycle: "paused",
+    });
+    await expectNoInterruptedDeath(store, notifications, [workerID]);
+  });
+
+  test("abandon consumes interrupted events delivered during sessions.interrupt", async () => {
+    const { service, store, git, sessions, notifications } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerID = request.data.sessionID;
+    const workerID = ((await store.readMission("t1")) as Mission).owner!;
+    sessions.onInterrupt = async (sessionID) => {
+      await service.lifecycle({ sessionID, state: "interrupted", detail: "host-interrupt" });
+    };
+
+    expect(await service.abandon({ missionID: "t1" })).toMatchObject({ ok: true });
+    const roster = (await store.readState())?.roster ?? {};
+    for (const sessionID of [workerID, reviewerID]) {
+      expect(roster[sessionID]).toMatchObject({ status: "released", lifecycle: "mission-abandoned" });
+    }
+    await expectNoInterruptedDeath(store, notifications, [workerID, reviewerID]);
+  });
+
+  test("retryReview consumes an interrupted event delivered during sessions.interrupt", async () => {
+    const { service, store, git, sessions, notifications } = await harness();
+    await plan(service);
+    await completeMission(service, store, git, "t1");
+    const request = await service.requestReview({ missionID: "t1" });
+    if (!request.ok || !request.data) throw new Error(request.message);
+    const reviewerID = request.data.sessionID;
+    const review = await store.readReview("t1");
+    if (!review) throw new Error("missing review");
+    await store.transaction(async (tx) => {
+      await tx.writeReview({ ...review, requestedAt: "2025-01-01T00:00:00.000Z" });
+    });
+    sessions.onInterrupt = async (sessionID) => {
+      await service.lifecycle({ sessionID, state: "interrupted", detail: "host-interrupt" });
+    };
+
+    expect(await service.mission({ missionID: "t1", action: "retry-review" })).toMatchObject({ ok: true });
+    expect((await store.readState())?.roster[reviewerID]).toMatchObject({
+      role: "reviewer",
+      mission: "t1",
+      status: "active",
+    });
+    await expectNoInterruptedDeath(store, notifications, [reviewerID]);
+  });
+
+  test("resume consumes an interrupted event delivered during sessions.interrupt", async () => {
+    const { service, store, sessions, notifications } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok || !spawned.data) throw new Error(spawned.message);
+    const workerID = spawned.data.sessionID;
+    sessions.live.set(workerID, false);
+    sessions.onInterrupt = async (sessionID) => {
+      await service.lifecycle({ sessionID, state: "interrupted", detail: "host-interrupt" });
+    };
+
+    expect(await service.mission({ missionID: "t1", action: "resume" })).toMatchObject({ ok: true });
+    expect((await store.readState())?.roster[workerID]).toMatchObject({ status: "active" });
+    await expectNoInterruptedDeath(store, notifications, [workerID]);
   });
 
   test("spawn re-dispatch clears old owner death diagnostics and reconcile gaps", async () => {

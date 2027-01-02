@@ -2,7 +2,7 @@ import type { GitPort } from "./git";
 import type { FinalReviewRecord, MissionFile, RosterEntry, TowerState } from "./store";
 import { TowerStore } from "./store";
 import { missionFrontier, missionGraphState, nextFrontierWave, towerGraphCounts, type GraphMission } from "./graph";
-import { isRosterDeathWarning } from "./mission";
+import { activeRosterEntry, isRosterDeathWarning, releaseRosterEntry } from "./roster-lifecycle";
 import { isForeignTowerStateError } from "./foreign-state";
 
 export type { GitPort } from "./git";
@@ -141,12 +141,12 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
           (state) => {
             if (state.ownerSessionID && state.ownerSessionID !== input.sessionID) {
               const old = state.roster[state.ownerSessionID];
-              if (old) old.status = "released";
+              if (old) state.roster[state.ownerSessionID] = releaseRosterEntry(old);
             }
             state.mode = "on";
             state.base = requestedBase;
             state.ownerSessionID = input.sessionID;
-            state.roster[input.sessionID] = { role: "tower", mission: null, status: "active" };
+            state.roster[input.sessionID] = activeRosterEntry("tower", null);
           },
           {
             type: "mode-on",
@@ -194,7 +194,7 @@ export function createTowerMode(options: TowerModeOptions): TowerMode {
             next.ownerSessionID = null;
             next.missions = Array.from(new Set([...next.missions, ...missionIDs])).sort();
             const owner = next.roster[input.sessionID];
-            if (owner) owner.status = "released";
+            if (owner) next.roster[input.sessionID] = releaseRosterEntry(owner);
           },
           { type: "mode-off", sessionID: input.sessionID },
         );

@@ -36,6 +36,24 @@ import { isInScope, normalizeRepoPath, normalizeScope, validateScope } from "./s
 import type { WorkItemFormat, WorkItemImporter, WorkItemScopeMap } from "./importer";
 import { createCloseout } from "./closeout";
 import { createLocalTicketCloseAdapter } from "./ticket-close";
+import {
+  abandonRosterEntry,
+  activeRosterEntry,
+  armExpectedInterrupt,
+  clearRosterLifecycle,
+  completeReviewRoster,
+  isRosterDeathWarning,
+  LifecycleAbort,
+  pauseRosterEntry,
+  planSessionLifecycle,
+  planSessionLifecyclePreflight,
+  releaseRosterEntry,
+  resetReviewerRosterEntry,
+  resumeRosterEntry,
+  steerRosterEntry,
+} from "./roster-lifecycle";
+
+export { isRosterDeathWarning } from "./roster-lifecycle";
 
 export type MissionStatus =
   | "planned"
@@ -264,22 +282,6 @@ function snapshotSensitiveFailure(paths: string[], base: string) {
   );
 }
 
-function clearRosterLifecycle(entry: RosterEntry): void {
-  delete entry.lifecycle;
-  delete entry.lifecycleAt;
-  delete entry.lifecycleDetail;
-  delete entry.diedAt;
-  delete entry.deathStatus;
-  delete entry.deathReason;
-  delete entry.expectedInterrupt;
-}
-
-function clearRosterLifecycleKeepingInterrupt(entry: RosterEntry): void {
-  const expectedInterrupt = entry.expectedInterrupt;
-  clearRosterLifecycle(entry);
-  if (expectedInterrupt !== undefined) entry.expectedInterrupt = expectedInterrupt;
-}
-
 function normalizeArtifactPaths(paths: string[]): { ok: true; paths: string[] } | { ok: false; message: string } {
   const normalized: string[] = [];
   for (const raw of paths) {
@@ -361,20 +363,6 @@ export function reviewBindingFor(
 
 export function needsWorkerConflictResolution(mission: Mission): boolean {
   return mission.status === "blocked" && mission.blockers.some(isConflictBlocker);
-}
-
-export function isRosterDeathWarning(
-  entry: Pick<RosterEntry, "role" | "mission" | "diedAt">,
-  missionStatusOf: (missionID: string) => string | undefined,
-  isTerminal: (status: string) => boolean,
-): boolean {
-  if (entry.role !== "worker" && entry.role !== "reviewer") return false;
-  if (typeof entry.diedAt !== "string" || entry.diedAt.length === 0) return false;
-  if (typeof entry.mission === "string" && entry.mission.length > 0) {
-    const status = missionStatusOf(entry.mission);
-    if (status !== undefined && isTerminal(status)) return false;
-  }
-  return true;
 }
 
 async function removeOrMissing(
@@ -814,7 +802,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
 
   function reactivateWorker(tx: TowerTransaction, mission: Mission): void {
     if (mission.owner) {
-      tx.state.roster[mission.owner] = { role: "worker", mission: mission.id, status: "active" };
+      tx.state.roster[mission.owner] = activeRosterEntry("worker", mission.id);
     }
   }
 
@@ -1180,7 +1168,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             const previous = tx.state.roster[mission.owner];
             if (previous) clearRosterLifecycle(previous);
           }
-          tx.state.roster[sessionID] = { role: "worker", mission: mission.id, status: "active" };
+          tx.state.roster[sessionID] = activeRosterEntry("worker", mission.id);
         },
         { type: "mission-spawned", missionID: mission.id, sessionID, worktree: directory, branch: mission.branch, ...(spawnBase ? { spawnBase } : {}) },
       );
@@ -1291,79 +1279,61 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     async lifecycle(input) {
       const state = await readState();
       if (!state || state.mode !== "on") return fail("mode-off", "Tower is off.");
-      const entry = state.roster[input.sessionID];
-      const isFinalReviewer =
-        entry?.role === "reviewer" &&
-        !entry.mission &&
-        state.finalReview?.status === "pending" &&
-        state.finalReview.reviewerSessionID === input.sessionID;
-      if (!entry || (entry.role !== "worker" && entry.role !== "reviewer") || (!entry.mission && !isFinalReviewer)) {
-        return fail("not-roster", `Session ${input.sessionID} is not a Tower worker or reviewer.`);
-      }
-      const rosterMissionID = entry.mission ?? "final-review";
-      if (
-        input.state === "interrupted" &&
-        typeof entry.expectedInterrupt === "string" &&
-        entry.expectedInterrupt.length > 0
-      ) {
-        await store.updateState(
-          (current) => {
-            const roster = current.roster[input.sessionID];
-            if (roster) delete roster.expectedInterrupt;
+      const logEvent: Record<string, unknown> = {};
+      let notifyText: string | undefined;
+      try {
+        const result = await store.transaction(
+          async (tx) => {
+            const facts = {
+              stateMode: tx.state.mode,
+              entry: tx.state.roster[input.sessionID],
+              finalReviewStatus: tx.state.finalReview?.status,
+              finalReviewReviewerID: tx.state.finalReview?.reviewerSessionID,
+              now: "",
+              sessionID: input.sessionID,
+              inputState: input.state,
+              detail: input.detail,
+            };
+            const applyDecision = (decision: ReturnType<typeof planSessionLifecycle>) => {
+              if (decision.kind === "fail" || decision.kind === "noop") {
+                throw new LifecycleAbort(decision.result);
+              }
+              Object.assign(logEvent, decision.logEvent);
+              if (decision.kind === "record") {
+                notifyText = decision.notifyText;
+                return { ok: true as const, message: decision.message };
+              }
+              return decision.result;
+            };
+            const preflight = planSessionLifecyclePreflight(facts);
+            if (preflight) return applyDecision(preflight);
+
+            const entry = facts.entry!;
+            const mission = entry.mission
+              ? ((await tx.readMission(entry.mission)) as Mission | undefined)
+              : undefined;
+            const isDeath = input.state === "failed" || input.state === "interrupted";
+            const review =
+              !isDeath && entry.role === "reviewer" && entry.mission && mission
+                ? await tx.readReview(mission.id)
+                : undefined;
+            return applyDecision(
+              planSessionLifecycle({
+                ...facts,
+                missionStatus: mission?.status,
+                review,
+                now: now(),
+              }),
+            );
           },
-          {
-            type: "session-lifecycle-expected-interrupt",
-            sessionID: input.sessionID,
-            missionID: rosterMissionID,
-            expected: entry.expectedInterrupt,
-          },
+          logEvent,
         );
-        return { ok: true, message: `Ignored expected interrupt for ${rosterMissionID}.` };
+        if (notifyText) await notifyTower(notifyText);
+        return result;
+      } catch (error) {
+        if (error instanceof LifecycleAbort) return error.result;
+        throw error;
       }
-      const mission = entry.mission ? await readMission(entry.mission) : undefined;
-      const isDeath = input.state === "failed" || input.state === "interrupted";
-      if (!isDeath) {
-        if (isFinalReviewer) {
-          return { ok: true, message: "No lifecycle update is needed for the final reviewer." };
-        }
-        if (!mission) return fail("not-found", `Mission not found: ${entry.mission}`);
-        const review = entry.role === "reviewer" ? await store.readReview(mission.id) : undefined;
-        const expectsCompletion = entry.role === "worker"
-          ? mission.status === "active"
-          : mission.status === "completed" && review?.status === "pending" && review.reviewerSessionID === input.sessionID;
-        if (!expectsCompletion) return { ok: true, message: "No lifecycle update is needed." };
-      }
-      const missionID = mission?.id ?? rosterMissionID;
-      let lifecycle: NonNullable<RosterEntry["lifecycle"]>;
-      if (input.state === "idle") {
-        lifecycle = entry.role === "worker" ? "idle-without-complete" : "idle-without-review";
-      } else if (input.state === "failed") {
-        lifecycle = "execution-failed";
-      } else {
-        lifecycle = "execution-interrupted";
-      }
-      if (entry.status === "released" && entry.lifecycle === lifecycle && (!isDeath || entry.diedAt)) {
-        return { ok: true, message: `Lifecycle state ${lifecycle} was already recorded.` };
-      }
-      await store.updateState(
-        (current) => {
-          const roster = current.roster[input.sessionID];
-          if (!roster) return;
-          roster.status = "released";
-          roster.lifecycle = lifecycle;
-          if (input.detail) roster.lifecycleDetail = input.detail;
-          roster.lifecycleAt = now();
-          if (isDeath) {
-            roster.diedAt = now();
-            roster.deathStatus = input.state;
-            if (input.detail !== undefined) roster.deathReason = input.detail.slice(0, 500);
-            delete roster.expectedInterrupt;
-          }
-        },
-        { type: "session-lifecycle", sessionID: input.sessionID, missionID, lifecycle, detail: input.detail },
-      );
-      await notifyTower(`Session ${input.sessionID} for ${missionID}: ${lifecycle}.`);
-      return { ok: true, message: `Recorded ${lifecycle} for ${missionID}.` };
     },
 
     async plan(input) {
@@ -1616,7 +1586,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       await store.transaction(
         async (tx) => {
           await tx.writeMission(updated);
-          tx.state.roster[input.sessionID] = { ...roster, status: "released" };
+          tx.state.roster[input.sessionID] = releaseRosterEntry(roster);
         },
         {
           type: "mission-completed",
@@ -1786,7 +1756,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         async (tx) => {
           await tx.writeMission(updated);
           await tx.writeReview(review);
-          tx.state.roster[reviewerSessionID] = { role: "reviewer", mission: mission.id, status: "active" };
+          tx.state.roster[reviewerSessionID] = activeRosterEntry("reviewer", mission.id);
         },
         { type: "review-requested", missionID: mission.id, round, reviewerSessionID, tip: review.tip },
       );
@@ -1863,10 +1833,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           await tx.writeReview(completedReview);
           await tx.writeMission(updated);
           const current = tx.state.roster[input.sessionID];
-          if (current) {
-            current.status = "released";
-            clearRosterLifecycleKeepingInterrupt(current);
-          }
+          if (current) completeReviewRoster(current);
           if (input.status !== "clean") {
             reactivateWorker(tx, mission);
           }
@@ -2097,7 +2064,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         await store.transaction(
           async (tx) => {
             await tx.writeMission(updated);
-            tx.state.roster[mission.owner!] = { ...worker, status: "released" };
+            tx.state.roster[mission.owner!] = releaseRosterEntry(worker);
           },
           { type: "mission-merged", missionID: mission.id, branch: mission.branch, mergedTip, noop: true },
         );
@@ -2251,7 +2218,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       await store.transaction(
         async (tx) => {
           await tx.writeMission(updated);
-          tx.state.roster[mission.owner!] = { ...worker, status: "released" };
+          tx.state.roster[mission.owner!] = releaseRosterEntry(worker);
         },
         {
           type: "mission-merged",
@@ -2606,7 +2573,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (sessions.interrupt) {
         await store.updateState((current) => {
           const entry = current.roster[review.reviewerSessionID!];
-          if (entry) entry.expectedInterrupt = "retry-review";
+          if (entry) armExpectedInterrupt(entry, "retry-review");
         });
         await sessions.interrupt(review.reviewerSessionID).catch(() => undefined);
       }
@@ -2622,14 +2589,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           await tx.writeReview(retriedReview);
           await tx.writeMission(updated);
           const current = tx.state.roster[review.reviewerSessionID!];
-          tx.state.roster[review.reviewerSessionID!] = {
-            role: "reviewer",
-            mission: mission.id,
-            status: "active",
-            ...(current?.expectedInterrupt !== undefined
-              ? { expectedInterrupt: current.expectedInterrupt }
-              : {}),
-          };
+          tx.state.roster[review.reviewerSessionID!] = resetReviewerRosterEntry(current, mission.id);
         },
         { type: "review-retried", missionID: mission.id, round: review.round, reviewerSessionID: review.reviewerSessionID, retryCount: retriedReview.retryCount },
       );
@@ -2665,12 +2625,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         async (tx) => {
           await tx.writeMission(updated);
           const roster = tx.state.roster[mission.owner!];
-          if (roster) {
-            roster.status = "released";
-            roster.lifecycle = "paused";
-            roster.lifecycleAt = timestamp;
-            if (sessions.interrupt) roster.expectedInterrupt = "pause";
-          }
+          if (roster) pauseRosterEntry(roster, timestamp, Boolean(sessions.interrupt));
         },
         { type: "mission-paused", missionID: mission.id, sessionID: mission.owner },
       );
@@ -2713,15 +2668,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             }
             for (const [sessionID, entry] of Object.entries(tx.state.roster)) {
               if (entry.mission !== mission.id || (entry.role !== "worker" && entry.role !== "reviewer")) continue;
-              tx.state.roster[sessionID] = {
-                ...entry,
-                status: "released",
-                lifecycle: "mission-abandoned",
-                lifecycleAt: timestamp,
-                ...(sessions.interrupt && sessionsToStop.has(sessionID)
-                  ? { expectedInterrupt: "abandon" as const }
-                  : {}),
-              };
+              tx.state.roster[sessionID] = abandonRosterEntry(
+                entry,
+                timestamp,
+                Boolean(sessions.interrupt && sessionsToStop.has(sessionID)),
+              );
             }
           },
           { type: "mission-abandoned", missionID: mission.id, branch: mission.branch, worktree: mission.worktree },
@@ -2765,7 +2716,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       if (sessions.interrupt) {
         await store.updateState((current) => {
           const roster = current.roster[mission.owner!];
-          if (roster) roster.expectedInterrupt = "resume";
+          if (roster) armExpectedInterrupt(roster, "resume");
         });
         await sessions.interrupt(mission.owner).catch(() => undefined);
       }
@@ -2775,10 +2726,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         async (tx) => {
           await tx.writeMission(updated);
           const roster = tx.state.roster[mission.owner!];
-          if (roster) {
-            roster.status = "active";
-            clearRosterLifecycleKeepingInterrupt(roster);
-          }
+          if (roster) resumeRosterEntry(roster);
         },
         { type: "mission-resumed", missionID: mission.id, sessionID: mission.owner, previousStatus: mission.status },
       );
@@ -2937,10 +2885,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         }
         await store.updateState((state) => {
           const entry = state.roster[mission.owner!];
-          if (entry) {
-            entry.status = "active";
-            clearRosterLifecycle(entry);
-          }
+          if (entry) steerRosterEntry(entry);
         });
         await noteProgress();
         return { ok: true, message: `Sent steering message to the worker for ${mission.id}.` };
@@ -3032,7 +2977,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         await store.transaction(
           async (tx) => {
             tx.state.finalReview = pending;
-            tx.state.roster[reviewerSessionID] = { role: "reviewer", mission: null, status: "active" };
+            tx.state.roster[reviewerSessionID] = activeRosterEntry("reviewer", null);
           },
           { type: "final-review-requested", target: input.target, targetTip, integrationTip, reviewerSessionID },
         );
@@ -3089,7 +3034,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
               throw new Error("no-pending-final-review: No matching final review is pending.");
             }
             tx.state.finalReview = completed;
-            tx.state.roster[input.sessionID] = { ...roster, status: "released" };
+            tx.state.roster[input.sessionID] = releaseRosterEntry(roster);
           },
           { type: "final-review-completed", target: review.target, targetTip: review.targetTip, integrationTip: review.integrationTip, status: input.status, reviewerSessionID: input.sessionID },
         );
