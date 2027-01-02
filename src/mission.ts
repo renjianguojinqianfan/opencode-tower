@@ -11,7 +11,18 @@ import {
   type GitPort,
 } from "./git";
 import { basename } from "node:path";
-import { classifyWakeFailure, parseRetryAfterMs, wakeBackoffDelayMs } from "./backoff";
+import { classifyWakeFailure, parseRetryAfterMs } from "./backoff";
+import {
+  applyAutoWakePaused,
+  applyAutoWakeSent,
+  clearWakeBackoffFields,
+  computeNextWakeBackoff,
+  confirmPendingGaps,
+  decideAutoWake,
+  hasWakeBackoffState,
+  markGapsAlerted,
+  pruneGapTracking,
+} from "./auto-wake-policy";
 import { TOWER_TOOLS } from "./roles";
 import {
   MISSION_ID_PATTERN,
@@ -23,7 +34,6 @@ import {
   type ReviewBinding,
   type ReviewFile,
   type StoredFinding,
-  type TowerAutoWakeState,
   type TowerState,
   type TowerTransaction,
   sameReviewBinding,
@@ -589,9 +599,11 @@ export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
 export const FINAL_REVIEW_VERDICTS = ["clean", "hold"] as const;
 export type FinalReviewVerdict = (typeof FINAL_REVIEW_VERDICTS)[number];
 
-export const MAX_AUTO_WAKES = 8;
-export const AUTO_WAKE_COOLDOWN_MS = 300_000;
-export const RECONCILE_ALERT_CAP = 200;
+export {
+  AUTO_WAKE_COOLDOWN_MS,
+  MAX_AUTO_WAKES,
+  RECONCILE_ALERT_CAP,
+} from "./auto-wake-policy";
 export const MAX_SUBJECT_LENGTH = 200;
 export const MAX_BODY_LENGTH = 4000;
 export const MAX_NOTIFY_BODY_LENGTH = 500;
@@ -800,33 +812,20 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
     alertedGaps.clear();
     try {
       const state = await readState();
-      const autoWake = state?.autoWake;
-      if (!autoWake) return;
-      if (
-        autoWake.consecutive === undefined &&
-        autoWake.pausedAt === undefined &&
-        autoWake.backoffUntil === undefined &&
-        autoWake.backoffKind === undefined &&
-        autoWake.backoffFailures === undefined
-      ) {
-        return;
-      }
+      if (!hasWakeBackoffState(state?.autoWake)) return;
       await store.updateState((current) => {
         const wake = current.autoWake;
         if (!wake) return;
-        delete wake.consecutive;
-        delete wake.pausedAt;
-        delete wake.backoffUntil;
-        delete wake.backoffKind;
-        delete wake.backoffFailures;
+        clearWakeBackoffFields(wake);
       });
     } catch {
       // Progress bookkeeping must never fail the operation itself.
     }
   }
 
-  function gapFingerprint(gap: ReconcileGap): string {
-    return `${gap.reason}:${gap.missionID ?? ""}:${gap.sessionID ?? ""}`;
+  async function finishWithProgress<T extends { ok: true }>(result: T): Promise<T> {
+    await noteProgress();
+    return result;
   }
 
   function autoWakeDigest(gaps: ReconcileGap[]): string {
@@ -1164,12 +1163,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       );
     }
 
-    await noteProgress();
-    return {
+    return await finishWithProgress({
       ok: true,
       message: `Spawned ${mission.id} on ${mission.branch} in ${directory}.`,
       data: { mission: updated, sessionID, worktree: directory },
-    };
+    });
   }
 
   const service: MissionService = {
@@ -1241,12 +1239,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         }
         return storeFailure(error);
       }
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Applied ${missions.length} work item(s) as missions.`,
         data: { ...planned.data, applied: missions },
-      };
+      });
     },
 
     async lifecycle(input) {
@@ -1404,8 +1401,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         { type: "missions-planned", ids: planned.map((mission) => mission.id) },
       );
 
-      await noteProgress();
-      return { ok: true, message: `Planned ${planned.length} mission(s).`, data: { missions: planned } };
+      return await finishWithProgress({ ok: true, message: `Planned ${planned.length} mission(s).`, data: { missions: planned } });
     },
 
     async spawn(input) {
@@ -1570,8 +1566,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       );
 
       await notifyTower(`Mission ${mission.id} completed at ${completionTip}: ${updated.completionReport}`);
-      await noteProgress();
-      return { ok: true, message: `Mission ${mission.id} completed at ${completionTip}.`, data: { mission: updated, tip: completionTip } };
+      return await finishWithProgress({ ok: true, message: `Mission ${mission.id} completed at ${completionTip}.`, data: { mission: updated, tip: completionTip } });
     },
 
     async sendMessage(input) {
@@ -1746,12 +1741,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         );
       }
 
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Review round ${round} requested for ${mission.id} at ${review.tip}.`,
         data: { mission: updated, review, sessionID: reviewerSessionID },
-      };
+      });
     },
 
     async review(input) {
@@ -1845,8 +1839,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         }
       }
 
-      await noteProgress();
-      return { ok: true, message: `Review ${input.status} recorded for ${mission.id}.`, data: { mission: updated, review: completedReview } };
+      return await finishWithProgress({ ok: true, message: `Review ${input.status} recorded for ${mission.id}.`, data: { mission: updated, review: completedReview } });
     },
 
     async merge(input: {
@@ -2015,12 +2008,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           { type: "mission-merged", missionID: mission.id, branch: mission.branch, mergedTip, noop: true },
         );
         const advance = await advanceAfterMerge(mission.id, input.model);
-        await noteProgress();
-        return {
+        return await finishWithProgress({
           ok: true,
           message: `Survey ${mission.id} merged as noop without touching ${state.base}; newly ready=${advance.newlyReady.length}, spawned=${advance.spawned.length}.`,
           data: { mission: updated, mergedTip, ...advance },
-        };
+        });
       }
 
       const missionTip = gate.missionTip!;
@@ -2120,12 +2112,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         },
       );
       const advance = await advanceAfterMerge(mission.id, input.model);
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Merged ${mission.branch} into ${state.base} with --no-ff (${mergedTip}); newly ready=${advance.newlyReady.length}, spawned=${advance.spawned.length}.`,
         data: { mission: updated, mergedTip, ...advance },
-      };
+      });
     },
 
     async rebase(input) {
@@ -2154,8 +2145,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       const baseTip = await git.branchTip(state.base);
       const missionTip = await git.head(mission.worktree);
       if (await git.isAncestor(baseTip, missionTip)) {
-        await noteProgress();
-        return { ok: true, message: `Mission ${mission.id} already contains ${state.base}.`, data: { mission, tip: missionTip } };
+        return await finishWithProgress({ ok: true, message: `Mission ${mission.id} already contains ${state.base}.`, data: { mission, tip: missionTip } });
       }
       const fromCommit = (await git.branchExists(mission.branch)) ? await git.branchTip(mission.branch) : missionTip;
       const worktree = mission.worktree;
@@ -2224,8 +2214,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           ...(isArtifact ? { acceptanceCleared: hadAcceptanceRecord } : {}),
         },
       );
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: isArtifact
           ? hadAcceptanceRecord
@@ -2233,7 +2222,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             : `Rebased ${mission.branch} onto ${state.base} at ${newTip}; no artifact acceptance was recorded for the old tip, so accept the new tip before merging.`
           : `Rebased ${mission.branch} onto ${state.base} at ${newTip}; conflict-free rebase waives the previous clean review.`,
         data: { mission: updated, tip: newTip },
-      };
+      });
     },
 
     async teardown(input) {
@@ -2367,12 +2356,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         }
       }
 
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Removed ${removed.length} worktree(s); branches and .tower/comms were retained. Tower stays on.`,
         data: { removed, skipped: [] },
-      };
+      });
     },
 
     async retryReview(input) {
@@ -2429,12 +2417,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       } catch (error) {
         return fail("reviewer-prompt-failed", errorMessage(error));
       }
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Retried review round ${review.round} for ${mission.id} with the existing reviewer session.`,
         data: { mission: updated, review: retriedReview, sessionID: review.reviewerSessionID },
-      };
+      });
     },
 
     async pause(input) {
@@ -2458,8 +2445,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       );
       if (sessions.interrupt) await sessions.interrupt(mission.owner).catch(() => undefined);
       await notifyTower(`Mission ${mission.id} paused; worker ${mission.owner} was interrupted.`);
-      await noteProgress();
-      return { ok: true, message: `Paused ${mission.id}; its worker, branch, and worktree were retained.`, data: { mission: updated } };
+      return await finishWithProgress({ ok: true, message: `Paused ${mission.id}; its worker, branch, and worktree were retained.`, data: { mission: updated } });
     },
 
     async abandon(input) {
@@ -2515,8 +2501,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         if (sessions.interrupt) await sessions.interrupt(sessionID).catch(() => undefined);
       }
       await notifyTower(`Mission ${mission.id} abandoned; branch ${mission.branch} and worktrees were retained.`);
-      await noteProgress();
-      return { ok: true, message: `Abandoned ${mission.id}; branch and worktrees were retained.`, data: { mission: updated } };
+      return await finishWithProgress({ ok: true, message: `Abandoned ${mission.id}; branch and worktrees were retained.`, data: { mission: updated } });
     },
 
     async resume(input) {
@@ -2562,8 +2547,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       } catch (error) {
         return fail("resume-failed", errorMessage(error));
       }
-      await noteProgress();
-      return { ok: true, message: `Resumed worker ${mission.owner} for ${mission.id}.`, data: { mission: updated } };
+      return await finishWithProgress({ ok: true, message: `Resumed worker ${mission.owner} for ${mission.id}.`, data: { mission: updated } });
     },
 
     async mission(input) {
@@ -2655,12 +2639,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
             ...(summary ? { summary } : {}),
           },
         );
-        await noteProgress();
-        return {
+        return await finishWithProgress({
           ok: true,
           message: `Accepted artifact mission ${mission.id} at tip ${acceptanceTip}.`,
           data: { mission: updated, acceptance },
-        };
+        });
       }
       if (action === "review" || action === "resume" || action === "pause" || action === "abandon" || action === "retry-review") {
         if (!input.missionID) return fail("missing-mission", `Mission id is required for action ${action}.`);
@@ -2701,8 +2684,7 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
           const entry = state.roster[mission.owner!];
           if (entry) steerRosterEntry(entry);
         });
-        await noteProgress();
-        return { ok: true, message: `Sent steering message to the worker for ${mission.id}.` };
+        return await finishWithProgress({ ok: true, message: `Sent steering message to the worker for ${mission.id}.` });
       }
       if (input.missionID) {
         const mission = await readMission(input.missionID);
@@ -2743,24 +2725,22 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         } else {
           const closed = await closeFinalTickets(existing);
           if (!closed.ok) return closed;
-          await noteProgress();
-          return {
+          return await finishWithProgress({
             ok: true,
             message: `Final review ${closed.data.status}; tickets closed=${closed.data.ticketsClosed}.`,
             data: await finalizeData(closed.data),
-          };
+          });
         }
       }
       const inspected = await inspectFinalizeCheckout(input.target);
       if (!inspected.ok) return inspected;
       const { targetTip, integrationTip } = inspected.data;
       if (existing && sameReviewBinding(existing, { target: input.target, targetTip, integrationTip })) {
-        await noteProgress();
-        return {
+        return await finishWithProgress({
           ok: true,
           message: `Final review is already ${existing.status} for ${input.target} at ${integrationTip}.`,
           data: await finalizeData(existing),
-        };
+        });
       }
 
       const missions = (await store.listMissions()) as Mission[];
@@ -2806,12 +2786,11 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       } catch (error) {
         return fail("final-reviewer-prompt-failed", errorMessage(error));
       }
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Started final review of ${input.target}..${integrationTip} in read-only session ${reviewerSessionID}.`,
         data: await finalizeData(pending),
-      };
+      });
     },
 
     async submitFinalReview(input) {
@@ -2862,20 +2841,18 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         const closed = await closeFinalTickets(completed);
         if (!closed.ok) return closed;
         await notifyTower(`Final review clean for ${completed.target} at ${completed.integrationTip}; closed ${closed.data.closedTickets.length} ticket(s).`);
-        await noteProgress();
-        return {
+        return await finishWithProgress({
           ok: true,
           message: `Final review clean; closed ${closed.data.closedTickets.length} local ticket(s).`,
           data: await finalizeData(closed.data),
-        };
+        });
       }
       await notifyTower(`Final review hold for ${completed.target} at ${completed.integrationTip}: ${completed.summary ?? ""}`.trim());
-      await noteProgress();
-      return {
+      return await finishWithProgress({
         ok: true,
         message: `Final review hold; local tickets were retained.`,
         data: await finalizeData(completed),
-      };
+      });
     },
 
     async reconcile() {
@@ -2976,26 +2953,12 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       }
 
       const currentKeys = new Set(gaps.map((gap) => gap.key));
-      for (const key of Array.from(pendingGaps.keys())) {
-        if (!currentKeys.has(key)) pendingGaps.delete(key);
-      }
-      for (const key of Array.from(alertedGaps)) {
-        if (!currentKeys.has(key)) alertedGaps.delete(key);
-      }
+      pruneGapTracking(pendingGaps, alertedGaps, currentKeys);
 
       // Two-tick confirmation: keep the pending entry until a wake is actually
       // delivered. Skips (backoff/paused) and notify failures must not promote
       // the gap to alerted, otherwise a persistent gap could never wake again.
-      const confirmed: ReconcileGap[] = [];
-      for (const gap of gaps) {
-        if (alertedGaps.has(gap.key)) continue;
-        const fingerprint = gapFingerprint(gap);
-        if (pendingGaps.get(gap.key) === fingerprint) {
-          confirmed.push(gap);
-        } else {
-          pendingGaps.set(gap.key, fingerprint);
-        }
-      }
+      const confirmed = confirmPendingGaps(pendingGaps, alertedGaps, gaps);
 
       if (confirmed.length === 0) {
         return {
@@ -3005,50 +2968,38 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         };
       }
 
-      const backoffUntil = state.autoWake?.backoffUntil;
-      const backoffUntilMs = typeof backoffUntil === "string" ? Date.parse(backoffUntil) : NaN;
-      if (Number.isFinite(backoffUntilMs) && nowMs < backoffUntilMs) {
-        return {
-          ok: true,
-          message: `Auto-wake is in backoff until ${backoffUntil}.`,
-          data: { gaps: confirmed, woke: false, skipped: "backoff" },
-        };
-      }
-
-      const consecutive = state.autoWake?.consecutive ?? 0;
-      let retryAfterCooldown = false;
-      if (consecutive >= MAX_AUTO_WAKES) {
-        const pausedAtMs =
-          typeof state.autoWake?.pausedAt === "string" ? Date.parse(state.autoWake.pausedAt) : NaN;
-        if (!Number.isFinite(pausedAtMs)) {
+      const decision = decideAutoWake({ autoWake: state.autoWake, nowMs });
+      switch (decision.kind) {
+        case "backoff":
+          return {
+            ok: true,
+            message: decision.message,
+            data: { gaps: confirmed, woke: false, skipped: "backoff" },
+          };
+        case "mark-paused": {
           const pausedEvent: Record<string, unknown> = { type: "auto-wake-paused", gaps: confirmed };
-          await store.updateState(
-            (currentState) => {
-              const prev = currentState.autoWake ?? {};
-              const latestConsecutive = prev.consecutive ?? consecutive;
-              currentState.autoWake = {
-                ...prev,
-                consecutive: latestConsecutive,
-                pausedAt: prev.pausedAt ?? timestamp,
-              };
-              pausedEvent.consecutive = latestConsecutive;
-            },
-            pausedEvent,
-          );
+          await store.updateState((currentState) => {
+            currentState.autoWake = applyAutoWakePaused(
+              currentState.autoWake,
+              timestamp,
+              decision.consecutive,
+              pausedEvent,
+            );
+          }, pausedEvent);
           return {
             ok: true,
-            message: `Auto-wake paused after ${consecutive} wake(s) without progress.`,
+            message: decision.message,
             data: { gaps: confirmed, woke: false, skipped: "paused" },
           };
         }
-        if (nowMs - pausedAtMs < AUTO_WAKE_COOLDOWN_MS) {
+        case "paused":
           return {
             ok: true,
-            message: `Auto-wake paused until ${new Date(pausedAtMs + AUTO_WAKE_COOLDOWN_MS).toISOString()}.`,
+            message: decision.message,
             data: { gaps: confirmed, woke: false, skipped: "paused" },
           };
-        }
-        retryAfterCooldown = true;
+        case "wake":
+          break;
       }
 
       try {
@@ -3061,35 +3012,16 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
         );
       }
 
-      for (const gap of confirmed) {
-        pendingGaps.delete(gap.key);
-        alertedGaps.add(gap.key);
-        while (alertedGaps.size > RECONCILE_ALERT_CAP) {
-          const oldest = alertedGaps.values().next().value;
-          if (oldest === undefined) break;
-          alertedGaps.delete(oldest);
-        }
-      }
+      markGapsAlerted(pendingGaps, alertedGaps, confirmed);
       const wakeEvent: Record<string, unknown> = { type: "auto-wake", gaps: confirmed };
-      let nextConsecutive = 0;
-      await store.updateState(
-        (currentState) => {
-          const latest = currentState.autoWake ?? {};
-          nextConsecutive = retryAfterCooldown ? MAX_AUTO_WAKES : (latest.consecutive ?? 0) + 1;
-          const next: TowerAutoWakeState = {
-            ...latest,
-            consecutive: nextConsecutive,
-            lastWakeAt: timestamp,
-          };
-          delete next.pausedAt;
-          delete next.backoffUntil;
-          delete next.backoffKind;
-          delete next.backoffFailures;
-          currentState.autoWake = next;
-          wakeEvent.consecutive = nextConsecutive;
-        },
-        wakeEvent,
-      );
+      await store.updateState((currentState) => {
+        currentState.autoWake = applyAutoWakeSent(
+          currentState.autoWake,
+          timestamp,
+          decision.retryAfterCooldown,
+          wakeEvent,
+        );
+      }, wakeEvent);
       return {
         ok: true,
         message: `Auto-wake notified the owner about ${confirmed.length} gap(s).`,
@@ -3105,23 +3037,15 @@ export function createMissionService(options: MissionServiceOptions): MissionSer
       const current = options.now?.() ?? new Date();
       const parsedRetryAfter = retryAfterMs ?? parseRetryAfterMs(message);
       const event: Record<string, unknown> = { type: "auto-wake-backoff", kind };
-      await store.updateState(
-        (currentState) => {
-          const failures = (currentState.autoWake?.backoffFailures ?? 0) + 1;
-          const delayMs = wakeBackoffDelayMs(kind, failures, parsedRetryAfter);
-          const backoffUntil = new Date(current.getTime() + delayMs).toISOString();
-          currentState.autoWake = {
-            ...(currentState.autoWake ?? {}),
-            backoffKind: kind,
-            backoffFailures: failures,
-            backoffUntil,
-          };
-          event.failures = failures;
-          event.delayMs = delayMs;
-          event.backoffUntil = backoffUntil;
-        },
-        event,
-      );
+      await store.updateState((currentState) => {
+        currentState.autoWake = computeNextWakeBackoff(
+          currentState.autoWake,
+          kind,
+          current.getTime(),
+          parsedRetryAfter,
+          event,
+        );
+      }, event);
     },
 
     async ownerSucceeded(sessionID: string) {

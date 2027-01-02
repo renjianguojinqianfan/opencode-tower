@@ -5116,4 +5116,59 @@ describe("mission service", () => {
       Array.from({ length: MAX_INBOX_MESSAGES }, (_, offset) => `m-${total - MAX_INBOX_MESSAGES + offset}`),
     );
   });
+
+  test("failed resume prompt preserves autoWake counters and backoff", async () => {
+    const { service, store, sessions } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok) throw new Error(spawned.message);
+    sessions.live.set(spawned.data!.sessionID, false);
+    await store.updateState((state) => {
+      state.autoWake = {
+        consecutive: 3,
+        backoffKind: "overload",
+        backoffFailures: 2,
+        lastWakeAt: "2026-01-01T00:00:00.000Z",
+      };
+    });
+    sessions.promptError = "provider down";
+
+    const result = await service.mission({ missionID: "t1", action: "resume" });
+
+    expect(result).toMatchObject({ ok: false, reason: "resume-failed" });
+    expect((await store.readState())?.autoWake).toEqual({
+      consecutive: 3,
+      backoffKind: "overload",
+      backoffFailures: 2,
+      lastWakeAt: "2026-01-01T00:00:00.000Z",
+    });
+  });
+
+  test("successful steer preserves lastWakeAt and clears only dirty wake counters", async () => {
+    const { service, store } = await harness();
+    await plan(service);
+    const spawned = await service.spawn({ missionID: "t1" });
+    if (!spawned.ok) throw new Error(spawned.message);
+    const clean = { lastWakeAt: "2026-01-01T00:00:00.000Z" };
+    await store.updateState((state) => {
+      state.autoWake = clean;
+    });
+
+    expect(await service.mission({ missionID: "t1", action: "steer", text: "go" })).toMatchObject({ ok: true });
+    expect((await store.readState())?.autoWake).toEqual(clean);
+
+    await store.updateState((state) => {
+      state.autoWake = {
+        consecutive: 4,
+        pausedAt: "2026-01-01T00:01:00.000Z",
+        backoffUntil: "2026-01-01T00:05:00.000Z",
+        backoffKind: "quota",
+        backoffFailures: 1,
+        lastWakeAt: clean.lastWakeAt,
+      };
+    });
+
+    expect(await service.mission({ missionID: "t1", action: "steer", text: "go" })).toMatchObject({ ok: true });
+    expect((await store.readState())?.autoWake).toEqual(clean);
+  });
 });
