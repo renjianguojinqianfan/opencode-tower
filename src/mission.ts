@@ -597,7 +597,7 @@ export interface MergePrecheckResult {
   blocks: Array<{ reason: string; message: string }>;
 }
 
-const MISSION_ACTIONS = [
+export const MISSION_ACTIONS = [
   "status",
   "review",
   "steer",
@@ -612,6 +612,12 @@ const MISSION_ACTIONS = [
 ] as const;
 
 export type MissionAction = (typeof MISSION_ACTIONS)[number];
+
+export const REVIEW_VERDICTS = ["clean", "hold", "fix-then-merge"] as const;
+export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
+
+export const FINAL_REVIEW_VERDICTS = ["clean", "hold"] as const;
+export type FinalReviewVerdict = (typeof FINAL_REVIEW_VERDICTS)[number];
 
 export const MAX_AUTO_WAKES = 8;
 export const AUTO_WAKE_COOLDOWN_MS = 300_000;
@@ -671,7 +677,7 @@ export interface MissionService {
   review(input: {
     sessionID: string;
     missionID: string;
-    status: "clean" | "hold" | "fix-then-merge";
+    status: ReviewVerdict;
     summary?: string;
     findings?: ReviewFinding[];
   }): Promise<ServiceResult<{ mission: Mission; review: ReviewFile }>>;
@@ -704,7 +710,7 @@ export interface MissionService {
   finalize(input: { target: string; model?: SessionModel }): Promise<ServiceResult<FinalizeResult>>;
   submitFinalReview(input: {
     sessionID: string;
-    status: "clean" | "hold";
+    status: FinalReviewVerdict;
     summary?: string;
     findings?: ReviewFinding[];
   }): Promise<ServiceResult<FinalizeResult>>;

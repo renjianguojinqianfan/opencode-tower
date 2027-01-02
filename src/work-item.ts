@@ -3,7 +3,9 @@ import { isValidBranchName } from "./git";
 import { normalizeScope, validateScope } from "./scope";
 import { MISSION_ID_PATTERN } from "./store";
 
-export type MissionKind = "build" | "survey" | "artifact";
+export const MISSION_KINDS = ["build", "survey", "artifact"] as const;
+
+export type MissionKind = (typeof MISSION_KINDS)[number];
 
 export interface WorkItem {
   id: string;

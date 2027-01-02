@@ -1,7 +1,16 @@
 import type { Plugin } from "@opencode/plugin";
-import type { Finding, ReviewFinding } from "./findings";
-import { normalizeSessionModel, type MissionService, type ServiceResult, type SessionModel } from "./mission";
-import type { WorkItem } from "./work-item";
+import { FINDING_TYPES, type Finding, type ReviewFinding } from "./findings";
+import {
+  FINAL_REVIEW_VERDICTS,
+  MISSION_ACTIONS,
+  REVIEW_VERDICTS,
+  normalizeSessionModel,
+  type MissionAction,
+  type MissionService,
+  type ServiceResult,
+  type SessionModel,
+} from "./mission";
+import { MISSION_KINDS, type WorkItem } from "./work-item";
 import type { WorkItemScopeMap } from "./importer";
 import { withGitLease } from "./lease";
 import type { TowerStore } from "./store";
@@ -93,7 +102,7 @@ const MISSION_INPUT = {
   properties: {
     id: { type: "string" },
     title: { type: "string" },
-    kind: { type: "string", enum: ["build", "survey", "artifact"] },
+    kind: { type: "string", enum: [...MISSION_KINDS] },
     scope: { type: "array", items: { type: "string" } },
     deps: { type: "array", items: { type: "string" } },
     tasks: {
@@ -121,7 +130,7 @@ const WORK_ITEM_INPUT = {
   properties: {
     id: { type: "string" },
     title: { type: "string" },
-    kind: { type: "string", enum: ["build", "survey", "artifact"] },
+    kind: { type: "string", enum: [...MISSION_KINDS] },
     deps: { type: "array", items: { type: "string" } },
     acceptance: { type: "array", items: { type: "string" } },
     scope: { type: "array", items: { type: "string" } },
@@ -134,7 +143,7 @@ const WORK_ITEM_INPUT = {
 const FINDING_INPUT = {
   type: "object",
   properties: {
-    type: { type: "string", enum: ["bug", "improve", "vuln", "idea"] },
+    type: { type: "string", enum: [...FINDING_TYPES] },
     title: { type: "string" },
     severity: { type: "string" },
     summary: { type: "string" },
@@ -191,7 +200,7 @@ export async function registerTowerTools(
       },
       execute: async (input, context) => {
         await requireTowerOwner(store, context.sessionID);
-        return toResult(await mission.plan(input as { missions: never[] }));
+        return toResult(await mission.plan(input as Parameters<MissionService["plan"]>[0]));
       },
     });
 
@@ -294,19 +303,7 @@ export async function registerTowerTools(
           missionID: { type: "string" },
           action: {
             type: "string",
-            enum: [
-              "status",
-              "review",
-              "steer",
-              "resume",
-              "abandon",
-              "pause",
-              "retry-review",
-              "transcript",
-              "inbox",
-              "inbox-ack",
-              "accept",
-            ],
+            enum: [...MISSION_ACTIONS],
           },
           text: { type: "string" },
           messageID: { type: "string" },
@@ -321,18 +318,7 @@ export async function registerTowerTools(
           await mission.mission({
             ...(input as {
               missionID?: string;
-              action?:
-                | "status"
-                | "review"
-                | "steer"
-                | "resume"
-                | "abandon"
-                | "pause"
-                | "retry-review"
-                | "transcript"
-                | "inbox"
-                | "inbox-ack"
-                | "accept";
+              action?: MissionAction;
               text?: string;
               messageID?: string;
               acceptanceTip?: string;
@@ -476,7 +462,7 @@ export async function registerTowerTools(
         type: "object",
         properties: {
           missionID: { type: "string" },
-          status: { type: "string", enum: ["clean", "hold", "fix-then-merge"] },
+          status: { type: "string", enum: [...REVIEW_VERDICTS] },
           summary: { type: "string" },
           findings: FINDINGS_INPUT,
         },
@@ -489,7 +475,7 @@ export async function registerTowerTools(
             sessionID: context.sessionID,
             ...(input as {
               missionID: string;
-              status: "clean" | "hold" | "fix-then-merge";
+              status: (typeof REVIEW_VERDICTS)[number];
               summary?: string;
               findings?: ReviewFinding[];
             }),
@@ -505,7 +491,7 @@ export async function registerTowerTools(
       input: {
         type: "object",
         properties: {
-          status: { type: "string", enum: ["clean", "hold"] },
+          status: { type: "string", enum: [...FINAL_REVIEW_VERDICTS] },
           summary: { type: "string" },
           findings: FINDINGS_INPUT,
         },
@@ -517,7 +503,7 @@ export async function registerTowerTools(
           await withGitLease(context.sessionID, () =>
             mission.submitFinalReview({
               sessionID: context.sessionID,
-              ...(input as { status: "clean" | "hold"; summary?: string; findings?: ReviewFinding[] }),
+              ...(input as { status: (typeof FINAL_REVIEW_VERDICTS)[number]; summary?: string; findings?: ReviewFinding[] }),
             }),
           ),
         );
