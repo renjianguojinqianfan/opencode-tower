@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { missionGraphState } from "../src/graph";
@@ -14,7 +14,7 @@ import {
   type WorktreePort,
 } from "../src/mission";
 import { createTowerMode } from "../src/mode";
-import { TowerStore, type TowerTransaction } from "../src/store";
+import { TowerStore } from "../src/store";
 import type { WorkItem } from "../src/work-item";
 
 const dirs: string[] = [];
@@ -59,31 +59,10 @@ class GraphSessions implements SessionPort {
   async prompt(): Promise<void> {}
 }
 
-async function harness(ticketGraph = true, failing = false) {
+async function harness(ticketGraph = true) {
   const dir = await mkdtemp(join(tmpdir(), "tower wave two "));
   dirs.push(dir);
-  const healthyStore = new TowerStore(dir);
-  const failure = { missionID: undefined as string | undefined };
-  const store = failing
-    ? new Proxy(healthyStore, {
-        get(target, property) {
-          if (property !== "transaction") {
-            const value = Reflect.get(target, property, target) as unknown;
-            return typeof value === "function" ? value.bind(target) : value;
-          }
-          return async <T>(
-            run: (tx: TowerTransaction) => Promise<T> | T,
-            event?: Record<string, unknown>,
-          ): Promise<T> => target.transaction(async (tx) => run({
-            ...tx,
-            writeMission: async (mission) => {
-              if (mission.id === failure.missionID) throw new Error(`injected write failure: ${mission.id}`);
-              await tx.writeMission(mission);
-            },
-          }), event);
-        },
-      })
-    : healthyStore;
+  const store = new TowerStore(dir);
   await store.updateState((state) => {
     state.mode = "on";
     state.base = "main";
@@ -105,7 +84,7 @@ async function harness(ticketGraph = true, failing = false) {
     git,
     isSessionActive: async () => false,
   });
-  return { dir, store, service, mode, failWrite: (missionID: string | undefined) => { failure.missionID = missionID; } };
+  return { dir, store, service, mode };
 }
 
 const ITEMS: WorkItem[] = [
@@ -231,26 +210,38 @@ describe("ticket graph Wave 2 plan apply", () => {
   });
 
   test("a store failure rolls back partial writes and the same plan can be retried safely", async () => {
-    const { store, service, failWrite } = await harness(true, true);
+    const { store, service } = await harness();
     await service.plan({ missions: [{ id: "sentinel", title: "Sentinel", scope: ["src/sentinel.ts"] }] });
-    failWrite("beta");
     const stateBefore = await readFile(store.paths.state, "utf8");
     const sentinelBefore = await readFile(join(store.paths.missions, "sentinel.json"), "utf8");
     const logBefore = await logText(store);
+    // Both missions reach disk before state.json is committed. Block that commit:
+    // Windows rejects replacing a read-only file; POSIX rejects creating its temp
+    // file in a non-writable directory. Reads and the rollback target remain intact.
+    const obstructedPath = process.platform === "win32" ? store.paths.state : store.paths.comms;
+    const previousMode = process.platform === "win32" ? 0o644 : 0o755;
+    await chmod(obstructedPath, process.platform === "win32" ? 0o444 : 0o555);
 
-    const failed = await service.planItems({ items: ITEMS, apply: true });
+    try {
+      // Prove the real store cannot commit through the obstructed filesystem boundary.
+      await expect(store.updateState((state) => { state.base = "blocked"; })).rejects.toThrow(/EPERM|EACCES/);
+      const failed = await service.planItems({ items: ITEMS, apply: true });
 
-    expect(failed.ok).toBe(false);
-    if (failed.ok) throw new Error("expected failed result");
-    expect(failed.reason).toBe("store-error");
-    expect((await store.listMissions()).map((mission) => mission.id)).toEqual(["sentinel"]);
-    expect(await store.readMission("alpha")).toBeUndefined();
+      expect(failed.ok).toBe(false);
+      if (failed.ok) throw new Error("expected failed result");
+      expect(failed.reason).toBe("store-error");
+      expect((await store.listMissions()).map((mission) => mission.id)).toEqual(["sentinel"]);
+      expect(await store.readMission("alpha")).toBeUndefined();
+      expect(await readFile(store.paths.state, "utf8")).toBe(stateBefore);
+      expect(await readFile(join(store.paths.missions, "sentinel.json"), "utf8")).toBe(sentinelBefore);
+      expect(await logText(store)).toBe(logBefore);
+      expect(await readdir(store.paths.missions)).not.toContain("alpha.json");
+    } finally {
+      await chmod(obstructedPath, previousMode);
+    }
+
     expect(await store.readMission("beta")).toBeUndefined();
-    expect(await readFile(store.paths.state, "utf8")).toBe(stateBefore);
-    expect(await readFile(join(store.paths.missions, "sentinel.json"), "utf8")).toBe(sentinelBefore);
-    expect(await logText(store)).toBe(logBefore);
-
-    failWrite(undefined);
+    expect((await readdir(store.paths.missions)).filter((name) => name.includes(".tmp-"))).toEqual([]);
     const retried = await service.planItems({ items: ITEMS, apply: true });
     expect(retried.ok).toBe(true);
     expect((await store.listMissions()).map((mission) => mission.id)).toEqual(["alpha", "beta", "sentinel"]);

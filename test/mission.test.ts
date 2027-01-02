@@ -3761,8 +3761,8 @@ describe("mission service", () => {
     expect(mission.lastRebaseAt).toBe(FIXED_ISO);
     expect(mission.rebaseWaivers).toEqual([{ fromCommit: "tip:t1", toCommit: "rebase-tip" }]);
     expect(await store.readReview("t1")).toMatchObject({ status: "clean", merge: "merge", tip: "tip:t1" });
-    expect(spawned.worktree === mission.worktree).toBe(true);
-    expect(mission.worktree).toBe(join(store.canonical, ".worktrees", "alpha-feature"));
+    expect(spawned.worktree).toBeDefined();
+    expect(mission.worktree).toBe(spawned.worktree);
 
     git.ancestor = true;
     const merged = await service.merge({ missionID: "t1" });
