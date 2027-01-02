@@ -36,6 +36,53 @@ export interface GitPort {
   abortRebase(cwd: string): Promise<void>;
 }
 
+/** Optional capabilities resolve conservatively or optimistically for each scenario. */
+export async function removeMissionBranchIfPresent(git: GitPort, branch: string): Promise<void> {
+  if (!git.deleteBranch) return;
+  if (!(await git.branchExists(branch).catch(() => false))) return;
+  await git.deleteBranch(branch).catch(() => undefined);
+}
+
+export async function baseDirtyEntriesOrEmpty(git: GitPort, cwd: string): Promise<BaseDirtyEntries> {
+  return git.baseDirtyEntries ? git.baseDirtyEntries(cwd) : { paths: [], unmerged: [] };
+}
+
+/** Two phases preserve branch-exists refusal precedence before creating a snapshot. */
+export function baseSnapshotCapability(git: GitPort) {
+  return {
+    async unsafePaths(cwd: string, paths: string[]): Promise<string[]> {
+      if (!git.snapshotBaseWip || !git.snapshotUnsafePaths) return [];
+      return git.snapshotUnsafePaths(cwd, paths);
+    },
+    async capture(cwd: string, baseRef: string, message: string): Promise<string | null> {
+      return git.snapshotBaseWip ? git.snapshotBaseWip(cwd, baseRef, message) : null;
+    },
+  };
+}
+
+export async function isBlobOrSkipped(git: GitPort, rev: string, path: string): Promise<boolean> {
+  return git.isBlob ? git.isBlob(rev, path) : true;
+}
+
+/** Optimistically allow the merge attempt when the optional probe is unavailable. */
+export async function mergeInProgressBeforeMerge(git: GitPort, cwd: string): Promise<boolean> {
+  return git.mergeInProgress ? git.mergeInProgress(cwd) : false;
+}
+
+/** Conservatively assume a failed merge left state that needs aborting. */
+export async function mergeInProgressAfterFailure(git: GitPort, cwd: string): Promise<boolean> {
+  return git.mergeInProgress ? git.mergeInProgress(cwd) : true;
+}
+
+/** Recovery succeeds only when the optional probe confirms merge state is gone. */
+export async function mergeInProgressAfterAbort(git: GitPort, cwd: string): Promise<boolean> {
+  return git.mergeInProgress ? git.mergeInProgress(cwd) : false;
+}
+
+export async function rebaseInProgressAfterAbort(git: GitPort, cwd: string): Promise<boolean> {
+  return git.rebaseInProgress ? git.rebaseInProgress(cwd) : false;
+}
+
 const BRANCH_PATTERN = /^[A-Za-z0-9._/-]+$/;
 const COMMIT_HASH_PATTERN = /^[0-9a-f]{7,64}$/i;
 const UNMERGED_CODES = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);

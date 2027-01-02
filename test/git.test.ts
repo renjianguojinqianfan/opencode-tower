@@ -7,11 +7,20 @@ import { promisify } from "node:util";
 import {
   BaseSnapshotSensitiveError,
   createGitPort,
+  baseDirtyEntriesOrEmpty,
+  baseSnapshotCapability,
+  isBlobOrSkipped,
+  mergeInProgressAfterAbort,
+  mergeInProgressAfterFailure,
+  mergeInProgressBeforeMerge,
+  rebaseInProgressAfterAbort,
+  removeMissionBranchIfPresent,
   isSensitiveSnapshotPath,
   isValidBranchName,
   MAX_SNAPSHOT_FILE_BYTES,
 } from "../src/git";
 import { slugify } from "../src/work-item";
+import type { GitPort } from "../src/git";
 
 const exec = promisify(execFile);
 const dirs: string[] = [];
@@ -30,6 +39,90 @@ async function repo(prefix = "tower-git-"): Promise<string> {
 
 afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+describe("GitPort optional stub policies", () => {
+  const requiredOnly = () => ({
+    currentBranch: async () => "main",
+    branchExists: async () => true,
+    branchTip: async () => "tip",
+    head: async () => "head",
+    isClean: async () => true,
+    isAncestor: async () => true,
+    hasCommitsSince: async () => false,
+    changedFiles: async () => [],
+    dirtyFiles: async () => [],
+    switchNewBranch: async () => undefined,
+    isRegisteredWorktree: async () => true,
+    mergeNoFf: async () => undefined,
+    abortMerge: async () => undefined,
+    rebase: async () => undefined,
+    abortRebase: async () => undefined,
+  }) satisfies GitPort;
+
+  test("absent optional members use their scenario-specific defaults", async () => {
+    const git = requiredOnly();
+    expect(await baseDirtyEntriesOrEmpty(git, "/repo")).toEqual({ paths: [], unmerged: [] });
+    expect(await isBlobOrSkipped(git, "tip", "file")).toBe(true);
+    expect(await mergeInProgressBeforeMerge(git, "/repo")).toBe(false);
+    expect(await mergeInProgressAfterFailure(git, "/repo")).toBe(true);
+    expect(await mergeInProgressAfterAbort(git, "/repo")).toBe(false);
+    expect(await rebaseInProgressAfterAbort(git, "/worktree")).toBe(false);
+    await removeMissionBranchIfPresent(git, "feat/x");
+    const snapshot = baseSnapshotCapability(git);
+    expect(await snapshot.unsafePaths("/repo", ["file"])).toEqual([]);
+    expect(await snapshot.capture("/repo", "main", "snapshot")).toBeNull();
+  });
+
+  test("present optional members pass through, including failure cleanup", async () => {
+    const calls: string[] = [];
+    const git: GitPort = {
+      ...requiredOnly(),
+      branchExists: async (name) => { calls.push(`exists:${name}`); return true; },
+      deleteBranch: async (name) => { calls.push(`delete:${name}`); },
+      baseDirtyEntries: async (cwd) => { calls.push(`dirty:${cwd}`); return { paths: ["a"], unmerged: ["b"] }; },
+      isBlob: async (rev, path) => { calls.push(`blob:${rev}:${path}`); return false; },
+      mergeInProgress: async (cwd) => { calls.push(`merge:${cwd}`); return true; },
+      rebaseInProgress: async (cwd) => { calls.push(`rebase:${cwd}`); return true; },
+      snapshotUnsafePaths: async (cwd, paths) => { calls.push(`unsafe:${cwd}:${paths.join(",")}`); return ["secret"]; },
+      snapshotBaseWip: async (cwd, base, message) => { calls.push(`snapshot:${cwd}:${base}:${message}`); return "snapshot-tip"; },
+    };
+    await removeMissionBranchIfPresent(git, "feat/x");
+    expect(calls).toEqual(["exists:feat/x", "delete:feat/x"]);
+    expect(await baseDirtyEntriesOrEmpty(git, "/repo")).toEqual({ paths: ["a"], unmerged: ["b"] });
+    expect(await isBlobOrSkipped(git, "tip", "file")).toBe(false);
+    expect(await mergeInProgressBeforeMerge(git, "/repo")).toBe(true);
+    expect(await mergeInProgressAfterFailure(git, "/repo")).toBe(true);
+    expect(await mergeInProgressAfterAbort(git, "/repo")).toBe(true);
+    expect(await rebaseInProgressAfterAbort(git, "/worktree")).toBe(true);
+    const snapshot = baseSnapshotCapability(git);
+    expect(await snapshot.unsafePaths("/repo", ["a", "b"])).toEqual(["secret"]);
+    expect(await snapshot.capture("/repo", "main", "message")).toBe("snapshot-tip");
+    expect(calls).toContain("dirty:/repo");
+    expect(calls).toContain("blob:tip:file");
+    expect(calls).toContain("unsafe:/repo:a,b");
+    expect(calls).toContain("snapshot:/repo:main:message");
+  });
+
+  test("snapshot safety and capture require both capabilities in the same order as spawn", async () => {
+    const capture = baseSnapshotCapability({ ...requiredOnly(), snapshotBaseWip: async () => "tip" });
+    expect(await capture.unsafePaths("/repo", ["a"])).toEqual([]);
+    expect(await capture.capture("/repo", "main", "message")).toBe("tip");
+
+    const unsafe = baseSnapshotCapability({
+      ...requiredOnly(),
+      snapshotUnsafePaths: async () => ["secret"],
+      snapshotBaseWip: async () => { throw new Error("must not snapshot unsafe paths"); },
+    });
+    expect(await unsafe.unsafePaths("/repo", ["a"])).toEqual(["secret"]);
+
+    const sensitive = new BaseSnapshotSensitiveError(["secret"]);
+    const throwing: GitPort = {
+      ...requiredOnly(),
+      snapshotBaseWip: async () => { throw sensitive; },
+    };
+    await expect(baseSnapshotCapability(throwing).capture("/repo", "main", "message")).rejects.toBe(sensitive);
+  });
 });
 
 describe("git port", () => {
