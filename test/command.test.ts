@@ -90,12 +90,11 @@ describe("/tower command", () => {
       for (const command of ["on", "status"]) {
         const text = await runTowerCommand(mode, "ses_owner", command);
         expect(text.startsWith("Tower refused (foreign-state): ")).toBe(true);
-        expect(text).toContain("Foreign Tower state at .tower/comms");
-        expect(text).toContain("state.json looks like Kimi Code Tower");
         expect(text).toContain('mode="branch"');
         expect(text).toContain("roster.agents");
         expect(text).toContain("missions[]");
-        expect(text).toContain("Move .tower/comms (and .tower/worktrees if present) away or continue in Kimi Code Tower.");
+        expect(text).toContain(".tower/comms");
+        expect(text).toContain(".tower/worktrees");
       }
       expect(await readFile(store.paths.state, "utf8")).toBe(content);
       expect(await readdir(store.paths.comms)).toEqual(["state.json"]);

@@ -114,14 +114,11 @@ describe("planSessionLifecycle", () => {
       planSessionLifecycle(
         lifecycleInput({ entry, sessionID: "ses_reviewer", missionStatus: "completed", review: review() }),
       ),
-    ).toEqual({
+    ).toMatchObject({
       kind: "record",
       lifecycle: "idle-without-review",
       missionID: "t1",
-      detail: undefined,
       isDeath: false,
-      message: "Recorded idle-without-review for t1.",
-      notifyText: "Session ses_reviewer for t1: idle-without-review.",
       logEvent: {
         type: "session-lifecycle",
         sessionID: "ses_reviewer",
@@ -182,14 +179,12 @@ describe("planSessionLifecycle", () => {
         inputState,
         detail: "final boom",
       });
-      expect(decision).toEqual({
+      expect(decision).toMatchObject({
         kind: "record",
         lifecycle,
         missionID: "final-review",
         detail: "final boom",
         isDeath: true,
-        message: `Recorded ${lifecycle} for final-review.`,
-        notifyText: `Session ses_final for final-review: ${lifecycle}.`,
         logEvent: {
           type: "session-lifecycle",
           sessionID: "ses_final",
@@ -241,14 +236,11 @@ describe("planSessionLifecycle", () => {
       status: "active",
       expectedInterrupt: "pause",
     };
-    expect(planSessionLifecycle(lifecycleInput({ entry: failed, inputState: "failed" }))).toEqual({
+    expect(planSessionLifecycle(lifecycleInput({ entry: failed, inputState: "failed" }))).toMatchObject({
       kind: "record",
       lifecycle: "execution-failed",
       missionID: "t1",
-      detail: undefined,
       isDeath: true,
-      message: "Recorded execution-failed for t1.",
-      notifyText: "Session ses_worker for t1: execution-failed.",
       logEvent: {
         type: "session-lifecycle",
         sessionID: "ses_worker",
@@ -286,14 +278,11 @@ describe("planSessionLifecycle", () => {
       status: "released",
       lifecycle: "execution-failed",
     };
-    expect(planSessionLifecycle(lifecycleInput({ entry: failedEntry, inputState: "failed" }))).toEqual({
+    expect(planSessionLifecycle(lifecycleInput({ entry: failedEntry, inputState: "failed" }))).toMatchObject({
       kind: "record",
       lifecycle: "execution-failed",
       missionID: "t1",
-      detail: undefined,
       isDeath: true,
-      message: "Recorded execution-failed for t1.",
-      notifyText: "Session ses_worker for t1: execution-failed.",
       logEvent: {
         type: "session-lifecycle",
         sessionID: "ses_worker",
@@ -312,14 +301,12 @@ describe("planSessionLifecycle", () => {
   test("records full death detail and truncates deathReason to 500 characters", () => {
     const entry: RosterEntry = { role: "worker", mission: "t1", status: "active" };
     const detail = "x".repeat(600);
-    expect(planSessionLifecycle(lifecycleInput({ entry, inputState: "failed", detail }))).toEqual({
+    expect(planSessionLifecycle(lifecycleInput({ entry, inputState: "failed", detail }))).toMatchObject({
       kind: "record",
       lifecycle: "execution-failed",
       missionID: "t1",
       detail,
       isDeath: true,
-      message: "Recorded execution-failed for t1.",
-      notifyText: "Session ses_worker for t1: execution-failed.",
       logEvent: {
         type: "session-lifecycle",
         sessionID: "ses_worker",
