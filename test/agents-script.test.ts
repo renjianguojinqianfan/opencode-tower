@@ -23,10 +23,15 @@ describe("check-agents script", () => {
     expect(longLine.errors.some((error) => error.includes("byte size"))).toBe(true);
   });
 
-  test("rejects volatile test counts and source line estimates", () => {
-    for (const snippet of ["426 pass / 28 files", "测试（426 个 / 28 文件）", "状态机（约 3.4k 行）"]) {
+  test("rejects volatile test counts and source line estimates with the specific rule label", () => {
+    const cases = [
+      ["426 pass / 28 files", "contains test pass count"],
+      ["测试（426 个 / 28 文件）", "contains test count and file count"],
+      ["状态机（约 3.4k 行）", "contains source line estimate"],
+    ] as const;
+    for (const [snippet, expectedError] of cases) {
       const result = checker.checkAgentsText(`# AGENTS\n${snippet}\n`);
-      expect(result.errors.some((error) => error.startsWith("contains "))).toBe(true);
+      expect(result.errors).toContain(expectedError);
     }
     expect(checker.checkAgentsText("运行全量测试，本文件保持精简").errors).toEqual([]);
   });

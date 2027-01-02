@@ -102,7 +102,7 @@ describe("auto-wake state update helpers", () => {
     const pausedEvent: Record<string, unknown> = { type: "auto-wake-paused", gaps: [] };
     const next = applyAutoWakePaused({ consecutive: 9 }, TIMESTAMP, 8, pausedEvent);
     expect(next).toEqual({ consecutive: 9, pausedAt: TIMESTAMP });
-    expect(Object.keys(pausedEvent)).toEqual(["type", "gaps", "consecutive"]);
+    expect(pausedEvent).toEqual({ type: "auto-wake-paused", gaps: [], consecutive: 9 });
     expect(pausedEvent.consecutive).toBe(9);
     expect(applyAutoWakePaused({ pausedAt: "earlier" }, TIMESTAMP, 8, {}).pausedAt).toBe("earlier");
   });
@@ -128,10 +128,7 @@ describe("auto-wake state update helpers", () => {
         wakeEvent,
       );
       expect(next).toEqual({ consecutive: expected, lastWakeAt: TIMESTAMP, other: "kept" });
-      expect(Object.keys(next)).toEqual(
-        previous === undefined ? ["other", "consecutive", "lastWakeAt"] : ["consecutive", "other", "lastWakeAt"],
-      );
-      expect(wakeEvent.consecutive).toBe(expected);
+      expect(wakeEvent).toEqual({ type: "auto-wake", gaps: [], consecutive: expected });
     }
     expect(MAX_AUTO_WAKES).toBe(8);
   });
@@ -152,7 +149,6 @@ describe("auto-wake state update helpers", () => {
       backoffKind: "overload",
       backoffUntil: isoAfter(TOWER_OVERLOAD_BASE_BACKOFF_MS * 2),
     });
-    expect(Object.keys(event)).toEqual(["type", "kind", "failures", "delayMs", "backoffUntil"]);
     expect(event).toEqual({
       type: "auto-wake-backoff",
       kind: "overload",
@@ -189,10 +185,25 @@ describe("auto-wake gap tracking helpers", () => {
     const pending = new Map<string, string>();
     const alerted = new Set(["alerted"]);
     expect(confirmPendingGaps(pending, alerted, [gap("a")])).toEqual([]);
-    expect(confirmPendingGaps(pending, alerted, [gap("a", "died")])).toEqual([]);
-    expect(pending.get("a")).toBe("died::");
+    const changed = gap("a", "died");
+    expect(confirmPendingGaps(pending, alerted, [changed])).toEqual([]);
+    expect(confirmPendingGaps(pending, alerted, [changed])).toEqual([changed]);
     expect(confirmPendingGaps(pending, alerted, [gap("alerted")])).toEqual([]);
     expect(pending.has("alerted")).toBe(false);
+  });
+
+  test("mission and session changes each restart two-tick confirmation", () => {
+    const pending = new Map<string, string>();
+    const alerted = new Set<string>();
+    const withMission = { key: "a", reason: "died", missionID: "m1", sessionID: "s1" };
+    const changedMission = { ...withMission, missionID: "m2" };
+    const changedSession = { ...changedMission, sessionID: "s2" };
+    expect(confirmPendingGaps(pending, alerted, [withMission])).toEqual([]);
+    expect(confirmPendingGaps(pending, alerted, [withMission])).toEqual([withMission]);
+    expect(confirmPendingGaps(pending, alerted, [changedMission])).toEqual([]);
+    expect(confirmPendingGaps(pending, alerted, [changedMission])).toEqual([changedMission]);
+    expect(confirmPendingGaps(pending, alerted, [changedSession])).toEqual([]);
+    expect(confirmPendingGaps(pending, alerted, [changedSession])).toEqual([changedSession]);
   });
 
   test("marks alerted gaps and evicts the oldest entries beyond the FIFO cap", () => {

@@ -14,7 +14,7 @@ import {
   type WorktreePort,
 } from "../src/mission";
 import { createTowerMode } from "../src/mode";
-import { TowerStore, type MissionFile, type TowerTransaction } from "../src/store";
+import { TowerStore, type TowerTransaction } from "../src/store";
 import type { WorkItem } from "../src/work-item";
 
 const dirs: string[] = [];
@@ -59,27 +59,31 @@ class GraphSessions implements SessionPort {
   async prompt(): Promise<void> {}
 }
 
-class FailingStore extends TowerStore {
-  failMissionID: string | undefined;
-
-  override async transaction<T>(
-    run: (tx: TowerTransaction) => Promise<T> | T,
-    event?: Record<string, unknown>,
-  ): Promise<T> {
-    return super.transaction(async (tx) => run({
-      ...tx,
-      writeMission: async (mission: MissionFile) => {
-        if (mission.id === this.failMissionID) throw new Error(`injected write failure: ${mission.id}`);
-        await tx.writeMission(mission);
-      },
-    }), event);
-  }
-}
-
 async function harness(ticketGraph = true, failing = false) {
   const dir = await mkdtemp(join(tmpdir(), "tower wave two "));
   dirs.push(dir);
-  const store = failing ? new FailingStore(dir) : new TowerStore(dir);
+  const healthyStore = new TowerStore(dir);
+  const failure = { missionID: undefined as string | undefined };
+  const store = failing
+    ? new Proxy(healthyStore, {
+        get(target, property) {
+          if (property !== "transaction") {
+            const value = Reflect.get(target, property, target) as unknown;
+            return typeof value === "function" ? value.bind(target) : value;
+          }
+          return async <T>(
+            run: (tx: TowerTransaction) => Promise<T> | T,
+            event?: Record<string, unknown>,
+          ): Promise<T> => target.transaction(async (tx) => run({
+            ...tx,
+            writeMission: async (mission) => {
+              if (mission.id === failure.missionID) throw new Error(`injected write failure: ${mission.id}`);
+              await tx.writeMission(mission);
+            },
+          }), event);
+        },
+      })
+    : healthyStore;
   await store.updateState((state) => {
     state.mode = "on";
     state.base = "main";
@@ -101,7 +105,7 @@ async function harness(ticketGraph = true, failing = false) {
     git,
     isSessionActive: async () => false,
   });
-  return { dir, store, service, mode };
+  return { dir, store, service, mode, failWrite: (missionID: string | undefined) => { failure.missionID = missionID; } };
 }
 
 const ITEMS: WorkItem[] = [
@@ -132,7 +136,7 @@ describe("ticket graph Wave 2 plan apply", () => {
     const result = await service.planItems({ items: ITEMS, apply: true });
 
     expect(result.ok).toBe(true);
-    if (!result.ok) return;
+    if (!result.ok) throw new Error("expected successful result");
     expect(result.data!.applied).toHaveLength(2);
     expect((await store.readState())!.missions).toEqual(["alpha", "beta"]);
     expect(await store.readMission("alpha")).toMatchObject({
@@ -183,7 +187,7 @@ describe("ticket graph Wave 2 plan apply", () => {
     const result = await service.planItems({ items: ITEMS, apply: true });
 
     expect(result.ok).toBe(false);
-    if (result.ok) return;
+    if (result.ok) throw new Error("expected failed result");
     expect(result.reason).toBe("ticket-graph-off");
     expect(await store.listMissions()).toEqual([]);
     expect(await readFile(store.paths.state, "utf8")).toBe(before);
@@ -199,7 +203,7 @@ describe("ticket graph Wave 2 plan apply", () => {
     const result = await service.planItems({ items: ITEMS, apply: true });
 
     expect(result.ok).toBe(false);
-    if (result.ok) return;
+    if (result.ok) throw new Error("expected failed result");
     expect(result.reason).toBe("mission-exists");
     expect(await store.readMission("beta")).toBeUndefined();
     expect(await readFile(store.paths.state, "utf8")).toBe(stateBefore);
@@ -219,7 +223,7 @@ describe("ticket graph Wave 2 plan apply", () => {
     });
 
     expect(result.ok).toBe(false);
-    if (result.ok) return;
+    if (result.ok) throw new Error("expected failed result");
     expect(result.reason).toBe("empty-scope");
     expect((await store.listMissions()).map((mission) => mission.id)).toEqual(["sentinel"]);
     expect(await readFile(store.paths.state, "utf8")).toBe(before);
@@ -227,10 +231,9 @@ describe("ticket graph Wave 2 plan apply", () => {
   });
 
   test("a store failure rolls back partial writes and the same plan can be retried safely", async () => {
-    const { store, service } = await harness(true, true);
+    const { store, service, failWrite } = await harness(true, true);
     await service.plan({ missions: [{ id: "sentinel", title: "Sentinel", scope: ["src/sentinel.ts"] }] });
-    const failing = store as FailingStore;
-    failing.failMissionID = "beta";
+    failWrite("beta");
     const stateBefore = await readFile(store.paths.state, "utf8");
     const sentinelBefore = await readFile(join(store.paths.missions, "sentinel.json"), "utf8");
     const logBefore = await logText(store);
@@ -238,7 +241,7 @@ describe("ticket graph Wave 2 plan apply", () => {
     const failed = await service.planItems({ items: ITEMS, apply: true });
 
     expect(failed.ok).toBe(false);
-    if (failed.ok) return;
+    if (failed.ok) throw new Error("expected failed result");
     expect(failed.reason).toBe("store-error");
     expect((await store.listMissions()).map((mission) => mission.id)).toEqual(["sentinel"]);
     expect(await store.readMission("alpha")).toBeUndefined();
@@ -247,7 +250,7 @@ describe("ticket graph Wave 2 plan apply", () => {
     expect(await readFile(join(store.paths.missions, "sentinel.json"), "utf8")).toBe(sentinelBefore);
     expect(await logText(store)).toBe(logBefore);
 
-    failing.failMissionID = undefined;
+    failWrite(undefined);
     const retried = await service.planItems({ items: ITEMS, apply: true });
     expect(retried.ok).toBe(true);
     expect((await store.listMissions()).map((mission) => mission.id)).toEqual(["alpha", "beta", "sentinel"]);
@@ -255,21 +258,21 @@ describe("ticket graph Wave 2 plan apply", () => {
 
     const repeated = await service.planItems({ items: ITEMS, apply: true });
     expect(repeated.ok).toBe(false);
-    if (repeated.ok) return;
+    if (repeated.ok) throw new Error("expected failed result");
     expect(repeated.reason).toBe("mission-exists");
     expect((await store.listMissions())).toHaveLength(3);
   });
 
-  test("service status, mode status, and the TUI graph seam expose ticket deps and readiness", async () => {
+  test("service status, mode status, and missionGraphState expose ticket deps and readiness", async () => {
     const { store, service, mode } = await harness();
     await service.planItems({ items: ITEMS, apply: true });
 
     const status = await service.status();
     expect(status.ok).toBe(true);
-    if (!status.ok) return;
-    const data = status.data as { missions: Array<{ id: string; ready: boolean; blocked: string[] }> };
-    expect(data.missions.find((mission) => mission.id === "alpha")).toMatchObject({ ready: true, blocked: [] });
-    expect(data.missions.find((mission) => mission.id === "beta")).toMatchObject({ ready: false, blocked: ["alpha"] });
+    if (!status.ok) throw new Error("expected successful result");
+    const data = status.data as { missions: Array<{ id: string; deps: string[]; ready: boolean; blocked: string[] }> };
+    expect(data.missions.find((mission) => mission.id === "alpha")).toMatchObject({ deps: [], ready: true, blocked: [] });
+    expect(data.missions.find((mission) => mission.id === "beta")).toMatchObject({ deps: ["alpha"], ready: false, blocked: ["alpha"] });
 
     const modeStatus = await mode.status();
     expect(modeStatus.missions.find((mission) => mission.id === "beta")).toMatchObject({

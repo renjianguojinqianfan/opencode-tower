@@ -203,6 +203,7 @@ describe("TowerStore", () => {
     ]) {
       const error = await run().catch((cause: unknown) => cause);
       expect(isForeignTowerStateError(error)).toBe(true);
+      expect(error).toBeInstanceOf(ForeignTowerStateError);
       expect(error instanceof Error ? error.message : "").toContain(".tower/worktrees");
       expect(error instanceof Error ? error.message : "").toContain("Move .tower/comms (and .tower/worktrees");
     }
@@ -301,7 +302,7 @@ describe("TowerStore", () => {
     expect((await readdir(store.paths.comms)).sort()).toEqual(["log.jsonl", "state.json"]);
   });
 
-  test("writes state atomically and preserves unknown fields", async () => {
+  test("preserves unknown fields on write and leaves only the committed state file", async () => {
     const dir = await tempDir();
     const store = new TowerStore(dir);
 
@@ -312,13 +313,19 @@ describe("TowerStore", () => {
       (state as Record<string, unknown>).custom = { keep: true };
     });
 
-    const state = await store.readState();
-    expect(state?.mode).toBe("on");
-    expect(state?.base).toBe("main");
-    expect((state as Record<string, unknown> | undefined)?.custom).toEqual({ keep: true });
-
-    const entries = await readdir(store.paths.comms);
-    expect(entries.filter((name) => name.includes(".tmp"))).toEqual([]);
+    const expected = {
+      version: 1 as const,
+      base: "main",
+      ownerSessionID: "ses_owner",
+      mode: "on" as const,
+      missions: [],
+      roster: {},
+      reviews: {},
+      custom: { keep: true },
+    };
+    expect(await store.readState()).toEqual(expected);
+    expect(JSON.parse(await readFile(store.paths.state, "utf8"))).toEqual(expected);
+    expect((await readdir(store.paths.comms)).sort()).toEqual(["state.json"]);
   });
 
   test("serializes concurrent updates under the lock", async () => {
@@ -352,7 +359,8 @@ describe("TowerStore", () => {
     );
 
     const state = await store.readState();
-    expect(state?.recoveredAt).toBeTruthy();
+    expect(state?.recoveredAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(Number.isFinite(Date.parse(state!.recoveredAt!))).toBe(true);
     expect(state?.mode).toBe("off");
     expect(state?.missions).toContain("m1");
   });
@@ -384,8 +392,7 @@ describe("TowerStore", () => {
 
   test("recovers from corrupt state.json by backing it up", async () => {
     const dir = await tempDir();
-    let tick = 0;
-    const store = new TowerStore(dir, { now: () => Date.UTC(2026, 0, 1, 0, 0, tick++) });
+    const store = new TowerStore(dir, { now: () => Date.UTC(2026, 0, 1) });
     await mkdir(store.paths.missions, { recursive: true });
     await writeFile(
       join(store.paths.missions, "m1.json"),
@@ -397,7 +404,7 @@ describe("TowerStore", () => {
 
     const state = await store.readState();
     expect(state?.mode).toBe("off");
-    expect(state?.recoveredAt).toBeTruthy();
+    expect(state?.recoveredAt).toBe(new Date(Date.UTC(2026, 0, 1)).toISOString());
     expect(state?.recoveredFrom).toBe("corrupt");
     expect(state?.missions).toEqual(["m1"]);
     const backupName = state?.recoveredBackup as string | undefined;
@@ -422,7 +429,8 @@ describe("TowerStore", () => {
 
       const state = await store.readState();
       expect(state).toMatchObject({ mode: "off", recoveredFrom: "corrupt", missions: [] });
-      expect(state?.recoveredAt).toBeTruthy();
+      expect(state?.recoveredAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+      expect(Number.isFinite(Date.parse(state!.recoveredAt!))).toBe(true);
       expect(state?.recoveredBackup).toMatch(/^state\.json\.corrupt-/);
       expect(await readFile(join(store.paths.comms, state!.recoveredBackup as string), "utf8")).toBe(content);
       await expect(stat(store.paths.state)).rejects.toThrow();

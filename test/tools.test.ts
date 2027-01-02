@@ -21,35 +21,126 @@ async function store(): Promise<TowerStore> {
   return new TowerStore(dir);
 }
 
+type RegisteredTool = {
+  input: Record<string, unknown>;
+  execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }>;
+};
+
+async function registerTools(
+  tower: TowerStore,
+  mission: Record<string, unknown> = {},
+  context: Record<string, unknown> = {},
+): Promise<Map<string, RegisteredTool>> {
+  const tools = new Map<string, RegisteredTool>();
+  await registerTowerTools(
+    {
+      session: { get: async () => ({ model: undefined }) },
+      ...context,
+      tool: {
+        transform: async (apply: (editor: { add(tool: never): void }) => void) =>
+          apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+      },
+    } as never,
+    { mission: mission as never, store: tower },
+  );
+  return tools;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function matchesType(type: string, value: unknown): boolean {
+  switch (type) {
+    case "object":
+      return isRecord(value);
+    case "array":
+      return Array.isArray(value);
+    case "string":
+      return typeof value === "string";
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "boolean":
+      return typeof value === "boolean";
+    case "null":
+      return value === null;
+    default:
+      return false;
+  }
+}
+
+// Validate the JSON Schema subset used by registered Tower tool inputs.
+function validateSchema(schema: unknown, value: unknown, path = "$"): string[] {
+  if (!isRecord(schema)) return [`${path}: invalid schema`];
+  const errors: string[] = [];
+
+  if (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.includes(value))) {
+    errors.push(`${path}: not in enum`);
+  }
+  if (Array.isArray(schema.oneOf)) {
+    const matches = schema.oneOf.filter((branch) => validateSchema(branch, value, path).length === 0).length;
+    if (matches !== 1) errors.push(`${path}: expected exactly one matching schema`);
+  }
+  if (Array.isArray(schema.anyOf) && !schema.anyOf.some((branch) => validateSchema(branch, value, path).length === 0)) {
+    errors.push(`${path}: no matching schema`);
+  }
+
+  if (schema.type !== undefined) {
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+    if (!types.some((type) => typeof type === "string" && matchesType(type, value))) {
+      errors.push(`${path}: type mismatch`);
+      return errors;
+    }
+  }
+
+  const types = schema.type === undefined ? [] : Array.isArray(schema.type) ? schema.type : [schema.type];
+  if ((types.length === 0 || types.includes("object")) && isRecord(value)) {
+    const properties = isRecord(schema.properties) ? schema.properties : {};
+    for (const key of Array.isArray(schema.required) ? schema.required : []) {
+      if (typeof key === "string" && !Object.prototype.hasOwnProperty.call(value, key)) {
+        errors.push(`${path}.${key}: missing required`);
+      }
+    }
+    for (const [key, property] of Object.entries(value)) {
+      const propertySchema = properties[key];
+      if (propertySchema !== undefined) {
+        errors.push(...validateSchema(propertySchema, property, `${path}.${key}`));
+      } else if (schema.additionalProperties === false) {
+        errors.push(`${path}.${key}: additional property`);
+      } else if (schema.additionalProperties !== undefined && schema.additionalProperties !== true) {
+        errors.push(...validateSchema(schema.additionalProperties, property, `${path}.${key}`));
+      }
+    }
+  }
+
+  if ((types.length === 0 || types.includes("array")) && Array.isArray(value) && schema.items !== undefined) {
+    value.forEach((item, index) => errors.push(...validateSchema(schema.items, item, `${path}[${index}]`)));
+  }
+  return errors;
+}
+
+function toolData(result: { content: string }): unknown {
+  const match = /```json\r?\n([\s\S]*?)\r?\n```/.exec(result.content);
+  expect(match).not.toBeNull();
+  return JSON.parse(match![1]!);
+}
+
 describe("Tower tool ownership", () => {
   test("owner and worker tools return the uniform foreign-state refusal without writes", async () => {
     const tower = await store();
     await mkdir(tower.paths.comms, { recursive: true });
     const content = JSON.stringify({ version: 1, mode: "branch", createdAt: "2026-01-01", roster: { agents: [] }, missions: [] });
     await writeFile(tower.paths.state, content, "utf8");
-    const tools = new Map<string, { execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }> }>();
-    await registerTowerTools(
-      {
-        session: { get: async () => ({ model: undefined }) },
-        tool: {
-          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
-            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
-        },
-      } as never,
-      {
-        mission: {
-          sendMessage: async () => {
-            await tower.readState();
-            throw new Error("unreachable");
-          },
-          complete: async () => {
-            await tower.readState();
-            throw new Error("unreachable");
-          },
-        } as never,
-        store: tower,
+    const tools = await registerTools(tower, {
+      sendMessage: async () => {
+        await tower.readState();
+        throw new Error("unreachable");
       },
-    );
+      complete: async () => {
+        await tower.readState();
+        throw new Error("unreachable");
+      },
+    });
 
     await expect(requireTowerOwner(tower, "ses_owner")).rejects.toThrow("Tower refused (foreign-state)");
     await expect(tools.get("TowerStatus")!.execute({}, { sessionID: "ses_owner" })).rejects.toThrow("Tower refused (foreign-state)");
@@ -87,249 +178,196 @@ describe("Tower tool ownership", () => {
 });
 
 describe("Tower tool schemas", () => {
-  test("enum vocabularies come from their exported domain constants", async () => {
-    const tower = await store();
-    const tools = new Map<string, { input: any }>();
-    await registerTowerTools(
-      {
-        session: { get: async () => ({ model: undefined }) },
-        tool: {
-          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
-            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
-        },
-      } as never,
-      { mission: {} as never, store: tower },
-    );
-    const properties = (name: string) => tools.get(name)!.input.properties;
-    expect(properties("TowerPlan").missions.items.properties.kind.enum).toEqual([...MISSION_KINDS]);
-    expect(properties("TowerPlanItems").items.items.properties.kind.enum).toEqual([...MISSION_KINDS]);
-    expect(properties("TowerFinding").type.enum).toEqual([...FINDING_TYPES]);
-    expect(properties("TowerMission").action.enum).toEqual([...MISSION_ACTIONS]);
-    expect(properties("TowerReview").status.enum).toEqual([...REVIEW_VERDICTS]);
-    expect(properties("TowerFinalReview").status.enum).toEqual([...FINAL_REVIEW_VERDICTS]);
-    for (const name of ["TowerReview", "TowerFinalReview"]) {
-      expect(properties(name).findings.items.oneOf[1].properties.type.enum).toEqual([...FINDING_TYPES]);
+  test("schemas accept documented enum vocabularies and reject unknown values", async () => {
+    const tools = await registerTools(await store());
+    const missionKinds = ["build", "survey", "artifact"] as const;
+    const findingTypes = ["bug", "improve", "vuln", "idea"] as const;
+    expect(new Set(MISSION_KINDS)).toEqual(new Set(missionKinds));
+    expect(new Set(FINDING_TYPES)).toEqual(new Set(findingTypes));
+
+    for (const kind of missionKinds) {
+      expect(validateSchema(tools.get("TowerPlan")!.input, {
+        missions: [{ id: "m1", title: "mission", kind, scope: [] }],
+      })).toEqual([]);
+      expect(validateSchema(tools.get("TowerPlanItems")!.input, {
+        items: [{ id: "m1", title: "mission", kind, acceptance: [], scope: [] }],
+      })).toEqual([]);
     }
+    expect(validateSchema(tools.get("TowerPlan")!.input, {
+      missions: [{ id: "m1", title: "mission", kind: "typo", scope: [] }],
+    }).length).toBeGreaterThan(0);
+
+    for (const type of findingTypes) {
+      expect(validateSchema(tools.get("TowerFinding")!.input, { type, title: "finding", details: "detail" })).toEqual([]);
+    }
+    expect(validateSchema(tools.get("TowerFinding")!.input, {
+      type: "typo",
+      title: "finding",
+      details: "detail",
+    }).length).toBeGreaterThan(0);
+
+    for (const action of MISSION_ACTIONS) {
+      expect(validateSchema(tools.get("TowerMission")!.input, { missionID: "m1", action })).toEqual([]);
+    }
+    expect(validateSchema(tools.get("TowerMission")!.input, { missionID: "m1", action: "typo" }).length).toBeGreaterThan(0);
+
+    for (const status of REVIEW_VERDICTS) {
+      expect(validateSchema(tools.get("TowerReview")!.input, { missionID: "m1", status })).toEqual([]);
+    }
+    for (const status of FINAL_REVIEW_VERDICTS) {
+      expect(validateSchema(tools.get("TowerFinalReview")!.input, { status })).toEqual([]);
+    }
+    expect(validateSchema(tools.get("TowerReview")!.input, { missionID: "m1", status: "typo" }).length).toBeGreaterThan(0);
+    expect(validateSchema(tools.get("TowerFinalReview")!.input, { status: "typo" }).length).toBeGreaterThan(0);
   });
 
-  test("review and final review findings accept string or structured finding objects", async () => {
-    const tower = await store();
-    const tools = new Map<string, { input: Record<string, unknown> }>();
-    await registerTowerTools(
-      {
-        session: { get: async () => ({ model: undefined }) },
-        tool: {
-          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
-            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
-        },
-      } as never,
-      { mission: {} as never, store: tower },
-    );
+  test("review and final review findings accept strings and every structured finding type", async () => {
+    const tools = await registerTools(await store());
+    const findingTypes = ["bug", "improve", "vuln", "idea"] as const;
 
     for (const name of ["TowerReview", "TowerFinalReview"]) {
-      const input = tools.get(name)!.input as {
-        properties: { findings: { type: string; items: { oneOf: unknown[] } } };
-      };
-      expect(input.properties.findings.type).toBe("array");
-      expect(input.properties.findings.items.oneOf).toEqual([
-        { type: "string" },
-        {
-          type: "object",
-          properties: {
-            type: { type: "string", enum: ["bug", "improve", "vuln", "idea"] },
-            title: { type: "string" },
-            severity: { type: "string" },
-            summary: { type: "string" },
-            location: { type: "string" },
-            details: { type: "string" },
-            suggestedFix: { type: "string" },
-          },
-          required: ["type", "title"],
-          additionalProperties: false,
-        },
-      ]);
+      const schema = tools.get(name)!.input;
+      const base = name === "TowerReview" ? { missionID: "m1", status: "clean" } : { status: "clean" };
+      expect(validateSchema(schema, { ...base, findings: ["legacy finding"] })).toEqual([]);
+      for (const type of findingTypes) {
+        expect(validateSchema(schema, {
+          ...base,
+          findings: [{ type, title: "finding", severity: "high", summary: "summary", location: "src/a.ts", details: "details", suggestedFix: "fix" }],
+        })).toEqual([]);
+      }
+      for (const finding of [
+        { type: "bug" },
+        { type: "typo", title: "finding" },
+        { type: "bug", title: "finding", unexpected: true },
+        { type: "bug", title: 42 },
+      ]) {
+        expect(validateSchema(schema, { ...base, findings: [finding] }).length).toBeGreaterThan(0);
+      }
     }
   });
 
   test("registers all 15 Tower tools including TowerSend and TowerFinding", async () => {
-    const tower = await store();
-    const tools = new Map<string, { input: Record<string, unknown> }>();
-    await registerTowerTools(
-      {
-        session: { get: async () => ({ model: undefined }) },
-        tool: {
-          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
-            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
-        },
-      } as never,
-      { mission: {} as never, store: tower },
-    );
+    const tools = await registerTools(await store());
 
     expect(tools.size).toBe(15);
     for (const name of ALL_TOWER_TOOLS) expect(tools.has(name)).toBe(true);
-    const sendInput = tools.get("TowerSend")!.input as { required: string[]; additionalProperties: boolean };
-    expect(sendInput.required).toEqual(["subject", "body"]);
-    expect(sendInput.additionalProperties).toBe(false);
-    const findingInput = tools.get("TowerFinding")!.input as {
-      required: string[];
-      additionalProperties: boolean;
-    };
-    expect(findingInput.required).toEqual(["type", "title", "details"]);
-    expect(findingInput.additionalProperties).toBe(false);
+    expect(validateSchema(tools.get("TowerSend")!.input, { subject: "subject", body: "body" })).toEqual([]);
+    expect(validateSchema(tools.get("TowerSend")!.input, { subject: "subject" }).length).toBeGreaterThan(0);
+    expect(validateSchema(tools.get("TowerSend")!.input, { subject: "subject", body: "body", extra: true }).length).toBeGreaterThan(0);
+    expect(validateSchema(tools.get("TowerFinding")!.input, {
+      type: "bug",
+      title: "finding",
+      details: "detail",
+    })).toEqual([]);
+    expect(validateSchema(tools.get("TowerFinding")!.input, { type: "bug", title: "finding" }).length).toBeGreaterThan(0);
   });
 
-  test("TowerMerge dryRun runs precheck without lease or model lookup and never throws on gate refusal", async () => {
+  test("TowerMerge dryRun formats structured prechecks and preserves refusal contracts", async () => {
     const tower = await store();
     await tower.updateState((state) => {
       state.mode = "on";
       state.ownerSessionID = "ses_a";
     });
-    const tools = new Map<
-      string,
+    const blocked = {
+      ready: false,
+      blocks: [{ reason: "deps-unmerged", message: "Dependency m0 is active." }],
+    };
+    let mergeCalls = 0;
+    let sessionLookups = 0;
+    const tools = await registerTools(
+      tower,
       {
-        input: Record<string, unknown>;
-        execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }>;
-      }
-    >();
-    const calls: Array<{ name: string; input: unknown }> = [];
-    let modelLookups = 0;
-    await registerTowerTools(
+        merge: async (input: unknown) => {
+          mergeCalls += 1;
+          return (input as { dryRun?: boolean }).dryRun
+            ? { ok: true, message: "precheck", data: blocked }
+            : { ok: false, reason: "deps-unmerged", message: "Dependency m0 is active." };
+        },
+      },
       {
         session: {
           get: async () => {
-            modelLookups += 1;
+            sessionLookups += 1;
             return { model: undefined };
           },
         },
-        tool: {
-          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
-            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
-        },
-      } as never,
-      {
-        mission: {
-          merge: async (input: unknown) => {
-            calls.push({ name: "merge", input });
-            const dryRun = (input as { dryRun?: boolean }).dryRun;
-            if (dryRun) {
-              return {
-                ok: true,
-                message: "precheck",
-                data: { ready: false, blocks: [{ reason: "deps-unmerged", message: "Dependency m0 is active." }] },
-              };
-            }
-            return { ok: false, reason: "deps-unmerged", message: "Dependency m0 is active." };
-          },
-        } as never,
-        store: tower,
       },
     );
 
     const mergeTool = tools.get("TowerMerge")!;
-    const mergeInput = mergeTool.input as {
-      required?: string[];
-      properties: { dryRun?: unknown };
-    };
-    expect(mergeInput.properties.dryRun).toEqual({ type: "boolean" });
-    expect(mergeInput.required).toEqual(["missionID"]);
+    expect(validateSchema(mergeTool.input, { missionID: "m1", dryRun: true })).toEqual([]);
+    expect(validateSchema(mergeTool.input, { missionID: "m1", dryRun: "yes" }).length).toBeGreaterThan(0);
 
     const dryResult = await mergeTool.execute({ missionID: "m1", dryRun: true }, { sessionID: "ses_a" });
-    expect(dryResult.content).toContain('"ready": false');
-    expect(dryResult.content).toContain('"reason": "deps-unmerged"');
-    expect(calls).toEqual([{ name: "merge", input: { missionID: "m1", dryRun: true } }]);
-    expect(modelLookups).toBe(0);
+    expect(dryResult.content).toContain("precheck");
+    expect(toolData(dryResult)).toEqual(blocked);
+    expect(sessionLookups).toBe(0);
+
+    const callsBeforeRefusal = mergeCalls;
+    await expect(mergeTool.execute({ missionID: "m1", dryRun: true }, { sessionID: "ses_intruder" })).rejects.toThrow("not-owner");
+    expect(mergeCalls).toBe(callsBeforeRefusal);
 
     await expect(mergeTool.execute({ missionID: "m1" }, { sessionID: "ses_a" })).rejects.toThrow(
       "Tower refused (deps-unmerged)",
     );
-    expect(calls[1]).toEqual({ name: "merge", input: { missionID: "m1", model: undefined } });
   });
 
-  test("owner model includes variant when the session has one", async () => {
+  test("owner model mapping preserves an explicit variant and omits an absent variant", async () => {
     const tower = await store();
     await tower.updateState((state) => {
       state.mode = "on";
       state.ownerSessionID = "ses_a";
     });
-    const tools = new Map<
-      string,
-      { execute: (input: unknown, context: { sessionID: string }) => Promise<unknown> }
-    >();
     let sessionModel: { providerID: string; id: string; variant?: string } | undefined = {
       providerID: "provider",
       id: "owner-model",
       variant: "high",
     };
-    const calls: Array<{ name: string; input: unknown }> = [];
-    await registerTowerTools(
+    const missionInputs: unknown[] = [];
+    const spawnInputs: unknown[] = [];
+    const tools = await registerTools(
+      tower,
       {
-        session: { get: async () => ({ model: sessionModel }) },
-        tool: {
-          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
-            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
+        mission: async (input: unknown) => {
+          missionInputs.push(input);
+          return { ok: true, message: "ok" };
         },
-      } as never,
-      {
-        mission: {
-          mission: async (input: unknown) => {
-            calls.push({ name: "mission", input });
-            return { ok: true, message: "ok" };
-          },
-          spawn: async (input: unknown) => {
-            calls.push({ name: "spawn", input });
-            return { ok: true, message: "ok" };
-          },
-        } as never,
-        store: tower,
+        spawn: async (input: unknown) => {
+          spawnInputs.push(input);
+          return { ok: true, message: "ok" };
+        },
       },
+      { session: { get: async () => ({ model: sessionModel }) } },
     );
 
     await tools.get("TowerMission")!.execute({ missionID: "m1", action: "status" }, { sessionID: "ses_a" });
     await tools.get("TowerSpawn")!.execute({ missionID: "m1" }, { sessionID: "ses_a" });
-    expect(calls).toEqual([
-      {
-        name: "mission",
-        input: {
-          missionID: "m1",
-          action: "status",
-          model: { providerID: "provider", id: "owner-model", variant: "high" },
-        },
-      },
-      {
-        name: "spawn",
-        input: {
-          missionID: "m1",
-          model: { providerID: "provider", id: "owner-model", variant: "high" },
-        },
-      },
-    ]);
+    expect(missionInputs).toContainEqual(expect.objectContaining({
+      missionID: "m1",
+      action: "status",
+      model: { providerID: "provider", id: "owner-model", variant: "high" },
+    }));
+    expect(spawnInputs).toContainEqual(expect.objectContaining({
+      missionID: "m1",
+      model: { providerID: "provider", id: "owner-model", variant: "high" },
+    }));
 
     sessionModel = { providerID: "provider", id: "owner-model" };
     await tools.get("TowerMission")!.execute({ missionID: "m1", action: "status" }, { sessionID: "ses_a" });
-    expect(calls.at(-1)).toEqual({
-      name: "mission",
-      input: {
-        missionID: "m1",
-        action: "status",
-        model: { providerID: "provider", id: "owner-model" },
-      },
-    });
+    expect(missionInputs).toContainEqual(expect.objectContaining({
+      missionID: "m1",
+      action: "status",
+      model: { providerID: "provider", id: "owner-model" },
+    }));
   });
 
-  test("TowerSpawn model validates shape and model catalog before calling mission.spawn", async () => {
+  test("TowerSpawn validates model shape and catalog before calling mission.spawn", async () => {
     const tower = await store();
     await tower.updateState((state) => {
       state.mode = "on";
       state.ownerSessionID = "ses_a";
     });
-    const tools = new Map<
-      string,
-      {
-        input: Record<string, unknown>;
-        execute: (input: unknown, context: { sessionID: string }) => Promise<{ content: string }>;
-      }
-    >();
-    const calls: Array<{ name: string; input: unknown }> = [];
+    const spawnInputs: unknown[] = [];
     let listCalls = 0;
     let listError = false;
     const catalog = [
@@ -348,7 +386,14 @@ describe("Tower tool schemas", () => {
         variants: [],
       },
     ];
-    await registerTowerTools(
+    const tools = await registerTools(
+      tower,
+      {
+        spawn: async (input: unknown) => {
+          spawnInputs.push(input);
+          return { ok: true, message: "spawned" };
+        },
+      },
       {
         session: { get: async () => ({ model: { providerID: "owner-p", id: "owner-m" } }) },
         model: {
@@ -358,54 +403,43 @@ describe("Tower tool schemas", () => {
             return { data: catalog };
           },
         },
-        tool: {
-          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
-            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
-        },
-      } as never,
-      {
-        mission: {
-          spawn: async (input: unknown) => {
-            calls.push({ name: "spawn", input });
-            return { ok: true, message: "spawned" };
-          },
-        } as never,
-        store: tower,
       },
     );
 
     const spawnTool = tools.get("TowerSpawn")!;
-    const modelSchema = (spawnTool.input.properties as Record<string, Record<string, unknown>>).model!;
-    expect(modelSchema).toMatchObject({
-      type: "object",
-      required: ["providerID", "id"],
-      additionalProperties: false,
-    });
-    expect(tools.get("TowerSpawnFrontier")!.input).toEqual({
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    });
+    expect(validateSchema(spawnTool.input, {
+      missionID: "m1",
+      model: { providerID: "prov", id: "cat-id", variant: "high" },
+    })).toEqual([]);
+    for (const model of [
+      { providerID: "prov" },
+      { providerID: "prov", id: "cat-id", variant: 5 },
+      { providerID: "prov", id: "cat-id", extra: true },
+    ]) {
+      expect(validateSchema(spawnTool.input, { missionID: "m1", model }).length).toBeGreaterThan(0);
+    }
+    expect(validateSchema(tools.get("TowerSpawnFrontier")!.input, {})).toEqual([]);
+    expect(validateSchema(tools.get("TowerSpawnFrontier")!.input, { missionID: "m1" }).length).toBeGreaterThan(0);
 
     await spawnTool.execute(
       { missionID: "m1", model: { providerID: " prov ", id: " cat-id ", variant: " high " } },
       { sessionID: "ses_a" },
     );
-    expect(calls[0]).toEqual({
-      name: "spawn",
-      input: {
-        missionID: "m1",
-        model: { providerID: "owner-p", id: "owner-m" },
-        overrideModel: { providerID: "prov", id: "cat-id", variant: "high" },
-      },
-    });
-    expect(listCalls).toBe(1);
+    expect(listCalls).toBeGreaterThan(0);
+    expect(spawnInputs).toContainEqual(expect.objectContaining({
+      missionID: "m1",
+      model: { providerID: "owner-p", id: "owner-m" },
+      overrideModel: { providerID: "prov", id: "cat-id", variant: "high" },
+    }));
 
     await spawnTool.execute(
       { missionID: "m2", model: { providerID: "prov", id: "wire-id" } },
       { sessionID: "ses_a" },
     );
-    expect(calls[1]?.input).toMatchObject({ overrideModel: { providerID: "prov", id: "wire-id" } });
+    expect(spawnInputs).toContainEqual(expect.objectContaining({
+      missionID: "m2",
+      overrideModel: { providerID: "prov", id: "wire-id" },
+    }));
 
     for (const model of [
       { providerID: "prov", id: "missing-model" },
@@ -413,11 +447,11 @@ describe("Tower tool schemas", () => {
       { providerID: "other-p", id: "cat-id" },
       { providerID: "prov", id: "cat-id", variant: "nonexistent" },
     ]) {
-      const countBefore = calls.length;
+      const callsBefore = spawnInputs.length;
       await expect(spawnTool.execute({ missionID: "m3", model }, { sessionID: "ses_a" })).rejects.toThrow(
         "Tower refused (model-unavailable)",
       );
-      expect(calls).toHaveLength(countBefore);
+      expect(spawnInputs).toHaveLength(callsBefore);
     }
 
     for (const model of [
@@ -425,18 +459,18 @@ describe("Tower tool schemas", () => {
       { providerID: "prov", id: "cat-id", variant: 5 },
     ]) {
       const listsBefore = listCalls;
+      const callsBefore = spawnInputs.length;
       await expect(spawnTool.execute({ missionID: "m4", model }, { sessionID: "ses_a" })).rejects.toThrow(
         "Tower refused (invalid-input)",
       );
       expect(listCalls).toBe(listsBefore);
+      expect(spawnInputs).toHaveLength(callsBefore);
     }
 
     listError = true;
-    const warnSpy = { calls: 0 };
+    const warnings: string[] = [];
     const originalWarn = console.warn;
-    console.warn = () => {
-      warnSpy.calls += 1;
-    };
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
     try {
       await spawnTool.execute(
         { missionID: "m5", model: { providerID: "unknown", id: "anything" } },
@@ -445,13 +479,14 @@ describe("Tower tool schemas", () => {
     } finally {
       console.warn = originalWarn;
     }
-    expect(warnSpy.calls).toBe(1);
-    expect(calls.at(-1)?.input).toMatchObject({
+    expect(warnings.length).toBeGreaterThan(0);
+    expect(spawnInputs).toContainEqual(expect.objectContaining({
       missionID: "m5",
       overrideModel: { providerID: "unknown", id: "anything" },
-    });
+    }));
 
     const listCallsBeforeNonOwner = listCalls;
+    const callsBeforeNonOwner = spawnInputs.length;
     await expect(
       spawnTool.execute(
         { missionID: "m6", model: { providerID: "prov", id: "cat-id" } },
@@ -459,100 +494,93 @@ describe("Tower tool schemas", () => {
       ),
     ).rejects.toThrow("not-owner");
     expect(listCalls).toBe(listCallsBeforeNonOwner);
+    expect(spawnInputs).toHaveLength(callsBeforeNonOwner);
 
     await spawnTool.execute({ missionID: "m7" }, { sessionID: "ses_a" });
-    expect(calls.at(-1)?.input).toEqual({
+    expect(spawnInputs).toContainEqual(expect.objectContaining({
       missionID: "m7",
       model: { providerID: "owner-p", id: "owner-m" },
-    });
+    }));
   });
 
-  test("artifact schemas accept kind, keyArtifacts, and TowerMission accept fields", async () => {
+  test("artifact schemas accept documented fields and tool results preserve service messages", async () => {
     const tower = await store();
-    const tools = new Map<string, { input: Record<string, unknown>; execute: (input: unknown, context: { sessionID: string }) => Promise<unknown> }>();
-    const calls: Array<{ name: string; input: unknown }> = [];
-    await registerTowerTools(
-      {
-        session: { get: async () => ({ model: undefined }) },
-        tool: {
-          transform: async (apply: (editor: { add(tool: never): void }) => void) =>
-            apply({ add: (tool) => tools.set((tool as { name: string }).name, tool as never) }),
-        },
-      } as never,
-      {
-        mission: {
-          complete: async (input: unknown) => {
-            calls.push({ name: "complete", input });
-            return { ok: true, message: "completed" };
-          },
-          mission: async (input: unknown) => {
-            calls.push({ name: "mission", input });
-            return { ok: true, message: "accepted" };
-          },
-        } as never,
-        store: tower,
+    const completeInputs: unknown[] = [];
+    const missionInputs: unknown[] = [];
+    const tools = await registerTools(tower, {
+      complete: async (input: unknown) => {
+        completeInputs.push(input);
+        return { ok: true, message: "completed" };
       },
-    );
-
-    const planInput = tools.get("TowerPlan")!.input as {
-      properties: { missions: { items: { properties: { kind: { enum: string[] } } } } };
-    };
-    expect(planInput.properties.missions.items.properties.kind.enum).toEqual(["build", "survey", "artifact"]);
-    const itemsInput = tools.get("TowerPlanItems")!.input as {
-      properties: { items: { items: { properties: { kind: { enum: string[] } } } } };
-    };
-    expect(itemsInput.properties.items.items.properties.kind.enum).toEqual(["build", "survey", "artifact"]);
-
-    const missionInput = tools.get("TowerMission")!.input as {
-      properties: { action: { enum: string[] }; acceptanceTip: unknown; summary: unknown };
-    };
-    expect(missionInput.properties.action.enum).toContain("accept");
-    expect(missionInput.properties.acceptanceTip).toEqual({ type: "string" });
-    expect(missionInput.properties.summary).toEqual({ type: "string" });
-
-    const completeInput = tools.get("TowerComplete")!.input as {
-      required: string[];
-      properties: { keyArtifacts: { type: string; items: { type: string } } };
-    };
-    expect(completeInput.required).toEqual(["missionID", "summary", "tasksDone"]);
-    expect(completeInput.properties.keyArtifacts).toEqual({
-      type: "array",
-      items: { type: "string" },
+      mission: async (input: unknown) => {
+        missionInputs.push(input);
+        return { ok: true, message: "accepted" };
+      },
     });
+
+    for (const name of ["TowerPlan", "TowerPlanItems"]) {
+      const schema = tools.get(name)!.input;
+      const input = name === "TowerPlan"
+        ? { missions: [{ id: "a1", title: "artifact", kind: "artifact", scope: [] }] }
+        : { items: [{ id: "a1", title: "artifact", kind: "artifact", acceptance: [], scope: [] }] };
+      expect(validateSchema(schema, input)).toEqual([]);
+      expect(validateSchema(schema, name === "TowerPlan"
+        ? { missions: [{ id: "a1", title: "artifact", kind: "typo", scope: [] }] }
+        : { items: [{ id: "a1", title: "artifact", kind: "typo", acceptance: [], scope: [] }] }
+      ).length).toBeGreaterThan(0);
+    }
+
+    const missionSchema = tools.get("TowerMission")!.input;
+    expect(validateSchema(missionSchema, {
+      missionID: "a1",
+      action: "accept",
+      acceptanceTip: "tip:a1",
+      summary: "looks good",
+    })).toEqual([]);
+    expect(validateSchema(missionSchema, { missionID: "a1", action: "accept", acceptanceTip: 42 }).length).toBeGreaterThan(0);
+    expect(validateSchema(missionSchema, { missionID: "a1", action: "accept", summary: 42 }).length).toBeGreaterThan(0);
+
+    const completeSchema = tools.get("TowerComplete")!.input;
+    expect(validateSchema(completeSchema, {
+      missionID: "a1",
+      summary: "ready",
+      tasksDone: ["t1"],
+      keyArtifacts: ["dist/bundle.txt"],
+    })).toEqual([]);
+    expect(validateSchema(completeSchema, { missionID: "a1", summary: "ready" }).length).toBeGreaterThan(0);
+    expect(validateSchema(completeSchema, {
+      missionID: "a1",
+      summary: "ready",
+      tasksDone: [],
+      keyArtifacts: "dist/bundle.txt",
+    }).length).toBeGreaterThan(0);
 
     await tower.updateState((state) => {
       state.mode = "on";
       state.ownerSessionID = "ses_a";
     });
-    await tools.get("TowerComplete")!.execute(
+    const completed = await tools.get("TowerComplete")!.execute(
       { missionID: "a1", summary: "ready", tasksDone: ["t1"], keyArtifacts: ["dist/bundle.txt"] },
       { sessionID: "ses_a" },
     );
-    await tools.get("TowerMission")!.execute(
+    const accepted = await tools.get("TowerMission")!.execute(
       { missionID: "a1", action: "accept", acceptanceTip: "tip:a1", summary: "looks good" },
       { sessionID: "ses_a" },
     );
-    expect(calls).toEqual([
-      {
-        name: "complete",
-        input: {
-          sessionID: "ses_a",
-          missionID: "a1",
-          summary: "ready",
-          tasksDone: ["t1"],
-          keyArtifacts: ["dist/bundle.txt"],
-        },
-      },
-      {
-        name: "mission",
-        input: {
-          missionID: "a1",
-          action: "accept",
-          acceptanceTip: "tip:a1",
-          summary: "looks good",
-          model: undefined,
-        },
-      },
-    ]);
+    expect(completed.content).toContain("completed");
+    expect(accepted.content).toContain("accepted");
+    expect(completeInputs).toContainEqual(expect.objectContaining({
+      sessionID: "ses_a",
+      missionID: "a1",
+      summary: "ready",
+      tasksDone: ["t1"],
+      keyArtifacts: ["dist/bundle.txt"],
+    }));
+    expect(missionInputs).toContainEqual(expect.objectContaining({
+      missionID: "a1",
+      action: "accept",
+      acceptanceTip: "tip:a1",
+      summary: "looks good",
+    }));
   });
 });

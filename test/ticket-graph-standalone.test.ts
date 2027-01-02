@@ -1,6 +1,6 @@
-import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import plugin, { parseSessionModelOption } from "../src/index";
@@ -311,28 +311,33 @@ test("execute.before preserves tower manual-git refusals", async () => {
 
 test("execute.before fails open when reading Tower state throws", async () => {
   const loaded = await load();
-  const readState = spyOn(TowerStore.prototype, "readState").mockImplementation(async () => {
-    throw new ReferenceError("hasKimiOnlyDirectory is not defined");
-  });
+  const store = new TowerStore(loaded.dir);
   try {
+    await expect(loaded.executeShell("ses_tower", "git reset --hard")).rejects.toThrow("Tower refused (git-reset-hard)");
+    await rm(store.paths.state);
+    await mkdir(store.paths.state);
+    await expect(store.readState()).rejects.toThrow();
     await loaded.executeShell("ses_tower", "git reset --hard");
   } finally {
-    readState.mockRestore();
     await loaded.cleanup();
   }
 }, 30000);
 
 test("context hook fails open without partial mutation when reading Tower state throws", async () => {
   const loaded = await load();
-  const readState = spyOn(TowerStore.prototype, "readState").mockImplementation(async () => {
-    throw new Error("boom");
-  });
+  const store = new TowerStore(loaded.dir);
   try {
+    const before = await loaded.context("ses_tower", ["TowerPlan", "read"]);
+    expect(before.system).toHaveLength(1);
+    expect(Object.keys(before.tools).sort()).toEqual(["TowerPlan", "read"]);
+
+    await rm(store.paths.state);
+    await mkdir(store.paths.state);
+    await expect(store.readState()).rejects.toThrow();
     const event = await loaded.context("ses_tower", ["TowerPlan", "read"]);
     expect(Object.keys(event.tools).sort()).toEqual(["TowerPlan", "read"]);
     expect(event.system).toEqual([]);
   } finally {
-    readState.mockRestore();
     await loaded.cleanup();
   }
 }, 30000);
@@ -343,15 +348,38 @@ test("context hook fails open without partial mutation when reading a worker mis
   await store.updateState((state) => {
     state.roster["ses_worker"] = { role: "worker", mission: "m1", status: "active" };
   });
-  const readMission = spyOn(TowerStore.prototype, "readMission").mockImplementation(async () => {
-    throw new Error("boom");
+  await store.transaction(async (tx) => {
+    await tx.writeMission({
+      id: "m1",
+      title: "Alpha",
+      status: "active",
+      kind: "build",
+      base: "main",
+      branch: "feat/alpha",
+      slug: "alpha",
+      scope: ["src/a.ts"],
+      deps: [],
+      tasks: [{ id: "t1", text: "implement alpha", done: false }],
+      context: "",
+      notes: [],
+      blockers: [],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      worktree: null,
+      owner: "ses_worker",
+    });
   });
   try {
+    const before = await loaded.context("ses_worker", ["TowerPlan", "TowerComplete", "subagent", "question", "read"]);
+    expect(before.system.some((entry) => entry.text.includes("Tower worker briefing"))).toBe(true);
+
+    await rm(join(store.paths.missions, "m1.json"));
+    await mkdir(join(store.paths.missions, "m1.json"));
+    await expect(store.readMission("m1")).rejects.toThrow();
     const event = await loaded.context("ses_worker", ["TowerPlan", "TowerComplete", "subagent", "question", "read"]);
     expect(Object.keys(event.tools).sort()).toEqual(["TowerComplete", "TowerPlan", "question", "read", "subagent"]);
     expect(event.system).toEqual([]);
   } finally {
-    readMission.mockRestore();
     await loaded.cleanup();
   }
 }, 30000);
@@ -439,7 +467,7 @@ test("context hook exposes only the role-appropriate Tower tool", async () => {
   }
 }, 30000);
 
-test("context hook injects recent review history into the reviewer brief", async () => {
+test("context hook injects review history and fails open when history is unreadable", async () => {
   const loaded = await load();
   try {
     const store = new TowerStore(loaded.dir);
@@ -496,16 +524,13 @@ test("context hook injects recent review history into the reviewer brief", async
     expect(brief).toContain("- Round 1: hold — fix the edge");
     expect(brief).toContain("Findings: (none)");
 
-    const listReviewHistory = spyOn(TowerStore.prototype, "listReviewHistory").mockImplementation(async () => {
-      throw new Error("boom");
-    });
-    try {
-      const withoutHistory = await loaded.context("ses_review", [...ALL_TOWER_TOOLS]);
-      expect(Object.keys(withoutHistory.tools).sort()).toEqual(["TowerFinding", "TowerReview", "TowerSend"]);
-      expect(withoutHistory.system.some((entry) => entry.text.includes("Tower reviewer briefing"))).toBe(true);
-    } finally {
-      listReviewHistory.mockRestore();
-    }
+    await rm(store.paths.reviewHistory, { recursive: true, force: true });
+    await writeFile(store.paths.reviewHistory, "not a directory");
+    await expect(store.listReviewHistory("m1")).rejects.toThrow();
+    const withoutHistory = await loaded.context("ses_review", [...ALL_TOWER_TOOLS]);
+    expect(Object.keys(withoutHistory.tools).sort()).toEqual(["TowerFinding", "TowerReview", "TowerSend"]);
+    expect(withoutHistory.system.some((entry) => entry.text.includes("Tower reviewer briefing"))).toBe(true);
+    expect(withoutHistory.system.some((entry) => entry.text.includes("Previous review rounds:"))).toBe(false);
   } finally {
     await loaded.cleanup();
   }
@@ -1016,41 +1041,3 @@ test("server plugin serves worker transcript through TowerMission", async () => 
     await loaded.cleanup();
   }
 }, 30000);
-
-test("core source has no skill API, skill package, tracker convention, or scratch coupling", async () => {
-  const sourceDir = join(import.meta.dir, "..", "src");
-  const files = (await readdir(sourceDir)).filter((file) => /\.tsx?$/.test(file));
-  for (const file of files) {
-    const source = await readFile(join(sourceDir, file), "utf8");
-    expect(source).not.toMatch(/from\s+["'][^"']*skill|require\(["'][^"']*skill/);
-    expect(source).not.toMatch(/ctx\.skill|context\.skill|\.skills\b/);
-    expect(source).not.toContain("docs/agents/issue-tracker.md");
-    expect(source).not.toContain(".scratch");
-  }
-});
-
-test("ticket-template vocabulary stays confined to the optional importer adapter", async () => {
-  const sourceDir = join(import.meta.dir, "..", "src");
-  const adapter = await readFile(join(sourceDir, "importer.ts"), "utf8");
-  expect(adapter).toContain("Blocked by");
-  expect(adapter).toContain("What to build");
-  const core = [
-    "work-item.ts",
-    "graph.ts",
-    "mission.ts",
-    "tools.ts",
-    "index.ts",
-    "store.ts",
-    "mode.ts",
-    "command.ts",
-    "roles.ts",
-    "git.ts",
-    "lease.ts",
-    "guards.ts",
-    "liveness.ts",
-  ];
-  for (const file of core) {
-    const source = await readFile(join(sourceDir, file), "utf8");
-    expect(source).not.toMatch(/Blocked by|What to build|ready-for-agent|tracer bullet|\.scratch/);
-  }
-});

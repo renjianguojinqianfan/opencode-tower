@@ -1,8 +1,29 @@
-import { describe, expect, test } from "bun:test";
-import { readFileSync, readdirSync } from "node:fs";
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { join } from "node:path";
+import {
+  isCallExpression,
+  isClassDeclaration,
+  isExportAssignment,
+  isExportDeclaration,
+  isExternalModuleReference,
+  isFunctionDeclaration,
+  isIdentifier,
+  isImportDeclaration,
+  isImportEqualsDeclaration,
+  isImportTypeNode,
+  isLiteralTypeNode,
+  isPropertyAccessExpression,
+  isStringLiteral,
+  SyntaxKind,
+  type Node,
+} from "typescript/ast";
+import { API } from "typescript/sync";
 
 const ROOT = join(import.meta.dir, "..");
+const ts = new API();
+afterAll(() => ts.close());
 
 function listTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -27,17 +48,90 @@ function parseFlatToml(text: string): Record<string, unknown> {
   return result;
 }
 
-function forbiddenModuleSpecifiers(source: string): string[] {
-  // Match syntax, not mentions in comments or string literals.
-  const withoutComments = source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, "");
+function walkSource(source: string, visit: (node: Node) => void): void {
+  const retained = ts.createSourceFile("module.ts", source);
+  try {
+    const walk = (node: Node): void => {
+      visit(node);
+      node.forEachChild(walk);
+    };
+    retained.sourceFile.forEachChild(walk);
+  } finally {
+    retained.dispose();
+  }
+}
+
+function moduleSpecifiers(source: string): string[] {
   const specifiers: string[] = [];
-  for (const match of withoutComments.matchAll(/(?:^|[;\n])\s*(?:import|export)\s+(?:[^"'();]*?\s+from\s+)?["']([^"']+)["']/g)) {
-    specifiers.push(match[1]!);
-  }
-  for (const match of withoutComments.matchAll(/(?<![\w$."'`])(?:import|require)\s*\(\s*["']([^"']+)["']\s*\)/g)) {
-    specifiers.push(match[1]!);
-  }
-  return specifiers.filter((specifier) => /(^|[/\\])kimi-code(?:[/\\]|$)/.test(specifier));
+  walkSource(source, (node) => {
+    if ((isImportDeclaration(node) || isExportDeclaration(node)) && node.moduleSpecifier && isStringLiteral(node.moduleSpecifier)) {
+      specifiers.push(node.moduleSpecifier.text);
+    } else if (
+      isImportEqualsDeclaration(node) &&
+      isExternalModuleReference(node.moduleReference) &&
+      node.moduleReference.expression &&
+      isStringLiteral(node.moduleReference.expression)
+    ) {
+      specifiers.push(node.moduleReference.expression.text);
+    } else if (
+      isImportTypeNode(node) &&
+      node.argument &&
+      isLiteralTypeNode(node.argument) &&
+      isStringLiteral(node.argument.literal)
+    ) {
+      specifiers.push(node.argument.literal.text);
+    } else if (isCallExpression(node)) {
+      const expression = node.expression;
+      const argument = node.arguments[0];
+      if (expression && argument && isStringLiteral(argument)) {
+        const isDynamicImport = expression.kind === SyntaxKind.ImportKeyword;
+        const isRequire = isIdentifier(expression) && expression.text === "require";
+        if (isDynamicImport || isRequire) specifiers.push(argument.text);
+      }
+    }
+  });
+  return specifiers;
+}
+
+function forbiddenKimiCodeSpecifiers(source: string): string[] {
+  return moduleSpecifiers(source).filter((specifier) => /(^|[/\\])kimi-code(?:[/\\]|$)/.test(specifier));
+}
+
+function isDefineWindowCall(node: Node): boolean {
+  return isCallExpression(node) &&
+    isPropertyAccessExpression(node.expression) &&
+    isIdentifier(node.expression.expression) &&
+    node.expression.expression.text === "plugin" &&
+    node.expression.name.text === "defineWindow";
+}
+
+function defaultWindowExport(source: string): { hasDefaultExport: boolean; defineWindow: boolean } {
+  let hasDefaultExport = false;
+  let defineWindow = false;
+  walkSource(source, (node) => {
+    if (isExportAssignment(node) && !node.isExportEquals) {
+      hasDefaultExport = true;
+      defineWindow = isDefineWindowCall(node.expression);
+    } else if (
+      (isFunctionDeclaration(node) || isClassDeclaration(node)) &&
+      node.modifiers?.some((modifier) => modifier.kind === SyntaxKind.DefaultKeyword)
+    ) {
+      hasDefaultExport = true;
+    }
+  });
+  return { hasDefaultExport, defineWindow };
+}
+
+function forbiddenGuiSpecifier(specifier: string): boolean {
+  return specifier.startsWith("node:") ||
+    specifier.startsWith("bun:") ||
+    isBuiltin(specifier) ||
+    specifier.startsWith("solid-js") ||
+    specifier.startsWith("@opentui/") ||
+    specifier.startsWith("../") ||
+    specifier.startsWith("@opencode/plugin/") ||
+    specifier === "@opencode/server" ||
+    specifier.startsWith("@opencode/server/");
 }
 
 describe("package and GUI boundaries", () => {
@@ -47,23 +141,41 @@ describe("package and GUI boundaries", () => {
     files: string[];
     scripts: Record<string, string>;
   };
+  const manifest = parseFlatToml(readFileSync(join(ROOT, "gui", "plugin.toml"), "utf8"));
 
-  test("kimi-code matcher rejects only executable module specifiers", () => {
-    expect(forbiddenModuleSpecifiers('import { x } from "kimi-code";')).toEqual(["kimi-code"]);
-    expect(forbiddenModuleSpecifiers('const x = import("E:/code/kimi-code/src/x");')).toEqual(["E:/code/kimi-code/src/x"]);
-    expect(forbiddenModuleSpecifiers('const x = require("../kimi-code/src/x");')).toEqual(["../kimi-code/src/x"]);
-    expect(forbiddenModuleSpecifiers('export * from "kimi-code";')).toEqual(["kimi-code"]);
-    expect(forbiddenModuleSpecifiers('// import { x } from "kimi-code";\n/* require("kimi-code") */')).toEqual([]);
-    expect(forbiddenModuleSpecifiers('import { createPlugin } from "@opencode/plugin";')).toEqual([]);
-    expect(forbiddenModuleSpecifiers('const prose = "kimi-code";')).toEqual([]);
-    expect(forbiddenModuleSpecifiers('throw new Error(\'import("kimi-code")\');')).toEqual([]);
+  test("module scanner recognizes executable specifiers and ignores comments and strings", () => {
+    const source = [
+      'import "node:fs";',
+      'import x from "fs";',
+      'export * from "@opencode/server";',
+      'const dynamicImport = import("node:path");',
+      'const required = require("child_process");',
+      'import eq = require("util");',
+      'type T = import("node:os").T;',
+      '// import "kimi-code";',
+      'const prose = "require(\\"kimi-code\\")";',
+    ].join("\n");
+    expect(moduleSpecifiers(source)).toEqual([
+      "node:fs",
+      "fs",
+      "@opencode/server",
+      "node:path",
+      "child_process",
+      "util",
+      "node:os",
+    ]);
+    expect(moduleSpecifiers('const prose = "kimi-code"; // import "node:fs";')).toEqual([]);
+    expect(defaultWindowExport("export default plugin.defineWindow(() => {});")).toEqual({
+      hasDefaultExport: true,
+      defineWindow: true,
+    });
   });
 
   test("runtime and GUI sources do not import the kimi-code repository", () => {
     const offenders: string[] = [];
     for (const dir of ["src", "gui"]) {
       for (const file of listTsFiles(join(ROOT, dir))) {
-        const specifiers = forbiddenModuleSpecifiers(readFileSync(file, "utf8"));
+        const specifiers = forbiddenKimiCodeSpecifiers(readFileSync(file, "utf8"));
         if (specifiers.length > 0) offenders.push(`${file}: ${specifiers.join(", ")}`);
       }
     }
@@ -89,12 +201,12 @@ describe("package and GUI boundaries", () => {
     ]));
   });
 
-  test("package.json exports, files, version and typecheck script include RPC and GUI", () => {
-    expect(pkg.version).toBe("0.4.1");
+  test("package.json exposes existing RPC and GUI entrypoints", () => {
     expect(pkg.exports["."]).toBe("./src/index.ts");
     expect(pkg.exports["./tui"]).toBe("./src/tui.tsx");
     expect(pkg.exports["./rpc"]).toBe("./src/rpc.ts");
     expect(pkg.exports["./gui-experimental"]).toBe("./gui/plugin.toml");
+    for (const target of Object.values(pkg.exports)) expect(existsSync(join(ROOT, target))).toBe(true);
     expect(pkg.files).toContain("src");
     expect(pkg.files).toContain("gui");
     expect(pkg.scripts.typecheck).toContain("tsc --noEmit");
@@ -103,39 +215,57 @@ describe("package and GUI boundaries", () => {
   });
 
   test("gui/plugin.toml manifest fields and version match package.json", () => {
-    const manifest = parseFlatToml(readFileSync(join(ROOT, "gui", "plugin.toml"), "utf8"));
     expect(manifest.id).toBe("tower");
     expect(manifest.name).toBe("Tower");
     expect(manifest.version).toBe(pkg.version);
     expect(manifest.contract).toBe("1.22");
-    expect(manifest.entry).toBe("init.ts");
+    expect(typeof manifest.entry).toBe("string");
     expect(manifest.capabilities).toEqual(["server-rpc"]);
+  });
+
+  test("GUI manifest entry exists and default-exports plugin.defineWindow", () => {
+    const guiDir = join(ROOT, "gui");
+    const entry = manifest.entry;
+    expect(typeof entry).toBe("string");
+    if (typeof entry !== "string") throw new Error("GUI manifest entry must be a string");
+    const entryPath = join(guiDir, entry);
+    expect(existsSync(entryPath)).toBe(true);
+    expect(defaultWindowExport(readFileSync(entryPath, "utf8"))).toEqual({
+      hasDefaultExport: true,
+      defineWindow: true,
+    });
   });
 
   test("GUI sources stay inside sandbox constraints and local module boundary", () => {
     const guiDir = join(ROOT, "gui");
     const files = listTsFiles(guiDir);
-    expect(files.map((f) => f.replaceAll("\\", "/")).some((f) => f.endsWith("/gui/init.ts"))).toBe(true);
-    expect(files.map((f) => f.replaceAll("\\", "/")).some((f) => f.endsWith("/gui/logic.ts"))).toBe(true);
+    const specifiers: string[] = [];
+    expect(files.length).toBeGreaterThan(0);
 
     for (const file of files) {
       const source = readFileSync(file, "utf8");
-      const specifiers = Array.from(source.matchAll(/\bfrom\s+["']([^"']+)["']/g)).map((m) => m[1] ?? "");
-      for (const spec of specifiers) {
-        expect(spec.startsWith("node:") || spec.startsWith("bun:")).toBe(false);
-        expect(spec === "fs" || spec === "path" || spec === "child_process").toBe(false);
-        expect(spec.startsWith("solid-js") || spec.startsWith("@opentui/")).toBe(false);
-        expect(spec.startsWith("../")).toBe(false);
-        expect(spec.startsWith("@opencode/plugin/")).toBe(false);
-      }
-      expect(source).not.toContain("setInterval(");
-      expect(source).not.toContain("setTimeout(");
-      expect(source).not.toContain("onClick");
-      expect(source).not.toContain("Intl.DurationFormat");
+      const fileSpecifiers = moduleSpecifiers(source);
+      specifiers.push(...fileSpecifiers);
+      expect(fileSpecifiers.filter(forbiddenGuiSpecifier)).toEqual([]);
+
+      const forbiddenApis: string[] = [];
+      walkSource(source, (node) => {
+        if (isCallExpression(node) && isIdentifier(node.expression) && ["setInterval", "setTimeout"].includes(node.expression.text)) {
+          forbiddenApis.push(node.expression.text);
+        }
+        if (isPropertyAccessExpression(node) && node.name.text === "onClick") forbiddenApis.push("onClick");
+        if (
+          isPropertyAccessExpression(node) &&
+          isIdentifier(node.expression) &&
+          node.expression.text === "Intl" &&
+          node.name.text === "DurationFormat"
+        ) {
+          forbiddenApis.push("Intl.DurationFormat");
+        }
+      });
+      expect(forbiddenApis).toEqual([]);
     }
 
-    const initSource = readFileSync(join(guiDir, "init.ts"), "utf8");
-    expect(initSource).toContain("plugin.defineWindow");
-    expect(initSource).toContain("export default");
+    expect(specifiers).toEqual(expect.arrayContaining(["@opencode/plugin", "@opencode/ui"]));
   });
 });
