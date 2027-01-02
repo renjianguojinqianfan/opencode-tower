@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "tower"
 name = "Tower"
-version = "0.4.1"
+version = "0.4.2"
 contract = "1.22"
 entry = "init.ts"
 capabilities = ["server-rpc"]

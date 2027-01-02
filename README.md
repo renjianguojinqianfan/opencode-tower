@@ -19,7 +19,7 @@ Tower 是 [OpenCode](https://opencode.ai) V2 的多 agent 协作模式：主控 
 ```jsonc
 { "$schema": "https://opencode.ai/config.json", "plugins": ["opencode-tower"] }
 ```
-需要固定版本时写成 `"opencode-tower@0.4.1"`。OpenCode 对未 pin 的 npm 插件缓存不自动刷新，升级后建议 pin 版本或清理 `~/.cache/opencode/npm/` 下对应缓存目录再重启。一个 `plugins` 条目会同时加载 server part（`/tower` 与 `Tower*` 工具）、TUI part（`./tui`）和桌面 GUI part。
+需要固定版本时写成 `"opencode-tower@0.4.2"`。OpenCode 对未 pin 的 npm 插件缓存不自动刷新，升级后建议 pin 版本或清理 `~/.cache/opencode/npm/` 下对应缓存目录再重启。一个 `plugins` 条目会同时加载 server part（`/tower` 与 `Tower*` 工具）、TUI part（`./tui`）和桌面 GUI part。
 
 配置可放在**全局** `opencode.json(c)`，或将项目级配置提交到仓库。worker 的 worktree 是独立 location，只在主 checkout 声明插件可能导致 worker 看不到 `Tower*` 工具；桌面端加载 server 与 GUI，不加载 TUI 面板。
 

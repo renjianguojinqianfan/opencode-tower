@@ -2,9 +2,17 @@
 
 本文件记录 `opencode-tower` 的版本变化。日期使用 UTC。
 
-## Unreleased
+## 0.4.2 (2027-01-02)
+
+### Fixed
+
+- lifecycle 写回前在同一事务内复核最新 review 结论与 mission 状态，关闭 `lifecycle()` 先读后写（TOCTOU）竞态，避免覆盖并发生效的 review 结论或 `pause` 状态；协议 `reason`、日志字段与状态文件格式不变。
 
 ### Changed
+
+- 内部实现收敛（协议契约、门禁顺序与 `reason` 不变）：工具 schema 枚举统一从领域常量派生；shell 拒绝统一由 `guards.ts` 组装；冲突回滚/恢复流程（`conflict-recovery.ts`）与 Tip 绑定规则（`tip-binding.ts`）各自收口；auto-wake 决策抽成纯模块（`auto-wake-policy.ts`）并把进度重置与成功结果绑定；TUI 只读快照解析抽出为 `state-snapshot.ts`；补强行为测试并统一测试用 AST/schema 辅助模块。
+
+### CI
 
 - `compat.yml` 不再为已通过测试的 2.x 新 minor 自动创建 `[compat] OpenCode dependency baseline is outdated` issue；仅在版本查询失败、测试失败、最新 host 检查失败或出现新 major（3.x）时开票，检查通过且无跨 major 落后时自动关闭旧 issue。
 
